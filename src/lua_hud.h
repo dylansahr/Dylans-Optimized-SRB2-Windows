@@ -55,5 +55,6 @@ extern boolean hud_running;
 boolean LUA_HudEnabled(enum hud option);
 
 void LUA_SetHudHook(int hook, huddrawlist_h list);
+void LUA_EndHudHook(void);
 
 #endif // __LUA_HUD_H__

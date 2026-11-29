@@ -417,10 +417,26 @@ void Command_connect(void)
 	else
 */
 	{
-		// used in menu to connect to a server in the list
 		if (netgame && !stricmp(COM_Argv(1), "node"))
 		{
-			servernode = (SINT8)atoi(COM_Argv(2));
+			const char *address = COM_Argv(3);
+			INT32 node = atoi(COM_Argv(2));
+			const char *mapped = I_GetNodeAddress && node > 0 && node < MAXNETNODES
+				? I_GetNodeAddress(node) : NULL;
+
+			// The server browser can refresh between selecting a row and running this command.
+			if (!mapped || (*address && stricmp(mapped, address)))
+			{
+				node = *address ? I_NetMakeNode(address) : -1;
+				if (node <= 0 || node >= MAXNETNODES)
+				{
+					CONS_Alert(CONS_ERROR, M_GetText("Unable to open the selected server address. Refresh the server browser and try again.\n"));
+					D_CloseConnection();
+					return;
+				}
+				CONS_Printf(M_GetText("Reopened the connection to %s.\n"), address);
+			}
+			servernode = (SINT8)node;
 		}
 		else if (netgame)
 		{

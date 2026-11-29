@@ -265,8 +265,8 @@ static void CL_DrawConnectionStatus(void)
 			}
 
 			V_DrawCenteredString(BASEVIDWIDTH/2, BASEVIDHEIGHT-32, V_YELLOWMAP,
-				va("Add-ons: %u/%u downloaded (%u local)", (unsigned)max(0, filedownload.completednum),
-					(unsigned)max(1, filedownload.totalnum), (unsigned)filedownload.localnum));
+				va("Add-ons: %u/%u downloaded (%u total)", (unsigned)max(0, filedownload.completednum),
+					(unsigned)max(1, filedownload.totalnum), (unsigned)filedownload.requirednum));
 			DrawFileProgress(file, BASEVIDHEIGHT-16);
 		}
 		else

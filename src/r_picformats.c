@@ -243,13 +243,25 @@ static void *WritePatchPixel_i8o16(void *ptr, void *input)
 	return ptr;
 }
 
-// input 32bpp output 8bpp
-static void *WritePatchPixel_i32o8(void *ptr, void *input)
+enum { PATCH_COLOR_CACHE_BITS = 10, PATCH_COLOR_CACHE_SIZE = 1 << PATCH_COLOR_CACHE_BITS };
+
+typedef struct
 {
-	RGBA_t in = *(RGBA_t *)input;
-	UINT8 px = NearestColor(in.s.red, in.s.green, in.s.blue);
-	WRITEUINT8(ptr, px);
-	return ptr;
+	UINT32 keys[PATCH_COLOR_CACHE_SIZE];
+	UINT8 indices[PATCH_COLOR_CACHE_SIZE];
+} patchcolorcache_t;
+
+// Cache exact RGB matches for this conversion, using the current master palette.
+static UINT8 Picture_MapPatchColor(patchcolorcache_t *cache, RGBA_t color)
+{
+	const UINT32 rgb = ((UINT32)color.s.red << 16) | ((UINT32)color.s.green << 8) | color.s.blue;
+	const UINT32 slot = ((UINT32)(rgb * 2654435761u)) >> (32 - PATCH_COLOR_CACHE_BITS);
+	if (cache->keys[slot] != rgb + 1)
+	{
+		cache->keys[slot] = rgb + 1;
+		cache->indices[slot] = NearestColor(color.s.red, color.s.green, color.s.blue);
+	}
+	return cache->indices[slot];
 }
 
 // input 16bpp output 8bpp
@@ -297,6 +309,8 @@ void *Picture_PatchConvert(
 	INT32 outbpp = Picture_FormatBPP(outformat);
 	INT32 inbpp = Picture_FormatBPP(informat);
 	patch_t *inpatch = NULL;
+	patchcolorcache_t colorcache;
+	const boolean cache_colors = inbpp == PICDEPTH_32BPP && outbpp == PICDEPTH_8BPP;
 
 	if (informat == PICFMT_NONE)
 		I_Error("Picture_PatchConvert: input format was PICFMT_NONE!");
@@ -391,8 +405,8 @@ void *Picture_PatchConvert(
 			break;
 		default: // PICFMT_PATCH
 		{
-			if (inbpp == PICDEPTH_32BPP)
-				writePatchPixel = WritePatchPixel_i32o8;
+			if (cache_colors)
+				memset(colorcache.keys, 0, sizeof(colorcache.keys));
 			else if (inbpp == PICDEPTH_16BPP)
 				writePatchPixel = WritePatchPixel_i16o8;
 			else // PICFMT_PATCH
@@ -414,6 +428,7 @@ void *Picture_PatchConvert(
 
 	size_t max_pixels = out->width * out->height;
 	unsigned num_posts = 0;
+	size_t post_capacity = 0;
 
 	out->columns = Z_Calloc(sizeof(column_t) * out->width, PU_PATCH_DATA, NULL);
 	out->pixels = Z_Calloc(max_pixels * (outbpp / 8), PU_PATCH_DATA, NULL);
@@ -458,10 +473,15 @@ void *Picture_PatchConvert(
 
 			if (!was_opaque)
 			{
-				num_posts++;
-
-				out->posts = Z_Realloc(out->posts, sizeof(post_t) * num_posts, PU_PATCH_DATA, NULL);
-				post = &out->posts[num_posts - 1];
+				if (num_posts == post_capacity)
+				{
+					const size_t limit = (size_t)-1 / sizeof(*out->posts);
+					if (post_capacity == limit)
+						I_Error("Picture_PatchConvert: too many posts!");
+					post_capacity = post_capacity ? min(post_capacity * 2, limit) : 32;
+					out->posts = Z_Realloc(out->posts, sizeof(*out->posts) * post_capacity, PU_PATCH_DATA, NULL);
+				}
+				post = &out->posts[num_posts++];
 				post->topdelta = (size_t)y;
 				post->length = 0;
 				post->data_offset = post_data_offset;
@@ -474,7 +494,10 @@ void *Picture_PatchConvert(
 
 			// Write the pixel
 			UINT8 *last_ptr = imgptr;
-			imgptr = writePatchPixel(last_ptr, input);
+			if (cache_colors)
+				*imgptr++ = Picture_MapPatchColor(&colorcache, *(const RGBA_t *)input);
+			else
+				imgptr = writePatchPixel(last_ptr, input);
 
 			post->length++;
 			post_data_offset += imgptr - last_ptr;
@@ -485,6 +508,8 @@ void *Picture_PatchConvert(
 	size_t total_pixels = imgptr - out->pixels;
 	if (total_pixels != max_pixels)
 		out->pixels = Z_Realloc(out->pixels, total_pixels, PU_PATCH_DATA, NULL);
+	if (num_posts != post_capacity)
+		out->posts = Z_Realloc(out->posts, sizeof(*out->posts) * num_posts, PU_PATCH_DATA, NULL);
 
 	for (INT16 x = 0; x < inwidth; x++)
 	{
@@ -1368,7 +1393,7 @@ static void *Picture_PNGConvertInternal(
 
 	if (rgbaout)
 	{
-		RGBA_t *rgba = Z_Calloc((size_t)width * (size_t)height
+		RGBA_t *rgba = Z_Malloc((size_t)width * (size_t)height
 			* sizeof (*rgba), PU_STATIC, NULL);
 
 		if (palette)
@@ -1387,18 +1412,7 @@ static void *Picture_PNGConvertInternal(
 		else
 		{
 			for (y = 0; y < height; y++)
-			{
-				row = row_pointers[y];
-				for (x = 0; x < width; x++)
-				{
-					const png_bytep px = &(row[x * 4]);
-					RGBA_t *destination = &rgba[(size_t)y * width + x];
-					destination->s.red = (UINT8)px[0];
-					destination->s.green = (UINT8)px[1];
-					destination->s.blue = (UINT8)px[2];
-					destination->s.alpha = (UINT8)px[3];
-				}
-			}
+				memcpy(rgba + (size_t)y * width, row_pointers[y], (size_t)width * sizeof *rgba);
 		}
 		*rgbaout = rgba;
 	}

@@ -656,7 +656,7 @@ static void R_DrawSkyPlane(visplane_t *pl)
 
 		if (dc_yl <= dc_yh)
 		{
-			INT32 angle = (pl->viewangle + xtoviewangle[x])>>ANGLETOSKYSHIFT;
+			const INT32 angle = (pl->viewangle + textureviewangle[x]) >> ANGLETOSKYSHIFT;
 			const double ray = ((double)centerx-x) / focallengthf;
 
 

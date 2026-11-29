@@ -1,4 +1,4 @@
-Dylan's Optimized SRB2 Build V1.6.0 - Windows source
+Dylan's Optimized SRB2 Build V1.6.1 - Windows source
 
 Use a 64-bit MinGW-w64 toolchain with GCC, GNU Make, gendef, dlltool, and
 windres. This build uses w64devkit 2.11.0.

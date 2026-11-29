@@ -196,8 +196,7 @@ static void M_Connect(INT32 choice)
 	strlcpy(address, entry->address, sizeof address);
 	SB_Close();
 	M_ClearMenus(false);
-	if (node >= 0) COM_BufAddText(va("connect node %d\n", node));
-	else COM_BufAddText(va("connect \"%s\"\n", address));
+	COM_BufAddText(va("connect node %d \"%s\"\n", node, address));
 }
 
 static void M_Refresh(INT32 choice)

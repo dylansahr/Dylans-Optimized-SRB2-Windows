@@ -438,12 +438,27 @@ static void HWR_DrawTrueColorPatchInCache(GLMipmap_t *mipmap,
 	INT32 pblockwidth, INT32 pblockheight, patch_t *patch)
 {
 	RGBA_t *block = (RGBA_t *)mipmap->data;
-	INT32 x, y;
+	const INT32 width = min(patch->width, pblockwidth);
+	const INT32 height = min(patch->height, pblockheight);
 
-	for (y = 0; y < patch->height && y < pblockheight; y++)
-		for (x = 0; x < patch->width && x < pblockwidth; x++)
-			HWR_BlendTrueColorPixel(&block[(size_t)y * pblockwidth + x],
-				HWR_GetTrueColorPixel(patch, mipmap, x, y), NULL);
+	for (INT32 y = 0; y < height; y++)
+	{
+		RGBA_t *row = block + (size_t)y * pblockwidth;
+		if (!mipmap->colormap)
+		{
+			const RGBA_t *source = patch->hardware_pixels + (size_t)y * patch->width;
+			for (INT32 x = 0; x < width; x++)
+				row[x].rgba = source[x].s.alpha ? source[x].rgba : 0;
+		}
+		else
+		{
+			for (INT32 x = 0; x < width; x++)
+			{
+				const RGBA_t color = HWR_GetTrueColorPixel(patch, mipmap, x, y);
+				row[x].rgba = color.s.alpha ? color.rgba : 0;
+			}
+		}
+	}
 }
 
 static inline boolean HWR_SameTextureRGB(RGBA_t color, RGBA_t key)

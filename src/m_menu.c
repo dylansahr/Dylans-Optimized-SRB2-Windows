@@ -1681,7 +1681,7 @@ static menuitem_t OP_CacheOptionsMenu[] =
 	{IT_STRING | IT_CVAR, NULL, "Retain Texture Cache",       &cv_glretaintextures,    12},
 #endif
 	{IT_STRING | IT_CVAR, NULL, "Precache Level Sounds",      &cv_precachelevelsounds,24},
-	{IT_STRING | IT_CVAR, NULL, "Persistent Checksum Cache", &cv_persistentmd5,       36},
+	{IT_STRING | IT_CVAR, NULL, "Persistent Cache", &cv_persistentmd5,       36},
 };
 
 static menuitem_t OP_ScreenshotOptionsMenu[] =
@@ -2708,22 +2708,25 @@ static void Newgametype_OnChange(void)
 
 static void M_UpdateScreenshotOptionsLayout(void)
 {
-	UINT16 screenshotcompression;
-	UINT16 movieheader;
-	UINT16 moviecapture;
+	const boolean screenshotcustom = cv_screenshot_option.value == 3;
+	const boolean moviecustom = cv_movie_option.value == 3;
+	const boolean bothcustom = screenshotcustom && moviecustom;
+	const UINT16 screenshotheader = bothcustom ? 12 : 16;
+	const UINT16 screenshotstorage = screenshotheader + 6;
+	const UINT16 screenshotcompression = screenshotstorage + (screenshotcustom ? 10 : 5);
+	const UINT16 movieheader = screenshotcompression + (bothcustom ? 11 : 12);
+	const UINT16 moviecapture = movieheader + (moviecustom ? 16 : 11);
 
-
-
-	screenshotcompression = (cv_screenshot_option.value == 3) ? 42 : 27;
+	OP_ScreenshotOptionsMenu[op_screenshot_header].alphaKey = screenshotheader;
+	OP_ScreenshotOptionsMenu[op_screenshot_storagelocation].alphaKey = screenshotstorage;
+	OP_ScreenshotOptionsMenu[op_screenshot_folder].alphaKey = screenshotstorage + 5;
 	OP_ScreenshotOptionsMenu[op_screenshot_png_compression].alphaKey = screenshotcompression;
 	OP_ScreenshotOptionsMenu[op_screenshot_resolution].alphaKey = screenshotcompression + 5;
 
-	movieheader = screenshotcompression + 12;
 	OP_ScreenshotOptionsMenu[op_movie_header].alphaKey = movieheader;
 	OP_ScreenshotOptionsMenu[op_movie_storagelocation].alphaKey = movieheader + 6;
 	OP_ScreenshotOptionsMenu[op_movie_folder].alphaKey = movieheader + 11;
 
-	moviecapture = movieheader + (cv_movie_option.value == 3 ? 26 : 11);
 	OP_ScreenshotOptionsMenu[op_screenshot_capture].alphaKey = moviecapture;
 	OP_ScreenshotOptionsMenu[op_movie_recording_fps].alphaKey = moviecapture + 5;
 	OP_ScreenshotOptionsMenu[op_movie_resolution].alphaKey = moviecapture + 10;
@@ -3685,7 +3688,8 @@ static void M_MenuMouseItem(INT32 item, INT32 x, INT32 y, INT32 h, boolean cente
   return;
  if (centered) left=x-width/2;
  else width=max(width, BASEVIDWIDTH-2*x+4);
- if ((entry->status & IT_TYPE) == IT_CVAR && (entry->status & IT_CVARTYPE) == IT_CV_STRING)
+ if ((entry->status & IT_TYPE) == IT_CVAR && (entry->status & IT_CVARTYPE) == IT_CV_STRING
+     && currentMenu != &OP_ScreenshotOptionsDef)
   h=24;
  M_MenuMouseAdd(item, (entry->status & IT_TYPE) == IT_KEYHANDLER ? 0 : KEY_ENTER,
   left, y-1, width, h+2, NULL, 0, 0, NULL);
@@ -5603,9 +5607,16 @@ static void M_DrawControlsDefMenu(void)
 
 #define scrollareaheight 72
 
+static INT32 M_OptionMenuLastRow(void)
+{
+	if (currentMenu == &OP_ScreenshotOptionsDef)
+		return BASEVIDHEIGHT - STRINGHEIGHT - 2;
+	return currentMenu->y + 2 * scrollareaheight;
+}
+
 static INT32 M_OptionMenuOrigin(void)
 {
-	const INT32 viewport = 2 * scrollareaheight + 1;
+	const INT32 viewport = M_OptionMenuLastRow() - currentMenu->y + 1;
 	INT32 first = 0, last = currentMenu->numitems - 1;
 
 	while (first < last && currentMenu->menuitems[first].status == IT_DISABLED)
@@ -5617,7 +5628,7 @@ static INT32 M_OptionMenuOrigin(void)
 	const INT32 bottom = 2 * currentMenu->menuitems[last].alphaKey;
 	const INT32 selected = 2 * currentMenu->menuitems[itemOn].alphaKey;
 	const INT32 range = max(0, bottom - top - viewport + 1);
-	const INT32 scroll = M_MenuScrollPosition(selected - top - scrollareaheight,
+	const INT32 scroll = M_MenuScrollPosition(selected - top - viewport / 2,
 		range, viewport, BASEVIDWIDTH - 9, currentMenu->y, viewport + STRINGHEIGHT, 24);
 	return currentMenu->y - top - scroll;
 }
@@ -5626,6 +5637,7 @@ static INT32 M_OptionMenuOrigin(void)
 static void M_DrawGenericScrollMenu(void)
 {
 	INT32 x, y, i, max, bottom, tempcentery, cursory = 0;
+	const INT32 lastrow = M_OptionMenuLastRow();
 
 	// DRAW MENU
 	x = currentMenu->x;
@@ -5647,14 +5659,14 @@ static void M_DrawGenericScrollMenu(void)
 
 	for (max = bottom; max > 0; max--)
 	{
-		if (currentMenu->menuitems[max-1].status != IT_DISABLED && currentMenu->menuitems[max-1].alphaKey*2 + tempcentery <= (currentMenu->y + 2*scrollareaheight))
+		if (currentMenu->menuitems[max-1].status != IT_DISABLED && currentMenu->menuitems[max-1].alphaKey*2 + tempcentery <= (lastrow))
 			break;
 	}
 
 	if (i)
 		V_DrawString(currentMenu->x - 20, currentMenu->y, V_YELLOWMAP, "\x1A"); // up arrow
 	if (max != bottom)
-		V_DrawString(currentMenu->x - 20, currentMenu->y + 2*scrollareaheight, V_YELLOWMAP, "\x1B"); // down arrow
+		V_DrawString(currentMenu->x - 20, lastrow, V_YELLOWMAP, "\x1B"); // down arrow
 
 	// draw title (or big pic)
 	M_DrawMenuTitle();
@@ -5698,8 +5710,21 @@ static void M_DrawGenericScrollMenu(void)
 							case IT_CV_INVISSLIDER: // monitor toggles use this
 								break;
 							case IT_CV_STRING:
+								if (currentMenu == &OP_ScreenshotOptionsDef)
+								{
+									const INT32 fieldx = x + V_StringWidth(currentMenu->menuitems[i].text, 0) + 8;
+									const INT32 fieldwidth = BASEVIDWIDTH - x - fieldx;
+									const char *value = cv->string;
+									while (*value && V_ThinStringWidth(value, V_ALLOWLOWERCASE) > fieldwidth - 12)
+										value++;
+									V_DrawFill(fieldx, y - 1, fieldwidth, STRINGHEIGHT + 2, 159);
+									V_DrawThinString(fieldx + 4, y, V_ALLOWLOWERCASE, value);
+									if (skullAnimCounter < 4 && i == itemOn)
+										V_DrawThinString(fieldx + 4 + V_ThinStringWidth(value, V_ALLOWLOWERCASE), y, 0, "_");
+									break;
+								}
 #if 1
-								if (y + 12 > (currentMenu->y + 2*scrollareaheight))
+								if (y + 12 > (lastrow))
 									break;
 								M_DrawTextBox(x, y + 4, MAXSTRINGLENGTH, 1);
 								V_DrawString(x + 8, y + 12, V_ALLOWLOWERCASE, cv->string);
@@ -15561,7 +15586,7 @@ static void M_DrawScreenshotMenu(void)
 		const INT32 y = currentMenu->menuitems[item].alphaKey*2 + tempcentery;
 		INT32 divisor = 1;
 
-		if (y < currentMenu->y || y > currentMenu->y + 2*scrollareaheight)
+		if (y < currentMenu->y || y > M_OptionMenuLastRow())
 			continue;
 
 		V_DrawRightAlignedString(BASEVIDWIDTH - currentMenu->x, y, V_YELLOWMAP,
@@ -15577,7 +15602,7 @@ static void M_DrawScreenshotMenu(void)
 
 
 
-		if (y >= currentMenu->y && y <= currentMenu->y + 2*scrollareaheight)
+		if (y >= currentMenu->y && y <= M_OptionMenuLastRow())
 			V_DrawRightAlignedString(BASEVIDWIDTH - currentMenu->x, y, V_REDMAP, "Yes");
 	}
 #endif

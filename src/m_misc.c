@@ -766,6 +766,20 @@ static void M_CreateScreenShotPalette(void)
 }
 
 #if NUMSCREENS > 2
+#if defined(USE_PNG) && defined(HAVE_THREADS)
+static boolean M_AsyncScreenshotNameTaken(const char *filename);
+#endif
+
+static boolean M_SnapshotNameTaken(const char *pathname, const char *freename)
+{
+	const char *filename = va(pandf, pathname, freename);
+#if defined(USE_PNG) && defined(HAVE_THREADS)
+	if (M_AsyncScreenshotNameTaken(filename))
+		return true;
+#endif
+	return FIL_WriteFileOK(filename);
+}
+
 static const char *Newsnapshotfile(const char *pathname, const char *ext)
 {
 	static char freename[13] = "srb2XXXX.ext";
@@ -783,7 +797,7 @@ static const char *Newsnapshotfile(const char *pathname, const char *ext)
 		freename[6] = (char)('0' + (char)((i/10)%10));
 		freename[7] = (char)('0' + (char)(i%10));
 
-		if (FIL_WriteFileOK(va(pandf,pathname,freename))) // access succeeds
+		if (M_SnapshotNameTaken(pathname, freename))
 			result = 1; // too low
 		else // access fails: equal or too high
 		{
@@ -794,7 +808,7 @@ static const char *Newsnapshotfile(const char *pathname, const char *ext)
 			freename[5] = (char)('0' + (char)(((i-1)/100)%10));
 			freename[6] = (char)('0' + (char)(((i-1)/10)%10));
 			freename[7] = (char)('0' + (char)((i-1)%10));
-			if (!FIL_WriteFileOK(va(pandf,pathname,freename))) // access fails
+			if (!M_SnapshotNameTaken(pathname, freename))
 				result = -1; // too high
 			else
 				break; // not too high, so equal, YAY!
@@ -2117,10 +2131,10 @@ static boolean M_SavePNGConfigured(const char *filename, void *data, int width, 
 
 	png_set_compression_level(png_ptr, compression_level);
 	png_set_compression_mem_level(png_ptr, memory_level);
-	png_set_compression_strategy(png_ptr, strategy);
 	png_set_compression_window_bits(png_ptr, window_bits);
 
 	M_PNGhdr(png_ptr, png_info_ptr, width, height, PLTE);
+	png_set_compression_strategy(png_ptr, strategy);
 
 #ifdef PNG_TEXT_SUPPORTED
 	M_SetPNGText(png_ptr, png_info_ptr, snapshot);
@@ -2167,6 +2181,18 @@ typedef struct
 static I_mutex asyncscreenshot_mutex;
 static asyncscreenshot_t *asyncscreenshot_active;
 static asyncscreenshot_t *asyncscreenshot_pending;
+
+#if NUMSCREENS > 2
+static boolean M_AsyncScreenshotNameTaken(const char *filename)
+{
+	boolean taken;
+	I_lock_mutex(&asyncscreenshot_mutex);
+	taken = (asyncscreenshot_active && !strcmp(asyncscreenshot_active->filename, filename))
+		|| (asyncscreenshot_pending && !strcmp(asyncscreenshot_pending->filename, filename));
+	I_unlock_mutex(asyncscreenshot_mutex);
+	return taken;
+}
+#endif
 
 static void M_AsyncScreenshotWorker(void *userdata)
 {
@@ -2462,7 +2488,10 @@ void M_DoScreenShot(void)
 		if (!linear)
 			goto failure;
 		if (M_StartAsyncScreenshot(va(pandf,pathname,freename), pathname, freename, linear, paletted))
+		{
+			CONS_Printf(M_GetText("Screen shot captured. Saving %s...\n"), freename);
 			return;
+		}
 		free(linear);
 		linear = NULL;
 		goto failure;

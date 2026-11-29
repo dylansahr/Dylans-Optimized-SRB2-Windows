@@ -224,13 +224,8 @@ angle_t R_SpriteRotationAngle(interpmobjstate_t *interp)
 
 INT32 R_GetRollAngle(angle_t rollangle)
 {
-	INT32 ra = AngleFixed(rollangle)>>FRACBITS;
-#if (ROTANGDIFF > 1)
-	ra += (ROTANGDIFF/2);
-#endif
-	ra /= ROTANGDIFF;
-	ra %= ROTANGLES;
-	return ra;
+	const UINT64 rounded = (UINT64)rollangle * ROTANGLES + ((UINT64)1 << 31);
+	return (INT32)((rounded >> 32) % ROTANGLES);
 }
 
 patch_t *Patch_GetRotated(patch_t *patch, INT32 angle, boolean flip)
@@ -319,60 +314,22 @@ rotsprite_t *RotatedPatch_Create(INT32 numangles)
 	return rotsprite;
 }
 
-static void RotatedPatch_CalculateDimensions(
-	INT32 width, INT32 height,
-	fixed_t ca, fixed_t sa,
-	INT32 *newwidth, INT32 *newheight)
-{
-	fixed_t fixedwidth = (width * FRACUNIT);
-	fixed_t fixedheight = (height * FRACUNIT);
-
-	fixed_t w1 = abs(FixedMul(fixedwidth, ca) - FixedMul(fixedheight, sa));
-	fixed_t w2 = abs(FixedMul(-fixedwidth, ca) - FixedMul(fixedheight, sa));
-	fixed_t h1 = abs(FixedMul(fixedwidth, sa) + FixedMul(fixedheight, ca));
-	fixed_t h2 = abs(FixedMul(-fixedwidth, sa) + FixedMul(fixedheight, ca));
-
-	w1 = FixedInt(FixedCeil(w1 + (FRACUNIT/2)));
-	w2 = FixedInt(FixedCeil(w2 + (FRACUNIT/2)));
-	h1 = FixedInt(FixedCeil(h1 + (FRACUNIT/2)));
-	h2 = FixedInt(FixedCeil(h2 + (FRACUNIT/2)));
-
-	*newwidth = max(width, max(w1, w2));
-	*newheight = max(height, max(h1, h2));
-}
-
 boolean RotatedPatch_DoRotation(rotsprite_t *rotsprite, patch_t *patch, INT32 angle, INT32 xpivot, INT32 ypivot, boolean flip)
 {
 	patch_t *rotated;
 	UINT16 *rawdst, *rawconv;
 	size_t size, scratchbytes, cachecost;
-	pictureflags_t bflip = (flip) ? PICFLAGS_XFLIP : 0;
-
+	const pictureflags_t bflip = flip ? PICFLAGS_XFLIP : 0;
 	INT32 width = patch->width;
 	INT32 height = patch->height;
-	INT32 leftoffset = patch->leftoffset;
-	INT32 newwidth, newheight;
+	const INT32 leftoffset = flip ? width - patch->leftoffset : patch->leftoffset;
+	const INT64 pivotx = flip ? (INT64)width - xpivot : xpivot;
+	const INT64 pivoty = ypivot;
+	const INT32 idx = angle + (flip ? rotsprite->angles : 0);
+	INT32 minx, miny, maxx = 0, maxy = 0;
 
-	fixed_t ca = rollcosang[angle];
-	fixed_t sa = rollsinang[angle];
-	fixed_t xcenter, ycenter;
-	INT32 idx = angle;
-	INT32 x, y;
-	INT32 sx, sy;
-	INT32 dx, dy;
-	INT32 ox, oy;
-	INT32 minx, miny, maxx, maxy;
-
-	// Don't cache angle = 0
-	if (angle < 1 || angle >= ROTANGLES)
+	if (angle < 1 || angle >= ROTANGLES || width <= 0 || height <= 0)
 		return false;
-
-	if (flip)
-	{
-		idx += rotsprite->angles;
-		xpivot = width - xpivot;
-		leftoffset = width - leftoffset;
-	}
 
 	if (rotsprite->patches[idx])
 		return true;
@@ -383,39 +340,20 @@ boolean RotatedPatch_DoRotation(rotsprite_t *rotsprite, patch_t *patch, INT32 an
 		return false;
 	}
 
-	// Find the dimensions of the rotated patch.
-	RotatedPatch_CalculateDimensions(width, height, ca, sa, &newwidth, &newheight);
-
-	xcenter = (xpivot * FRACUNIT);
-	ycenter = (ypivot * FRACUNIT);
-
-	if (xpivot != width / 2 || ypivot != height / 2)
-	{
-		if (newwidth > INT32_MAX / 2 || newheight > INT32_MAX / 2)
-		{
-			rotatedcacherejections++;
-			return false;
-		}
-		newwidth *= 2;
-		newheight *= 2;
-	}
-
-	if (newwidth <= 0 || newheight <= 0
-		|| (size_t)newwidth > (size_t)-1 / (size_t)newheight)
-	{
-		rotatedcacherejections++;
-		return false;
-	}
+	const fixed_t ca = rollcosang[angle], sa = rollsinang[angle];
+	const INT64 originx = -pivotx * ca + pivoty * sa;
+	const INT64 originy = -pivotx * sa - pivoty * ca;
+	const INT64 ux = (INT64)width * ca, uy = (INT64)width * sa;
+	const INT64 vx = -(INT64)height * sa, vy = (INT64)height * ca;
+	const INT64 left = (originx + min(0, ux) + min(0, vx)) >> FRACBITS;
+	const INT64 top = (originy + min(0, uy) + min(0, vy)) >> FRACBITS;
+	const INT64 right = (originx + max(0, ux) + max(0, vx) + FRACUNIT - 1) >> FRACBITS;
+	const INT64 bottom = (originy + max(0, uy) + max(0, vy) + FRACUNIT - 1) >> FRACBITS;
+	const INT32 newwidth = (INT32)(right - left), newheight = (INT32)(bottom - top);
 
 	minx = newwidth;
 	miny = newheight;
-	maxx = 0;
-	maxy = 0;
-
-	// Draw the rotated sprite to a temporary buffer.
-	size = (size_t)newwidth * (size_t)newheight;
-	if (!size)
-		size = (size_t)width * (size_t)height;
+	size = (size_t)newwidth * newheight;
 	if (size > (size_t)-1 / sizeof(UINT16))
 	{
 		rotatedcacherejections++;
@@ -427,41 +365,36 @@ boolean RotatedPatch_DoRotation(rotsprite_t *rotsprite, patch_t *patch, INT32 an
 		rotatedcacherejections++;
 		return false;
 	}
-	rawdst = Z_Calloc(size * sizeof(UINT16), PU_STATIC, NULL);
+	rawdst = Z_Calloc(scratchbytes, PU_STATIC, NULL);
 
-	for (dy = 0; dy < newheight; dy++)
+	// Map output pixel centers back into the source around the same pivot.
+	const INT64 startx = pivotx * FRACUNIT + left * ca + top * sa + ((INT64)ca + sa) / 2;
+	const INT64 starty = pivoty * FRACUNIT - left * sa + top * ca + ((INT64)ca - sa) / 2;
+	for (INT32 dy = 0; dy < newheight; dy++)
 	{
-		for (dx = 0; dx < newwidth; dx++)
+		INT64 sx = startx + (INT64)dy * sa;
+		INT64 sy = starty + (INT64)dy * ca;
+		UINT16 *row = rawdst + (size_t)dy * newwidth;
+		for (INT32 dx = 0; dx < newwidth; dx++, sx += ca, sy -= sa)
 		{
-			x = (dx - (newwidth / 2)) * FRACUNIT;
-			y = (dy - (newheight / 2)) * FRACUNIT;
-			sx = FixedMul(x, ca) + FixedMul(y, sa) + xcenter;
-			sy = -FixedMul(x, sa) + FixedMul(y, ca) + ycenter;
+			const INT64 texx = sx >> FRACBITS, texy = sy >> FRACBITS;
+			if (texx < 0 || texy < 0 || texx >= width || texy >= height)
+				continue;
 
-			sx >>= FRACBITS;
-			sy >>= FRACBITS;
-
-			if (sx >= 0 && sy >= 0 && sx < width && sy < height)
+			const UINT8 *pixel = Picture_GetPatchPixel(patch, PICFMT_PATCH, (INT32)texx, (INT32)texy, bflip);
+			if (pixel)
 			{
-				void *input = Picture_GetPatchPixel(patch, PICFMT_PATCH, sx, sy, bflip);
-				if (input != NULL)
-				{
-					rawdst[((size_t)dy * (size_t)newwidth) + (size_t)dx] = (0xFF00 | (*(UINT8 *)input));
-					if (dx < minx)
-						minx = dx;
-					if (dy < miny)
-						miny = dy;
-					if (dx > maxx)
-						maxx = dx;
-					if (dy > maxy)
-						maxy = dy;
-				}
+				row[dx] = 0xFF00 | *pixel;
+				minx = min(minx, dx);
+				miny = min(miny, dy);
+				maxx = max(maxx, dx);
+				maxy = max(maxy, dy);
 			}
 		}
 	}
 
-	ox = (newwidth / 2) + (leftoffset - xpivot);
-	oy = (newheight / 2) + (patch->topoffset - ypivot);
+	INT64 ox = leftoffset - pivotx - left;
+	INT64 oy = patch->topoffset - pivoty - top;
 
 	if (minx <= maxx && miny <= maxy)
 	{
@@ -477,9 +410,9 @@ boolean RotatedPatch_DoRotation(rotsprite_t *rotsprite, patch_t *patch, INT32 an
 
 			src = &rawdst[((size_t)miny * (size_t)newwidth) + (size_t)minx];
 			dest = rawconv;
-			dy = height;
+			INT32 rows = height;
 
-			while (dy--)
+			while (rows--)
 			{
 				M_Memcpy(dest, src, (size_t)width * sizeof(UINT16));
 				dest += width;
@@ -505,6 +438,7 @@ boolean RotatedPatch_DoRotation(rotsprite_t *rotsprite, patch_t *patch, INT32 an
 	}
 
 	if (width > INT16_MAX || height > INT16_MAX
+		|| ox < INT16_MIN || ox > INT16_MAX || oy < INT16_MIN || oy > INT16_MAX
 		|| size > ((size_t)-1 - sizeof(patch_t) - (size_t)width * sizeof(column_t)) / 5
 		|| !RotatedPatch_CacheHasRoom(sizeof(patch_t) + (size_t)width * sizeof(column_t) + size * 5))
 	{
@@ -533,8 +467,8 @@ boolean RotatedPatch_DoRotation(rotsprite_t *rotsprite, patch_t *patch, INT32 an
 	if (rotatedcachecost > rotatedcachehighwater)
 		rotatedcachehighwater = rotatedcachecost;
 
-	rotated->leftoffset = ox;
-	rotated->topoffset = oy;
+	rotated->leftoffset = (INT16)ox;
+	rotated->topoffset = (INT16)oy;
 	return true;
 }
 #endif

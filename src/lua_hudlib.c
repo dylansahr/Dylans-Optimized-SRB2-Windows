@@ -34,6 +34,7 @@
 #define HUDONLY if (!hud_running) return luaL_error(L, "HUD rendering code should not be called outside of rendering hooks!");
 
 boolean hud_running = false;
+static huddrawlist_h hud_drawlist;
 static UINT8 hud_enabled[(hud_MAX/8)+1];
 
 // must match enum hud in lua_hud.h
@@ -679,9 +680,7 @@ static int libd_draw(lua_State *L)
 
 	flags &= ~V_PARAMMASK; // Don't let crashes happen.
 
-	lua_getfield(L, LUA_REGISTRYINDEX, "HUD_DRAW_LIST");
-	list = (huddrawlist_h) lua_touserdata(L, -1);
-	lua_pop(L, 1);
+	list = hud_drawlist;
 
 	if (LUA_HUD_IsDrawListValid(list))
 		LUA_HUD_AddDraw(list, x, y, patch, flags, colormap);
@@ -713,9 +712,7 @@ static int libd_drawScaled(lua_State *L)
 
 	flags &= ~V_PARAMMASK; // Don't let crashes happen.
 
-	lua_getfield(L, LUA_REGISTRYINDEX, "HUD_DRAW_LIST");
-	list = (huddrawlist_h) lua_touserdata(L, -1);
-	lua_pop(L, 1);
+	list = hud_drawlist;
 
 	if (LUA_HUD_IsDrawListValid(list))
 		LUA_HUD_AddDrawScaled(list, x, y, scale, patch, flags, colormap);
@@ -748,9 +745,7 @@ static int libd_drawStretched(lua_State *L)
 
 	flags &= ~V_PARAMMASK; // Don't let crashes happen.
 
-	lua_getfield(L, LUA_REGISTRYINDEX, "HUD_DRAW_LIST");
-	list = (huddrawlist_h) lua_touserdata(L, -1);
-	lua_pop(L, 1);
+	list = hud_drawlist;
 
 	if (LUA_HUD_IsDrawListValid(list))
 		LUA_HUD_AddDrawStretched(list, x, y, hscale, vscale, patch, flags, colormap);
@@ -795,9 +790,7 @@ static int libd_drawCropped(lua_State *L)
 
 	flags &= ~V_PARAMMASK; // Don't let crashes happen.
 
-	lua_getfield(L, LUA_REGISTRYINDEX, "HUD_DRAW_LIST");
-	list = (huddrawlist_h) lua_touserdata(L, -1);
-	lua_pop(L, 1);
+	list = hud_drawlist;
 
 	if (LUA_HUD_IsDrawListValid(list))
 		LUA_HUD_AddDrawCropped(list, x, y, hscale, vscale, patch, flags, colormap, sx, sy, w, h);
@@ -818,9 +811,7 @@ static int libd_drawNum(lua_State *L)
 	flags = luaL_optinteger(L, 4, 0);
 	flags &= ~V_PARAMMASK; // Don't let crashes happen.
 
-	lua_getfield(L, LUA_REGISTRYINDEX, "HUD_DRAW_LIST");
-	list = (huddrawlist_h) lua_touserdata(L, -1);
-	lua_pop(L, 1);
+	list = hud_drawlist;
 
 	if (LUA_HUD_IsDrawListValid(list))
 		LUA_HUD_AddDrawNum(list, x, y, num, flags);
@@ -842,9 +833,7 @@ static int libd_drawPaddedNum(lua_State *L)
 	flags = luaL_optinteger(L, 5, 0);
 	flags &= ~V_PARAMMASK; // Don't let crashes happen.
 
-	lua_getfield(L, LUA_REGISTRYINDEX, "HUD_DRAW_LIST");
-	list = (huddrawlist_h) lua_touserdata(L, -1);
-	lua_pop(L, 1);
+	list = hud_drawlist;
 
 	if (LUA_HUD_IsDrawListValid(list))
 		LUA_HUD_AddDrawPaddedNum(list, x, y, num, digits, flags);
@@ -864,9 +853,7 @@ static int libd_drawFill(lua_State *L)
 
 	HUDONLY
 
-	lua_getfield(L, LUA_REGISTRYINDEX, "HUD_DRAW_LIST");
-	list = (huddrawlist_h) lua_touserdata(L, -1);
-	lua_pop(L, 1);
+	list = hud_drawlist;
 
 	if (LUA_HUD_IsDrawListValid(list))
 		LUA_HUD_AddDrawFill(list, x, y, w, h, c);
@@ -888,9 +875,7 @@ static int libd_drawString(lua_State *L)
 
 	HUDONLY
 
-	lua_getfield(L, LUA_REGISTRYINDEX, "HUD_DRAW_LIST");
-	list = (huddrawlist_h) lua_touserdata(L, -1);
-	lua_pop(L, 1);
+	list = hud_drawlist;
 
 	// okay, sorry, this is kind of ugly
 	if (LUA_HUD_IsDrawListValid(list))
@@ -1004,9 +989,7 @@ static int libd_drawNameTag(lua_State *L)
 
 	flags &= ~V_PARAMMASK; // Don't let crashes happen.
 
-	lua_getfield(L, LUA_REGISTRYINDEX, "HUD_DRAW_LIST");
-	list = (huddrawlist_h) lua_touserdata(L, -1);
-	lua_pop(L, 1);
+	list = hud_drawlist;
 
 	if (LUA_HUD_IsDrawListValid(list))
 		LUA_HUD_AddDrawNameTag(list, x, y, str, flags, basecolor, outlinecolor, basecolormap, outlinecolormap);
@@ -1046,9 +1029,7 @@ static int libd_drawScaledNameTag(lua_State *L)
 
 	flags &= ~V_PARAMMASK; // Don't let crashes happen.
 
-	lua_getfield(L, LUA_REGISTRYINDEX, "HUD_DRAW_LIST");
-	list = (huddrawlist_h) lua_touserdata(L, -1);
-	lua_pop(L, 1);
+	list = hud_drawlist;
 
 	if (LUA_HUD_IsDrawListValid(list))
 		LUA_HUD_AddDrawScaledNameTag(list, x, y, str, flags, scale, basecolor, outlinecolor, basecolormap, outlinecolormap);
@@ -1074,9 +1055,7 @@ static int libd_drawLevelTitle(lua_State *L)
 
 	flags &= ~V_PARAMMASK; // Don't let crashes happen.
 
-	lua_getfield(L, LUA_REGISTRYINDEX, "HUD_DRAW_LIST");
-	list = (huddrawlist_h) lua_touserdata(L, -1);
-	lua_pop(L, 1);
+	list = hud_drawlist;
 
 	if (LUA_HUD_IsDrawListValid(list))
 		LUA_HUD_AddDrawLevelTitle(list, x, y, str, flags);
@@ -1248,9 +1227,7 @@ static int libd_fadeScreen(lua_State *L)
 	if (strength > maxstrength)
 		return luaL_error(L, "%s fade strength %d out of range (0 - %d)", ((color & 0xFF00) ? "COLORMAP" : "TRANSMAP"), strength, maxstrength);
 
-	lua_getfield(L, LUA_REGISTRYINDEX, "HUD_DRAW_LIST");
-	list = (huddrawlist_h) lua_touserdata(L, -1);
-	lua_pop(L, 1);
+	list = hud_drawlist;
 
 	if (strength == maxstrength) // Allow as a shortcut for drawfill...
 	{
@@ -1499,8 +1476,7 @@ void LUA_SetHudHook(int hook, huddrawlist_h list)
 {
 	lua_getref(gL, lib_draw_ref);
 
-	lua_pushlightuserdata(gL, list);
-	lua_setfield(gL, LUA_REGISTRYINDEX, "HUD_DRAW_LIST");
+	hud_drawlist = list;
 
 	switch (hook)
 	{
@@ -1522,4 +1498,10 @@ void LUA_SetHudHook(int hook, huddrawlist_h list)
 		case HUD_HOOK(intermission):
 			lua_pushboolean(gL, stagefailed);
 	}
+}
+
+void LUA_EndHudHook(void)
+{
+	hud_drawlist = NULL;
+	hud_running = false;
 }

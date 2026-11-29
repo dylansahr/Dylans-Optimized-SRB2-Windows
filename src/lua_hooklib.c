@@ -623,10 +623,7 @@ static void call_hud_hooks
 	hud_running = true; // local hook
 	init_hook_call(hook, results, results_handler);
 	call_mapped(hook, &hudHookIds[hook->hook_type]);
-	hud_running = false;
-
-	lua_pushnil(gL);
-	lua_setfield(gL, LUA_REGISTRYINDEX, "HUD_DRAW_LIST");
+	LUA_EndHudHook();
 }
 
 static int call_hooks
@@ -891,16 +888,13 @@ static void hook_think_frame(int type)
 			profile_hook = cv_perfstats.value >= 3
 				|| (cv_luahitchlog.value && PS_DeepProfileActive());
 			if (profile_hook)
-			{
-				lua_pushvalue(gL, -1);/* need the function again */
 				time_taken = I_GetPreciseTime();
-			}
 
 			call_single_hook(&hook);
 
 			if (profile_hook)
 			{
-				lua_Debug ar;
+				char *source = hookRefs[hook.id].source;
 				char description[LUA_IDSIZE + 64];
 				precise_t hook_started = time_taken;
 				boolean describe;
@@ -908,25 +902,21 @@ static void hook_think_frame(int type)
 				describe = cv_perfstats.value >= 3
 					|| (cv_luahitchlog.value
 						&& time_taken >= I_GetPrecisePrecision()/10000);
-				if (describe)
-					lua_getinfo(gL, ">S", &ar);
-				else
-					lua_pop(gL, 1);
 				if (cv_perfstats.value >= 3)
 				{
 					if (type == HOOK(PreThinkFrame))
-						PS_SetPreThinkFrameHookInfo(hook_index, time_taken, ar.short_src);
+						PS_SetPreThinkFrameHookInfo(hook_index, time_taken, source);
 					else if (type == HOOK(ThinkFrame))
-						PS_SetThinkFrameHookInfo(hook_index, time_taken, ar.short_src);
+						PS_SetThinkFrameHookInfo(hook_index, time_taken, source);
 					else if (type == HOOK(PostThinkFrame))
-						PS_SetPostThinkFrameHookInfo(hook_index, time_taken, ar.short_src);
+						PS_SetPostThinkFrameHookInfo(hook_index, time_taken, source);
 				}
 
 #if defined(_WIN32) && !defined(DEDICATED)
 				if (cv_luahitchlog.value && describe)
 				{
 					snprintf(description, sizeof description, "Lua %s hook (%s)",
-						hookNames[type], ar.short_src);
+						hookNames[type], source);
 					description[sizeof description - 1] = '\0';
 					PS_RecordLuaHook(description, time_taken);
 					I_ReportHitch(description, hook_started, 25);

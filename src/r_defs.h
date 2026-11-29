@@ -868,6 +868,11 @@ typedef struct
 } rotsprite_t;
 #endif
 
+typedef struct
+{
+	UINT16 first, end;
+} patchrowbounds_t;
+
 // Patches.
 // A patch holds one or more columns.
 // Patches are used for sprites and all masked pictures, and we compose
@@ -892,6 +897,7 @@ typedef struct
 
 	void *hardware; // OpenGL patch, allocated whenever necessary
 	void *flats[4]; // The patch as flats
+	patchrowbounds_t *flatrowbounds;
 
 #ifdef ROTSPRITE
 	rotsprite_t *rotated; // Rotated patches

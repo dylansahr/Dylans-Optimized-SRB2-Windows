@@ -772,7 +772,6 @@ void R_InitSprites(void)
 	size_t i;
 #ifdef ROTSPRITE
 	INT32 angle;
-	float fa;
 #endif
 
 	for (i = 0; i < MAXVIDWIDTH; i++)
@@ -781,9 +780,9 @@ void R_InitSprites(void)
 #ifdef ROTSPRITE
 	for (angle = 1; angle < ROTANGLES; angle++)
 	{
-		fa = ANG2RAD(FixedAngle((ROTANGDIFF * angle)<<FRACBITS));
-		rollcosang[angle] = FLOAT_TO_FIXED(cos(-fa));
-		rollsinang[angle] = FLOAT_TO_FIXED(sin(-fa));
+		const double radians = -(ROTANGDIFF * angle) * ((double)M_PIl / 180.0);
+		rollcosang[angle] = (fixed_t)llround(cos(radians) * FRACUNIT);
+		rollsinang[angle] = (fixed_t)llround(sin(radians) * FRACUNIT);
 	}
 #endif
 
@@ -987,6 +986,82 @@ void R_DrawFlippedMaskedColumn(column_t *column, unsigned lengthcol)
 	dc_texturemid = basetexturemid;
 }
 
+typedef struct
+{
+	INT32 top;
+	INT32 height;
+} sprite_rows_t;
+
+static boolean R_SetSpriteRows(sprite_rows_t *rows, INT32 sourceheight)
+{
+	const INT64 height = ((INT64)spryscale * sourceheight + FRACUNIT/2) >> FRACBITS;
+	if (height < 1)
+		return false;
+
+	const INT64 sourcefrac = (INT64)sourceheight * FRACUNIT;
+	const INT64 step = sourcefrac / height;
+	const INT64 top = ((INT64)sprtopscreen + FRACUNIT/2) >> FRACBITS;
+	const INT64 texturemid = step/2 - (((top * FRACUNIT - centeryfrac) * step) >> FRACBITS);
+
+	if (step < 1 || texturemid > INT32_MAX || texturemid - sourcefrac < INT32_MIN)
+		return false;
+
+	rows->top = (INT32)top;
+	rows->height = (INT32)height;
+	dc_iscale = (fixed_t)step;
+	dc_texturemid = (fixed_t)texturemid;
+	return true;
+}
+
+// Find the first screen row whose sample reaches this source row.
+static inline INT32 R_SpriteRowBoundary(const sprite_rows_t *rows, INT32 source)
+{
+	const UINT32 step = (UINT32)dc_iscale;
+	const UINT32 sample = step/2;
+	const UINT32 limit = (UINT32)source << FRACBITS;
+	if (limit <= sample)
+		return rows->top;
+
+	const UINT32 offset = (limit - sample + step - 1) / step;
+	return rows->top + (INT32)min(offset, (UINT32)rows->height);
+}
+
+static void R_DrawSpriteColumnRows(column_t *column, INT32 sourceheight,
+	boolean flipped, const sprite_rows_t *rows)
+{
+	const INT32 ceiling = max(0, mceilingclip[dc_x] + 1);
+	const INT32 floor = min(vid.height, mfloorclip[dc_x]);
+	if (floor <= ceiling)
+		return;
+
+	const fixed_t texturemid = dc_texturemid;
+	for (unsigned i = 0; i < column->num_posts; i++)
+	{
+		const post_t *post = &column->posts[i];
+		const INT32 start = flipped ? sourceheight - post->length - post->topdelta : post->topdelta;
+		const INT32 end = start + post->length;
+		if (!post->length || start < 0 || end > sourceheight)
+			continue;
+
+		dc_yl = max(ceiling, R_SpriteRowBoundary(rows, start));
+		dc_yh = min(floor, R_SpriteRowBoundary(rows, end)) - 1;
+		if (dc_yh < dc_yl || dc_yh <= 0)
+			continue;
+
+		dc_postlength = post->length;
+		dc_texturemid = texturemid - (start << FRACBITS);
+
+		if (flipped)
+			R_DrawFlippedPost(column->pixels + post->data_offset, post->length, colfunc);
+		else
+		{
+			dc_source = column->pixels + post->data_offset;
+			colfunc();
+		}
+	}
+	dc_texturemid = texturemid;
+}
+
 UINT8 *R_GetTranslationForThing(mobj_t *mobj, skincolornum_t color, UINT16 translation)
 {
 	INT32 skinnum = TC_DEFAULT;
@@ -1057,6 +1132,8 @@ static void R_DrawVisSprite(vissprite_t *vis)
 	INT32 x1, x2;
 	INT64 overflow_test;
 	unsigned lengthcol;
+	sprite_rows_t rows = {0};
+	const boolean flipped = (vis->cut & SC_VFLIP) != 0;
 
 	if (!patch)
 		return;
@@ -1124,7 +1201,8 @@ static void R_DrawVisSprite(vissprite_t *vis)
 		{
 			vis->scale = FixedMul(vis->scale, this_scale);
 			vis->scalestep = FixedMul(vis->scalestep, this_scale);
-			vis->xiscale = FixedDiv(vis->xiscale, this_scale);
+			if (!(vis->cut & SC_SNAPX))
+				vis->xiscale = FixedDiv(vis->xiscale, this_scale);
 			vis->cut |= SC_ISSCALED;
 		}
 		dc_texturemid = FixedDiv(dc_texturemid, this_scale);
@@ -1137,7 +1215,8 @@ static void R_DrawVisSprite(vissprite_t *vis)
 		sprtopscreen = centeryfrac - FixedMul(dc_texturemid, spryscale);
 		sprtopscreen += vis->shear.tan * vis->shear.offset;
 		dc_iscale = FixedDiv(FRACUNIT, vis->scale);
-		if (!(vis->cut & (SC_SHADOW|SC_SHEAR)) && !vis->shear.tan)
+		if (!(vis->cut & (SC_SHADOW|SC_SHEAR)) && !vis->shear.tan
+			&& (!(vis->cut & SC_SNAPX) || !R_SetSpriteRows(&rows, patch->height)))
 		{
 			const INT64 top = ((INT64)sprtopscreen + FRACUNIT/2) & ~(INT64)(FRACUNIT - 1);
 			const INT64 texturemid = (INT64)dc_texturemid
@@ -1167,7 +1246,7 @@ static void R_DrawVisSprite(vissprite_t *vis)
 	if (vis->x2 >= vid.width)
 		vis->x2 = vid.width-1;
 
-	localcolfunc = (vis->cut & SC_VFLIP) ? R_DrawFlippedMaskedColumn : R_DrawMaskedColumn;
+	localcolfunc = flipped ? R_DrawFlippedMaskedColumn : R_DrawMaskedColumn;
 	lengthcol = patch->height;
 	pwidth = patch->width;
 
@@ -1219,7 +1298,10 @@ static void R_DrawVisSprite(vissprite_t *vis)
 			if ((UINT64)texcolumn >= (UINT32)pwidth)
 				continue;
 			column = &patch->columns[texcolumn];
-			localcolfunc (column, lengthcol);
+			if (rows.height)
+				R_DrawSpriteColumnRows(column, patch->height, flipped, &rows);
+			else
+				localcolfunc(column, lengthcol);
 		}
 	}
 
@@ -2242,6 +2324,7 @@ static void R_ProjectSprite(mobj_t *thing)
 				return;
 			x1 = (INT32)first;
 			x2 = (INT32)last;
+			cut |= SC_SNAPX;
 		}
 		else
 		{
@@ -2561,29 +2644,38 @@ static void R_ProjectSprite(mobj_t *thing)
 
 	if (shadowdraw || shadoweffects)
 	{
+		vis->cut &= ~SC_SNAPX;
 		iscale = (patch->width<<FRACBITS)/(x2-x1+1); // fuck it
 		x1 += (x2-x1)/2; // reusing x1 variable
 		vis->shear.offset = vis->x1-x1;
+	}
+	else if (vis->cut & SC_SNAPX)
+	{
+		// Keep texel sampling tied to the same rounded width as the sprite bounds.
+		iscale = spr_width / (x2 - x1 + 1);
 	}
 	else
 		iscale = maptilted ? FRACUNIT : FixedDiv(FRACUNIT, vis->xscale);
 
 	vis->shadowscale = shadowscale;
 
+	const fixed_t sample_center = (vis->cut & SC_SNAPX) ? iscale / 2 : 0;
 	if (flip)
 	{
-		vis->startfrac = spr_width-1;
+		vis->startfrac = spr_width - 1 - sample_center;
 		vis->xiscale = -iscale;
 	}
 	else
 	{
-		vis->startfrac = 0;
+		vis->startfrac = sample_center;
 		vis->xiscale = iscale;
 	}
 
 	if (!maptilted && vis->x1 > x1)
 	{
-		vis->startfrac += FixedDiv(vis->xiscale, this_scale) * (vis->x1 - x1);
+		const fixed_t clipstep = (vis->cut & SC_SNAPX) ? vis->xiscale
+			: FixedDiv(vis->xiscale, this_scale);
+		vis->startfrac += clipstep * (vis->x1 - x1);
 		vis->scale += FixedMul(scalestep, spriteyscale) * (vis->x1 - x1);
 	}
 
@@ -3659,16 +3751,11 @@ static void R_ClipVisSprite(vissprite_t *spr, INT32 x1, INT32 x2, portal_t* port
 	// The first drawseg that has a greater scale
 	//  is the clip seg.
 	//SoM: 4/8/2000:
-	// Pointer check was originally nonportable
-	// and buggy, by going past LEFT end of array:
-
-	// e6y: optimization
-	if (drawsegs_xrange_size)
+	if (drawsegs_xrange_count)
 	{
-		const drawseg_xrange_item_t *last = &drawsegs_xrange[drawsegs_xrange_count - 1];
-		drawseg_xrange_item_t *curr = &drawsegs_xrange[-1];
+		const drawseg_xrange_item_t *end = drawsegs_xrange + drawsegs_xrange_count;
 
-		while (++curr <= last)
+		for (const drawseg_xrange_item_t *curr = drawsegs_xrange; curr < end; curr++)
 		{
 			// determine if the drawseg obscures the sprite
 			if (curr->x1 > x2 || curr->x2 < x1)
@@ -3693,25 +3780,21 @@ static void R_ClipVisSprite(vissprite_t *spr, INT32 x1, INT32 x2, portal_t* port
 				scale = ds->scale2;
 			}
 
-			if (scale < spr->sortscale ||
-				(lowscale < spr->sortscale &&
-				 !R_PointOnSegSide (spr->gx, spr->gy, ds->curline)))
-			{
-				// seg is behind sprite
+			if (scale < spr->sortscale)
 				continue;
-			}
 
-			r1 = ds->x1 < x1 ? x1 : ds->x1;
-			r2 = ds->x2 > x2 ? x2 : ds->x2;
-
-			// clip this piece of the sprite
 			silhouette = ds->silhouette;
-
 			if (spr->gz >= ds->bsilheight)
 				silhouette &= ~SIL_BOTTOM;
-
 			if (spr->gzt <= ds->tsilheight)
 				silhouette &= ~SIL_TOP;
+
+			if (!silhouette || (lowscale < spr->sortscale
+				&& !R_PointOnSegSide(spr->gx, spr->gy, ds->curline)))
+				continue;
+
+			r1 = max(ds->x1, x1);
+			r2 = min(ds->x2, x2);
 
 			if (silhouette == SIL_BOTTOM)
 			{

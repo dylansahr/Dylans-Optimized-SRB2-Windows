@@ -55,7 +55,7 @@ typedef struct drawitem_s {
 	fixed_t sy;
 	INT32 num;
 	INT32 digits;
-	const char *str;
+	size_t str_offset;
 	UINT16 color;
 	UINT8 strength;
 	INT32 align;
@@ -116,21 +116,7 @@ huddrawlist_h LUA_HUD_CreateDrawList(void)
 
 void LUA_HUD_ClearDrawList(huddrawlist_h list)
 {
-	// rather than deallocate, we'll just save the existing allocation and empty
-	// it out for reuse
-
-	// this memset probably isn't necessary
-	if (list->items)
-	{
-		memset(list->items, 0, sizeof(drawitem_t) * list->items_capacity);
-	}
-
 	list->items_len = 0;
-
-	if (list->strbuf)
-	{
-		list->strbuf[0] = 0;
-	}
 	list->strbuf_len = 0;
 }
 
@@ -142,6 +128,8 @@ void LUA_HUD_DestroyDrawList(huddrawlist_h list)
 	{
 		Z_Free(list->items);
 	}
+	if (list->strbuf)
+		Z_Free(list->strbuf);
 	Z_Free(list);
 }
 
@@ -169,32 +157,24 @@ static size_t AllocateDrawItem(huddrawlist_h list)
 // copy string to list's internal string buffer
 // lua can deallocate the string before we get to use it, so it's important to
 // keep our own copy
-static const char *CopyString(huddrawlist_h list, const char* str)
+static size_t CopyString(huddrawlist_h list, const char *str)
 {
-	size_t lenstr;
+	const size_t offset = list->strbuf_len;
+	const size_t length = strlen(str) + 1;
+	const size_t needed = offset + length;
 
-	if (!list) I_Error("can't allocate string; invalid list");
-	lenstr = strlen(str);
-	if (list->strbuf_capacity <= list->strbuf_len + lenstr + 1)
+	if (list->strbuf_capacity < needed)
 	{
-		const char *old_offset = list->strbuf;
-		size_t i;
-		if (list->strbuf_capacity == 0) list->strbuf_capacity = 256;
-		while (list->strbuf_capacity <= list->strbuf_len + lenstr + 1)
+		if (!list->strbuf_capacity)
+			list->strbuf_capacity = 256;
+		while (list->strbuf_capacity < needed)
 			list->strbuf_capacity *= 2;
-		list->strbuf = (char*) Z_Realloc(list->strbuf, sizeof(char) * list->strbuf_capacity, PU_STATIC, NULL);
-
-		// align the string pointers to make sure old pointers don't point towards invalid addresses
-		// this is necessary since Z_ReallocAlign might actually move the string buffer in memory
-		for (i = 0; i < list->items_len; i++)
-		{
-			list->items[i].str += list->strbuf - old_offset;
-		}
+		list->strbuf = Z_Realloc(list->strbuf, list->strbuf_capacity, PU_STATIC, NULL);
 	}
-	const char *result = (const char *) &list->strbuf[list->strbuf_len];
-	strncpy(&list->strbuf[list->strbuf_len], str, lenstr + 1);
-	list->strbuf_len += lenstr + 1;
-	return result;
+
+	memcpy(list->strbuf + offset, str, length);
+	list->strbuf_len = needed;
+	return offset;
 }
 
 void LUA_HUD_AddDraw(
@@ -360,7 +340,7 @@ void LUA_HUD_AddDrawString(
 	item->type = DI_DrawString;
 	item->x = x;
 	item->y = y;
-	item->str = CopyString(list, str);
+	item->str_offset = CopyString(list, str);
 	item->flags = flags;
 	item->align = align;
 }
@@ -382,7 +362,7 @@ void LUA_HUD_AddDrawNameTag(
 	item->type = DI_DrawNameTag;
 	item->x = x;
 	item->y = y;
-	item->str = CopyString(list, str);
+	item->str_offset = CopyString(list, str);
 	item->flags = flags;
 	item->basecolor = basecolor;
 	item->outlinecolor = outlinecolor;
@@ -408,7 +388,7 @@ void LUA_HUD_AddDrawScaledNameTag(
 	item->type = DI_DrawScaledNameTag;
 	item->x = x;
 	item->y = y;
-	item->str = CopyString(list, str);
+	item->str_offset = CopyString(list, str);
 	item->flags = flags;
 	item->scale = scale;
 	item->basecolor = basecolor;
@@ -430,7 +410,7 @@ void LUA_HUD_AddDrawLevelTitle(
 	item->type = DI_DrawLevelTitle;
 	item->x = x;
 	item->y = y;
-	item->str = CopyString(list, str);
+	item->str_offset = CopyString(list, str);
 	item->flags = flags;
 }
 
@@ -487,89 +467,89 @@ void LUA_HUD_DrawList(huddrawlist_h list)
 				{
 				// hu_font
 				case align_left:
-					V_DrawString(item->x, item->y, item->flags, item->str);
+					V_DrawString(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_center:
-					V_DrawCenteredString(item->x, item->y, item->flags, item->str);
+					V_DrawCenteredString(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_right:
-					V_DrawRightAlignedString(item->x, item->y, item->flags, item->str);
+					V_DrawRightAlignedString(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_fixed:
-					V_DrawStringAtFixed(item->x, item->y, item->flags, item->str);
+					V_DrawStringAtFixed(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_fixedcenter:
-					V_DrawCenteredStringAtFixed(item->x, item->y, item->flags, item->str);
+					V_DrawCenteredStringAtFixed(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_fixedright:
-					V_DrawRightAlignedStringAtFixed(item->x, item->y, item->flags, item->str);
+					V_DrawRightAlignedStringAtFixed(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				// hu_font, 0.5x scale
 				case align_small:
-					V_DrawSmallString(item->x, item->y, item->flags, item->str);
+					V_DrawSmallString(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_smallfixed:
-					V_DrawSmallStringAtFixed(item->x, item->y, item->flags, item->str);
+					V_DrawSmallStringAtFixed(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_smallfixedcenter:
-					V_DrawCenteredSmallStringAtFixed(item->x, item->y, item->flags, item->str);
+					V_DrawCenteredSmallStringAtFixed(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_smallfixedright:
-					V_DrawRightAlignedSmallStringAtFixed(item->x, item->y, item->flags, item->str);
+					V_DrawRightAlignedSmallStringAtFixed(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_smallcenter:
-					V_DrawCenteredSmallString(item->x, item->y, item->flags, item->str);
+					V_DrawCenteredSmallString(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_smallright:
-					V_DrawRightAlignedSmallString(item->x, item->y, item->flags, item->str);
+					V_DrawRightAlignedSmallString(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_smallthin:
-					V_DrawSmallThinString(item->x, item->y, item->flags, item->str);
+					V_DrawSmallThinString(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_smallthincenter:
-					V_DrawCenteredSmallThinString(item->x, item->y, item->flags, item->str);
+					V_DrawCenteredSmallThinString(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_smallthinright:
-					V_DrawRightAlignedSmallThinString(item->x, item->y, item->flags, item->str);
+					V_DrawRightAlignedSmallThinString(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_smallthinfixed:
-					V_DrawSmallThinStringAtFixed(item->x, item->y, item->flags, item->str);
+					V_DrawSmallThinStringAtFixed(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_smallthinfixedcenter:
-					V_DrawCenteredSmallThinStringAtFixed(item->x, item->y, item->flags, item->str);
+					V_DrawCenteredSmallThinStringAtFixed(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_smallthinfixedright:
-					V_DrawRightAlignedSmallThinStringAtFixed(item->x, item->y, item->flags, item->str);
+					V_DrawRightAlignedSmallThinStringAtFixed(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				// tny_font
 				case align_thin:
-					V_DrawThinString(item->x, item->y, item->flags, item->str);
+					V_DrawThinString(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_thincenter:
-					V_DrawCenteredThinString(item->x, item->y, item->flags, item->str);
+					V_DrawCenteredThinString(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_thinright:
-					V_DrawRightAlignedThinString(item->x, item->y, item->flags, item->str);
+					V_DrawRightAlignedThinString(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_thinfixed:
-					V_DrawThinStringAtFixed(item->x, item->y, item->flags, item->str);
+					V_DrawThinStringAtFixed(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_thinfixedcenter:
-					V_DrawCenteredThinStringAtFixed(item->x, item->y, item->flags, item->str);
+					V_DrawCenteredThinStringAtFixed(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				case align_thinfixedright:
-					V_DrawRightAlignedThinStringAtFixed(item->x, item->y, item->flags, item->str);
+					V_DrawRightAlignedThinStringAtFixed(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 					break;
 				}
 				break;
 			case DI_DrawNameTag:
-				V_DrawNameTag(item->x, item->y, item->flags, FRACUNIT, item->basecolormap, item->outlinecolormap, item->str);
+				V_DrawNameTag(item->x, item->y, item->flags, FRACUNIT, item->basecolormap, item->outlinecolormap, list->strbuf + item->str_offset);
 				break;
 			case DI_DrawScaledNameTag:
-				V_DrawNameTag(FixedInt(item->x), FixedInt(item->y), item->flags, item->scale, item->basecolormap, item->outlinecolormap, item->str);
+				V_DrawNameTag(FixedInt(item->x), FixedInt(item->y), item->flags, item->scale, item->basecolormap, item->outlinecolormap, list->strbuf + item->str_offset);
 				break;
 			case DI_DrawLevelTitle:
-				V_DrawLevelTitle(item->x, item->y, item->flags, item->str);
+				V_DrawLevelTitle(item->x, item->y, item->flags, list->strbuf + item->str_offset);
 				break;
 			case DI_FadeScreen:
 				V_DrawFadeScreen(item->color, item->strength);

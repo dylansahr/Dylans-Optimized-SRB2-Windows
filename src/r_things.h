@@ -159,6 +159,7 @@ typedef enum
 	SC_SPLAT      = 1<<13,
 	SC_BBOX       = 1<<14,
 	SC_MAPTILT    = 1<<15,
+	SC_SNAPX      = 1<<16,
 	// masks
 	SC_CUTMASK    = SC_TOP|SC_BOTTOM|SC_NOTVISIBLE,
 	SC_FLAGMASK   = ~SC_CUTMASK

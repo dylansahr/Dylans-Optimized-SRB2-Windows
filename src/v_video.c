@@ -90,16 +90,44 @@ const RGBA_t *V_FinishSoftwareColors(void)
 	if (!V_HasSoftwareColors())
 		return NULL;
 
-	const RGBA_t *palette = V_SoftwarePalette();
-	const size_t count = (size_t)vid.width * vid.height;
-	for (size_t i = 0; i < count; i++)
-	{
-		if (software_color_frame[i].s.alpha)
-			continue;
+	RGBA_t palette[256];
+	memcpy(palette, V_SoftwarePalette(), sizeof palette);
+	for (size_t i = 0; i < 256; i++)
+		palette[i].s.alpha = 0;
 
-		RGBA_t color = palette[screens[0][i]];
-		color.s.alpha = 0;
-		software_color_frame[i] = color;
+	RGBA_t *colors = software_color_frame;
+	const UINT8 *indices = screens[0];
+	const size_t count = (size_t)vid.width * vid.height;
+	size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+	const __m128i alpha_mask = _mm_set1_epi32((INT32)0xff000000u);
+	for (; count - i >= 4; i += 4)
+	{
+		const __m128i pixels = _mm_loadu_si128((const __m128i *)(colors + i));
+		const __m128i unset = _mm_cmpeq_epi32(_mm_and_si128(pixels, alpha_mask), _mm_setzero_si128());
+		const INT32 mask = _mm_movemask_epi8(unset);
+
+		if (mask == 0xffff)
+		{
+			colors[i] = palette[indices[i]];
+			colors[i + 1] = palette[indices[i + 1]];
+			colors[i + 2] = palette[indices[i + 2]];
+			colors[i + 3] = palette[indices[i + 3]];
+		}
+		else if (mask)
+		{
+			for (size_t j = 0; j < 4; j++)
+			{
+				if (mask & (1 << (4 * j)))
+					colors[i + j] = palette[indices[i + j]];
+			}
+		}
+	}
+#endif
+	for (; i < count; i++)
+	{
+		if (!colors[i].s.alpha)
+			colors[i] = palette[indices[i]];
 	}
 	return software_color_frame;
 }
@@ -201,6 +229,9 @@ static void V_BlendSoftwareColorSpan(UINT8 *start, size_t count,
 		{
 			const __m128i pixels = _mm_loadu_si128((const __m128i *)(dest + i));
 			const __m128i unset = _mm_cmpeq_epi32(_mm_and_si128(pixels, alpha_mask), zero);
+			if (_mm_movemask_epi8(unset) == 0xffff)
+				continue;
+
 			__m128i low = _mm_add_epi16(foreground,
 				_mm_mullo_epi16(_mm_unpacklo_epi8(pixels, zero), background_weight));
 			__m128i high = _mm_add_epi16(foreground,
@@ -827,33 +858,99 @@ static void V_DrawLargeSoftwarePatch(patch_t *patch, INT32 x, INT32 y,
 	if (right <= left || bottom <= top)
 		return;
 
-
-
-	Patch_GenerateFlat(patch, 0);
+	const patchrowbounds_t *bounds = Patch_GetFlatRowBounds(patch);
 	const UINT16 *flat = patch->flats[0];
 	const RGBA_t *palette = colors ? V_SoftwarePalette() : NULL;
 	const UINT64 firstcol = colphase + (UINT64)(left - x) * colstep;
+	const UINT64 lastcol = firstcol + (UINT64)(right - left - 1) * colstep;
 	UINT64 row = rowphase + (UINT64)(top - y) * rowstep;
+	size_t previous_row = (size_t)-1;
+	INT32 draw_left = left;
+	INT32 draw_right = right;
+	UINT64 draw_col = firstcol;
+	boolean copy_row = false;
 	for (INT32 dy = top; dy < bottom; dy++, row += rowstep)
 	{
-		const size_t offset = (size_t)(row >> STRETCHED_PATCH_FRACBITS) * patch->width;
-		const UINT16 *source = flat + offset;
-		const RGBA_t *pngrow = png ? png + offset : NULL;
+		const size_t source_row = (size_t)(row >> STRETCHED_PATCH_FRACBITS);
+		if (source_row != previous_row)
+		{
+			const UINT64 start = (UINT64)bounds[source_row].first << STRETCHED_PATCH_FRACBITS;
+			const UINT64 end = (UINT64)bounds[source_row].end << STRETCHED_PATCH_FRACBITS;
+			previous_row = source_row;
+			copy_row = false;
+			draw_left = left;
+			draw_right = left;
+			if (start < end && end > firstcol && start <= lastcol)
+			{
+				// Round up to the first destination sample inside each bound.
+				if (start > firstcol)
+					draw_left += 1 + (INT32)((start - firstcol - 1) / colstep);
+				draw_right = end <= lastcol
+					? left + 1 + (INT32)((end - firstcol - 1) / colstep) : right;
+				draw_col = firstcol + (UINT64)(draw_left - left) * colstep;
+			}
+		}
+		if (draw_left >= draw_right)
+			continue;
+
 		const size_t destoffset = (size_t)dy * vid.width;
 		UINT8 *dest = screens[0] + destoffset;
 		RGBA_t *drawcolors = colors ? colors + destoffset : NULL;
-		UINT64 col = firstcol;
-		for (INT32 dx = left; dx < right; dx++, col += colstep)
+		if (copy_row)
+		{
+			const size_t span = (size_t)(draw_right - draw_left);
+			memcpy(dest + draw_left, dest - vid.width + draw_left, span);
+			if (drawcolors)
+				memcpy(drawcolors + draw_left, drawcolors - vid.width + draw_left, span * sizeof(*drawcolors));
+			continue;
+		}
+
+		const size_t offset = source_row * patch->width;
+		const UINT16 *source = flat + offset;
+		const RGBA_t *pngrow = png ? png + offset : NULL;
+		UINT64 col = draw_col;
+		// Repeated rows are independent of the background only if every sample is opaque.
+		copy_row = true;
+		if (drawcolors && pngrow)
+		{
+			for (INT32 dx = draw_left; dx < draw_right; dx++, col += colstep)
+			{
+				const size_t sx = col >> STRETCHED_PATCH_FRACBITS;
+				const UINT16 sample = source[sx];
+				if (!(sample & 0xff00))
+				{
+					copy_row = false;
+					continue;
+				}
+
+				const UINT8 index = (UINT8)sample;
+				const RGBA_t color = pngrow[sx];
+				if (color.s.alpha == 255)
+					drawcolors[dx] = color;
+				else
+				{
+					copy_row = false;
+					V_WriteSoftwarePatchColor(drawcolors + dx, &color, palette,
+						dest[dx], index, index, 255, AST_TRANSLUCENT);
+				}
+				dest[dx] = index;
+			}
+			continue;
+		}
+
+		for (INT32 dx = draw_left; dx < draw_right; dx++, col += colstep)
 		{
 			const size_t sx = col >> STRETCHED_PATCH_FRACBITS;
 			const UINT16 sample = source[sx];
 			if (!(sample & 0xff00))
+			{
+				copy_row = false;
 				continue;
+			}
 
 			const UINT8 index = (UINT8)sample;
 			if (drawcolors)
-				V_WriteSoftwarePatchColor(drawcolors + dx, pngrow ? pngrow + sx : NULL,
-					palette, dest[dx], index, index, 255, AST_TRANSLUCENT);
+				drawcolors[dx].rgba = 0;
 			dest[dx] = index;
 		}
 	}
@@ -1083,7 +1180,8 @@ void V_DrawStretchyFixedPatch(fixed_t x, fixed_t y, fixed_t pscale, fixed_t vsca
 	RGBA_t *colors = V_GetSoftwarePatchColors(scrn & V_PARAMMASK, png);
 	if (!(scrn & (V_PARAMMASK | V_FLIP)) && !alphalevel && !blendmode
 		&& !colormap && vid.bpp == 1 && vid.rowbytes == (size_t)vid.width
-		&& patch->width >= 64 && patch->height >= 64)
+		&& patch->width >= 64
+		&& (patch->height >= 64 || (png && patch->width * patch->height >= 64 * 64)))
 	{
 		V_DrawLargeSoftwarePatch(patch, x, y, colfrac, rowfrac, colphase, rowphase, png, colors);
 		return;

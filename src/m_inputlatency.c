@@ -194,7 +194,7 @@ static void M_PrintInputLatency(void)
 	const input_latency_sample_t *last = &samples[(next_sample + INPUT_LATENCY_SAMPLES - 1) % INPUT_LATENCY_SAMPLES];
 	const double ms_per_count = 1000.0 / I_GetPrecisePrecision();
 	const char *const labels[] = {
-		"Input event to command", "Command to send", "Send to server update",
+		"Polled input to command", "Command to send", "Send to server update",
 		"Waiting in tick queue", "Processing game tick", "Game tick to present", "Total"
 	};
 	CONS_Printf("Last press %s. %u recent %s samples.\n",
@@ -240,7 +240,7 @@ static void Command_InputLatency(void)
 	{
 		inputlatency_recording = false;
 		M_InputLatencyCancel();
-		CONS_Printf("Input latency recording off.\n");
+		M_PrintInputLatency();
 	}
 	else
 		CONS_Printf("inputlatency [on|off]\n");

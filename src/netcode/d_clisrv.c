@@ -141,7 +141,7 @@ static CV_PossibleValue_t netticbuffer_cons_t[] = {{0, "MIN"}, {3, "MAX"}, {0, N
 consvar_t cv_netticbuffer = CVAR_INIT ("netticbuffer", "1", CV_SAVE, netticbuffer_cons_t, NULL);
 
 static CV_PossibleValue_t netlowlatency_cons_t[] = {
-	{0, "Off"}, {1, "On"}, {2, "Adaptive"}, {3, "Maximum"}, {0, NULL}};
+	{0, "Off"}, {1, "On"}, {2, "Adaptive"}, {0, NULL}};
 static void D_NetLatencyModeChanged(void);
 consvar_t cv_netlowlatency = CVAR_INIT ("netlowlatency", "Adaptive", CV_SAVE|CV_CALL|CV_NOINIT,
 	netlowlatency_cons_t, D_NetLatencyModeChanged);
@@ -1607,18 +1607,17 @@ boolean TryRunTics(tic_t realtics, precise_t frame_deadline)
 	mode = cv_netlowlatency.value;
 	available = D_QueuedServerTics();
 	buffered = live_net_level && mode != 0;
-	const boolean maximum = mode == 3;
 	if (continuing)
 	{
 		if (!live_net_level || deferred_mode != mode)
 			return false;
 
-		rununtil = maximum && waiting_for_server ? neededtic : min(neededtic, deferred);
+		rununtil = min(neededtic, deferred);
 	}
 	else
 	{
 		rununtil = neededtic;
-		if (buffered && !maximum)
+		if (buffered)
 		{
 			tic_t due = realtics;
 			const boolean previous_due = !netlatency_mode_changed
@@ -1641,7 +1640,7 @@ boolean TryRunTics(tic_t realtics, precise_t frame_deadline)
 				due++;
 			rununtil = gametic + min(available, due);
 		}
-		else if (!buffered)
+		else
 			D_ResetNetLatency();
 		netlatency_mode_changed = false;
 	}
@@ -2237,9 +2236,7 @@ static void Command_NetLatencyStats(void)
 		CONS_Printf("Queued server updates: %u tics (%.1f ms of simulation)\n",
 			queued, queued * (1000.0 / TICRATE));
 	}
-	if (cv_netlowlatency.value == 3)
-		CONS_Printf("Maximum targets zero extra buffered tics. Due updates can resume between game ticks.\n");
-	else if (cv_netlowlatency.value == 2)
+	if (cv_netlowlatency.value == 2)
 		CONS_Printf("Adaptive keeps spare updates after repeated stalls. Settings apply during play.\n");
 	CONS_Printf("Network tic stalls: %u; jitter recoveries: %u\n",
 		netlatency_stalls, netlatency_recoveries);

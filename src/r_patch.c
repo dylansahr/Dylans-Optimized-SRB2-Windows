@@ -221,6 +221,8 @@ static void Patch_FreeData(patch_t *patch)
 		if (patch->flats[i])
 			Z_Free(patch->flats[i]);
 	}
+	if (patch->flatrowbounds)
+		Z_Free(patch->flatrowbounds);
 
 #ifdef ROTSPRITE
 	if (patch->rotated)
@@ -274,6 +276,32 @@ void Patch_GenerateFlat(patch_t *patch, pictureflags_t flags)
 	UINT8 flip = (flags & (PICFLAGS_XFLIP | PICFLAGS_YFLIP));
 	if (patch->flats[flip] == NULL)
 		patch->flats[flip] = Picture_Convert(PICFMT_PATCH, patch, PICFMT_FLAT16, 0, NULL, 0, 0, 0, 0, flags);
+}
+
+const patchrowbounds_t *Patch_GetFlatRowBounds(patch_t *patch)
+{
+	if (patch->flatrowbounds)
+		return patch->flatrowbounds;
+
+	Patch_GenerateFlat(patch, 0);
+	const UINT16 *row = patch->flats[0];
+	patchrowbounds_t *bounds = Z_Malloc(patch->height * sizeof(*bounds), PU_PATCH_DATA, NULL);
+
+	for (INT32 y = 0; y < patch->height; y++, row += patch->width)
+	{
+		INT32 first = 0;
+		INT32 end = patch->width;
+		while (first < end && !(row[first] & 0xff00))
+			first++;
+		while (end > first && !(row[end - 1] & 0xff00))
+			end--;
+
+		bounds[y].first = (UINT16)first;
+		bounds[y].end = (UINT16)end;
+	}
+
+	patch->flatrowbounds = bounds;
+	return bounds;
 }
 
 #ifdef HWRENDER
