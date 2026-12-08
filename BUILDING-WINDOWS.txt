@@ -1,20 +1,13 @@
-Dylan's Optimized SRB2 Build V1.6.1 - Windows source
+Dylan's Optimized SRB2 Build V1.7.0 for Windows
 
-Use a 64-bit MinGW-w64 toolchain with GCC, GNU Make, gendef, dlltool, and
-windres. This build uses w64devkit 2.11.0.
+Build the x64 client with PowerShell and w64devkit 2.11.0. The Windows V1.7.0
+release supplies the matching SDL3 and audio runtime DLLs.
 
-Pass the matching Windows release folder containing the bundled DLLs.
+    & '.\Build Windows Client.ps1' -RuntimeDirectory 'C:\path\to\Windows V1.7.0' -ToolchainBin 'C:\path\to\w64devkit\bin'
 
-    & '.\Build Windows Client.ps1' -RuntimeDirectory 'C:\path\to\Windows release'
+Omit -ToolchainBin if w64devkit is on PATH or extracted to Dependencies/w64devkit.
+Use -Rebuild to rebuild every object.
 
-If the toolchain is outside PATH, also pass -ToolchainBin.
-
-    & '.\Build Windows Client.ps1' -RuntimeDirectory 'C:\path\to\Windows release' -ToolchainBin 'C:\path\to\toolchain\bin'
-
-The script temporarily maps a drive letter when the source path contains
-spaces. It builds bin\srb2win.exe and bin\srb2win.exe.debug. Keep the debug
-symbols and license notices with the release.
-
-Start with srb2win.exe. It restores missing bundled DLLs next to the
-executable before loading them. If the official SRB2 2.2.15 base game data
-is missing, it downloads and verifies the required data files.
+The build writes bin\srb2win.exe and bin\srb2win.exe.debug. Start the executable
+with the standard SRB2 2.2.15 game data. Keep the debug symbols and license
+notices with the Windows release.

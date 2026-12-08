@@ -1149,7 +1149,7 @@ void AM_Drawer(void)
 
 	AM_drawFline = AM_drawFline_soft;
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		AM_drawFline = HWR_drawAMline;
 		HWR_BeginAMLineBatch();
@@ -1164,7 +1164,7 @@ void AM_Drawer(void)
 
 	if (!followplayer) AM_drawCrosshair(XHAIRCOLORS);
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 		HWR_EndAMLineBatch();
 #endif
 }

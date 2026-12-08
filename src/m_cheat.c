@@ -262,7 +262,14 @@ void Command_CheatNoClip_f(void)
 	player_t *plyr;
 
 	REQUIRE_INLEVEL;
-	REQUIRE_SINGLEPLAYER;
+	if (COM_InMultiplayer())
+	{
+		if (CV_FindVar("netnoclip_access"))
+			COM_BufAddText("netnoclip\n");
+		else
+			CONS_Printf(M_GetText("Online noclip requires the Netgame Noclip add-on on the server.\n"));
+		return;
+	}
 	REQUIRE_NOULTIMATE;
 
 	plyr = &players[consoleplayer];

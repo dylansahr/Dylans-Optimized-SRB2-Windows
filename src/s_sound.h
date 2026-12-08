@@ -32,6 +32,11 @@ extern openmpt_module *openmpt_mhandle;
 
 extern consvar_t stereoreverse;
 extern consvar_t cv_soundvolume, cv_closedcaptioning, cv_captionscale, cv_digmusicvolume, cv_midimusicvolume;
+extern consvar_t cv_chatnotifyvolume;
+#ifdef HAVE_AUDIO_OUTPUT_PICKER
+extern consvar_t cv_audiooutput;
+void S_SelectAudioOutput(const char *key);
+#endif
 extern consvar_t cv_precachelevelsounds;
 extern consvar_t cv_numChannels;
 
@@ -58,7 +63,7 @@ extern consvar_t cv_playsoundsifunfocused;
 extern consvar_t cv_modfilter;
 #endif
 
-#ifdef HAVE_MIXERX
+#ifdef HAVE_SDL3_MIDI
 extern consvar_t cv_midiplayer;
 extern consvar_t cv_midisoundfontpath;
 extern consvar_t cv_miditimiditypath;
@@ -129,6 +134,7 @@ void S_InitSfxChannels(INT32 sfxVolume);
 //
 void S_StopSounds(void);
 void S_ClearSfx(void);
+void S_ResetSfxLoadState(sfxenum_t sfx_id);
 void S_ResetSoundPrecacheQueue(void);
 void S_PrecacheLevelSounds(void);
 void S_QueueSoundPrecache(sfxenum_t sfx_id);
@@ -136,10 +142,8 @@ void S_QueueMobjSoundPrecache(const struct mobj_s *mobj);
 void S_StartEx(boolean reset);
 #define S_Start() S_StartEx(false)
 
-//
-// Basically a W_GetNumForName that adds "ds" at the beginning of the string. Returns a lumpnum.
-//
-lumpnum_t S_GetSfxLumpNum(sfxinfo_t *sfx);
+sfxenum_t S_ResolveMobjSound(const struct mobj_s *mobj, sfxenum_t sfx_id);
+boolean S_EnsureSoundLoaded(sfxenum_t sfx_id, boolean warn);
 
 //
 // Sound Status
@@ -154,6 +158,7 @@ void S_StartSound(const void *origin, sfxenum_t sound_id);
 
 // Will start a sound at a given volume.
 void S_StartSoundAtVolume(const void *origin, sfxenum_t sound_id, INT32 volume);
+void S_StartChatNotification(void);
 void S_StartPlayerSound(const void *origin, sfxenum_t sound_id);
 void S_StartPlayerSoundAtVolume(const void *origin, sfxenum_t sound_id, INT32 volume);
 
@@ -319,6 +324,7 @@ void S_UpdateClosedCaptions(void);
 
 FUNCMATH fixed_t S_CalculateSoundDistance(fixed_t px1, fixed_t py1, fixed_t pz1, fixed_t px2, fixed_t py2, fixed_t pz2);
 
+void S_RegisterVolumeControls(void);
 void S_SetSfxVolume(INT32 volume);
 void S_SetMusicVolume(INT32 digvolume, INT32 seqvolume);
 #define S_SetDigMusicVolume(a) S_SetMusicVolume(a,-1)

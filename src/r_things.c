@@ -23,6 +23,7 @@
 #include "info.h" // spr2names
 #include "i_video.h" // rendermode
 #include "i_system.h"
+#include "i_threads.h"
 #include "r_fps.h"
 #include "r_things.h"
 #include "r_translation.h"
@@ -32,12 +33,15 @@
 #include "r_plane.h"
 #include "r_portal.h"
 #include "r_splats.h"
+#include "v_video.h"
+#include "r_worldcolor.h"
 #include "p_tick.h"
 #include "p_local.h"
 #include "p_slopes.h"
 #include "netcode/d_netfil.h" // blargh. for nameonly().
 #include "m_cheat.h" // objectplace
 #ifdef HWRENDER
+#include <float.h>
 #include "hardware/hw_md2.h"
 #include "hardware/hw_glob.h"
 #include "hardware/hw_light.h"
@@ -423,53 +427,67 @@ static void MirrorMissingRotations(void)
 	}
 }
 
-// Some checks to help development
-static void CheckFrame(const char *sprname)
+// Check the completed animation before publishing any of its frames.
+static boolean CheckFrame(const char *sprname, UINT16 wadnum, const char *fallback_skin)
 {
 	for (UINT32 frame = 0; frame < maxframe; frame++)
 	{
-		spriteframe_t *spriteframe = &sprtemp[frame];
-
-		char framedescription[256];
-		if (frame < 64)
-			sprintf(framedescription, "%s frame %d (%c)", sprname, frame, R_Frame2Char(frame));
-		else
-			sprintf(framedescription, "%s frame %d", sprname, frame);
+		const spriteframe_t *spriteframe = &sprtemp[frame];
+		const char *problem = NULL;
 
 		switch (spriteframe->rotate)
 		{
 		case SRF_NONE:
-			// no rotations were found for that frame at all
-			I_Error("R_AddSingleSpriteDef: No patches found for %s", framedescription);
+			problem = "has no patches";
 			break;
 
 		case SRF_SINGLE:
-			// only the first rotation is needed
 			break;
 
-		case SRF_2D: // both Left and Right rotations
-			// we test to see whether the left and right slots are present
-			if ((spriteframe->lumppat[2] == LUMPERROR) || (spriteframe->lumppat[6] == LUMPERROR))
-				I_Error("R_AddSingleSpriteDef: Sprite %s is missing rotations (L-R mode)",
-				framedescription);
+		case SRF_2D:
+			if (spriteframe->lumppat[2] == LUMPERROR || spriteframe->lumppat[6] == LUMPERROR)
+				problem = "is missing rotations (L-R mode)";
 			break;
 
 		default:
 			{
-				// must have all 8/16 frames
-				UINT8 rotation = ((spriteframe->rotate & SRF_3DGE) ? 16 : 8);
+				const boolean all_rotations = (spriteframe->rotate & SRF_3DGE) != 0;
+				UINT8 rotation = all_rotations ? 16 : 8;
 				while (rotation--)
 				{
-					// we test the patch lump, or the id lump whatever
-					// if it was not loaded the two are LUMPERROR
 					if (spriteframe->lumppat[rotation] == LUMPERROR)
-						I_Error("R_AddSingleSpriteDef: Sprite %s is missing rotations (1-%c mode)",
-								framedescription, ((spriteframe->rotate & SRF_3DGE) ? 'G' : '8'));
+					{
+						problem = all_rotations ? "is missing rotations (1-G mode)" : "is missing rotations (1-8 mode)";
+						break;
+					}
 				}
 			}
 			break;
 		}
+
+		if (problem)
+		{
+			char framedescription[256];
+			if (frame < 64)
+				snprintf(framedescription, sizeof framedescription, "%s frame %u (%c)",
+					sprname, frame, R_Frame2Char(frame));
+			else
+				snprintf(framedescription, sizeof framedescription, "%s frame %u", sprname, frame);
+
+			if (fallback_skin)
+			{
+				CONS_Alert(CONS_WARNING, M_GetText("Ignoring incomplete optional player sprite %s for %s in %s (%s).\n"),
+					framedescription, fallback_skin, wadfiles[wadnum]->filename, problem);
+				return false;
+			}
+
+			if (spriteframe->rotate == SRF_NONE)
+				I_Error("R_AddSingleSpriteDef: No patches found for %s", framedescription);
+			I_Error("R_AddSingleSpriteDef: Sprite %s %s", framedescription, problem);
+		}
 	}
+
+	return true;
 }
 
 // Install a single sprite, given its identifying name (4 chars)
@@ -486,8 +504,10 @@ static void CheckFrame(const char *sprname)
 //
 // Returns true if the sprite was succesfully added
 //
-boolean R_AddSingleSpriteDef(const char *sprname, spritedef_t *spritedef, UINT16 wadnum, UINT16 startlump, UINT16 endlump, boolean longname)
+static boolean R_AddSingleSpriteDef(const char *sprname, spritedef_t *spritedef, UINT16 wadnum,
+	UINT16 startlump, UINT16 endlump, boolean longname, const char *fallback_skin)
 {
+	const size_t first_sprite_lump = numspritelumps;
 	UINT16 l;
 	lumpinfo_t *lumpinfo;
 	UINT16 numadded = 0;
@@ -607,7 +627,11 @@ boolean R_AddSingleSpriteDef(const char *sprname, spritedef_t *spritedef, UINT16
 	if (longname)
 		MirrorMissingRotations();
 
-	CheckFrame(sprname);
+	if (!CheckFrame(sprname, wadnum, fallback_skin))
+	{
+		numspritelumps = first_sprite_lump;
+		return false;
+	}
 
 	// allocate space for the frames present and copy sprtemp to it
 	if (spritedef->numframes &&             // has been allocated
@@ -626,6 +650,54 @@ boolean R_AddSingleSpriteDef(const char *sprname, spritedef_t *spritedef, UINT16
 	M_Memcpy(spritedef->spriteframes, sprtemp, maxframe*sizeof (spriteframe_t));
 
 	return true;
+}
+
+#define SHORT_SPRITE_PREFIX_BITS 11
+
+static UINT32 R_ShortSpritePrefixIndex(const char *name)
+{
+	UINT32 prefix;
+	memcpy(&prefix, name, sizeof prefix);
+	return (prefix * UINT32_C(2654435761)) >> (32 - SHORT_SPRITE_PREFIX_BITS);
+}
+
+typedef struct
+{
+	UINT16 first, end;
+} sprite_prefix_range_t;
+
+static void R_FindShortSpriteRanges(sprite_prefix_range_t *ranges, UINT16 wadnum, UINT16 start, UINT16 end)
+{
+	const lumpinfo_t *lumps = wadfiles[wadnum]->lumpinfo;
+	const size_t limit = min(end, wadfiles[wadnum]->numlumps);
+
+	for (size_t i = start; i < limit; i++)
+	{
+		sprite_prefix_range_t *range = &ranges[R_ShortSpritePrefixIndex(lumps[i].name)];
+		if (!range->end)
+			range->first = (UINT16)i;
+		range->end = (UINT16)(i + 1);
+	}
+}
+
+void R_AddSkinSpriteDefs(spritedef_t *spriteset, const char *skinname, UINT16 wadnum,
+	UINT16 start, UINT16 end, UINT16 first_spr2)
+{
+	sprite_prefix_range_t ranges[1 << SHORT_SPRITE_PREFIX_BITS] = {{0}};
+	R_FindShortSpriteRanges(ranges, wadnum, start, end);
+
+	for (UINT16 spr2 = first_spr2; spr2 < free_spr2; spr2++)
+	{
+		const char *name = spr2names[spr2];
+		const sprite_prefix_range_t range = ranges[R_ShortSpritePrefixIndex(name)];
+		if (!range.end)
+			continue;
+
+		// A newly allocated custom animation can match partial frames in older skins.
+		// Keep the existing definition or the normal sprite2 fallback for those skins.
+		R_AddSingleSpriteDef(name, &spriteset[spr2], wadnum, range.first, range.end,
+			false, spr2 >= SPR2_FIRSTFREESLOT ? skinname : NULL);
+	}
 }
 
 static void AddShortSpriteDefs(UINT16 wadnum, size_t *ptr_spritesadded, size_t *ptr_framesadded)
@@ -669,12 +741,16 @@ static void AddShortSpriteDefs(UINT16 wadnum, size_t *ptr_spritesadded, size_t *
 		return;
 	}
 
-	//
-	// scan through lumps, for each sprite, find all the sprite frames
-	//
+	sprite_prefix_range_t ranges[1 << SHORT_SPRITE_PREFIX_BITS] = {{0}};
+	R_FindShortSpriteRanges(ranges, wadnum, start, end);
+
 	for (i = 0; i < numsprites; i++)
 	{
-		if (R_AddSingleSpriteDef(sprnames[i], &sprites[i], wadnum, start, end, false))
+		const sprite_prefix_range_t range = ranges[R_ShortSpritePrefixIndex(sprnames[i])];
+		if (!range.end)
+			continue;
+
+		if (R_AddSingleSpriteDef(sprnames[i], &sprites[i], wadnum, range.first, range.end, false, NULL))
 		{
 			// if a new sprite was added (not just replaced)
 			(*ptr_spritesadded)++;
@@ -719,7 +795,7 @@ static void AddLongSpriteDefs(UINT16 wadnum, size_t *ptr_spritesadded, size_t *p
 		strupr(sprname);
 		sprnum = R_GetSpriteNumByName(sprname);
 
-		if (sprnum != NUMSPRITES && R_AddSingleSpriteDef(sprname, &sprites[sprnum], wadnum, folderstart, folderend, true))
+		if (sprnum != NUMSPRITES && R_AddSingleSpriteDef(sprname, &sprites[sprnum], wadnum, folderstart, folderend, true, NULL))
 		{
 			// A new sprite was added (not just replaced)
 			(*ptr_spritesadded)++;
@@ -817,7 +893,7 @@ void R_InitSprites(void)
 	ST_ReloadSkinFaceGraphics();
 
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode) || (rendermode == render_soft && cv_swmodels.value))
 		HWR_LoadModels();
 #endif
 }
@@ -828,6 +904,10 @@ void R_InitSprites(void)
 //
 void R_ClearSprites(void)
 {
+#ifdef HWRENDER
+	if (cv_swmodels.value && rendermode == render_soft)
+		HWR_InitModels();
+#endif
 	visspritecount = numvisiblesprites = clippedvissprites = 0;
 }
 
@@ -866,6 +946,19 @@ INT16 *mceilingclip;
 
 fixed_t spryscale = 0, sprtopscreen = 0, sprbotscreen = 0;
 fixed_t windowtop = 0, windowbottom = 0;
+
+static void R_DrawColorPost(void (*draw)(void), const post_t *post, boolean flipped)
+{
+	const RGBA_t *column = dc_rgba_column;
+	const INT32 stride = dc_rgba_stride;
+	if (column)
+	{
+		const INT32 row = post->topdelta + (flipped ? post->length - 1 : 0);
+		R_SetWorldColorColumn(column + (ptrdiff_t)row * stride, flipped ? -stride : stride);
+	}
+	draw();
+	R_SetWorldColorColumn(column, stride);
+}
 
 void R_DrawMaskedColumn(column_t *column, unsigned lengthcol)
 {
@@ -907,7 +1000,7 @@ void R_DrawMaskedColumn(column_t *column, unsigned lengthcol)
 			dc_source = column->pixels + post->data_offset;
 			dc_texturemid = basetexturemid - (post->topdelta<<FRACBITS);
 
-			colfunc();
+			R_DrawColorPost(colfunc, post, false);
 		}
 	}
 
@@ -979,7 +1072,12 @@ void R_DrawFlippedMaskedColumn(column_t *column, unsigned lengthcol)
 		{
 			dc_texturemid = basetexturemid - (topdelta<<FRACBITS);
 
+			const RGBA_t *rgba = dc_rgba_column;
+			const INT32 stride = dc_rgba_stride;
+			if (rgba)
+				R_SetWorldColorColumn(rgba + (ptrdiff_t)(post->topdelta + post->length - 1) * stride, -stride);
 			R_DrawFlippedPost(column->pixels + post->data_offset, post->length, colfunc);
+			R_SetWorldColorColumn(rgba, stride);
 		}
 	}
 
@@ -992,15 +1090,28 @@ typedef struct
 	INT32 height;
 } sprite_rows_t;
 
-static boolean R_SetSpriteRows(sprite_rows_t *rows, INT32 sourceheight)
+// Round the image dimensions around the sprite's origin. Keep the origin at
+// the same projected position when rounding the size expands or contracts it.
+static inline INT64 R_RoundSpriteEdge(INT64 edge, INT64 projected_size, INT64 pixels,
+	INT64 source_offset, INT64 source_size)
 {
-	const INT64 height = ((INT64)spryscale * sourceheight + FRACUNIT/2) >> FRACBITS;
+	if (source_size > 0 && source_offset <= 0 && source_offset >= -source_size)
+		edge += source_offset * (pixels * FRACUNIT - projected_size) / source_size;
+	return (edge + FRACUNIT/2) >> FRACBITS;
+}
+
+static boolean R_SetSpriteRows(sprite_rows_t *rows, INT32 sourceheight,
+	fixed_t topoffset, boolean flipped)
+{
+	const INT64 projected_height = (INT64)spryscale * sourceheight;
+	const INT64 height = (projected_height + FRACUNIT/2) >> FRACBITS;
 	if (height < 1)
 		return false;
 
 	const INT64 sourcefrac = (INT64)sourceheight * FRACUNIT;
 	const INT64 step = sourcefrac / height;
-	const INT64 top = ((INT64)sprtopscreen + FRACUNIT/2) >> FRACBITS;
+	const INT64 offset = flipped ? (INT64)topoffset - sourcefrac : -(INT64)topoffset;
+	const INT64 top = R_RoundSpriteEdge(sprtopscreen, projected_height, height, offset, sourcefrac);
 	const INT64 texturemid = step/2 - (((top * FRACUNIT - centeryfrac) * step) >> FRACBITS);
 
 	if (step < 1 || texturemid > INT32_MAX || texturemid - sourcefrac < INT32_MIN)
@@ -1052,14 +1163,114 @@ static void R_DrawSpriteColumnRows(column_t *column, INT32 sourceheight,
 		dc_texturemid = texturemid - (start << FRACBITS);
 
 		if (flipped)
+		{
+			const RGBA_t *rgba = dc_rgba_column;
+			const INT32 stride = dc_rgba_stride;
+			if (rgba)
+				R_SetWorldColorColumn(rgba + (ptrdiff_t)(post->topdelta + post->length - 1) * stride, -stride);
 			R_DrawFlippedPost(column->pixels + post->data_offset, post->length, colfunc);
+			R_SetWorldColorColumn(rgba, stride);
+		}
 		else
 		{
 			dc_source = column->pixels + post->data_offset;
-			colfunc();
+			R_DrawColorPost(colfunc, post, false);
 		}
 	}
 	dc_texturemid = texturemid;
+}
+
+// Keep only two adjacent columns of the current sprite. Large hi-res sprite
+// sets do not need a second cached copy of every patch to use the filter.
+static UINT16 software_sprite_columns[2][MAX_PATCH_DIMENSIONS];
+
+static void R_LoadFilteredSpriteColumn(UINT16 *pixels, const column_t *column, INT32 height,
+	const UINT8 *translation)
+{
+	memset(pixels, 0, (size_t)height * sizeof(*pixels));
+	for (unsigned i = 0; i < column->num_posts; ++i)
+	{
+		const post_t *post = &column->posts[i];
+		if (post->topdelta >= (unsigned)height)
+			continue;
+		const unsigned count = min(post->length, (unsigned)height - post->topdelta);
+		const UINT8 *source = column->pixels + post->data_offset;
+		UINT16 *dest = pixels + post->topdelta;
+		for (unsigned y = 0; y < count; ++y)
+			dest[y] = 0x100 | dc_colormap[translation ? translation[source[y]] : source[y]];
+	}
+}
+
+static void R_DrawFilteredSprite(vissprite_t *vis, const sprite_rows_t *rows, INT64 frac,
+	boolean flipped, const UINT8 *blend)
+{
+	const patch_t *patch = vis->patch;
+	const INT32 mode = cv_swspritefilter.value;
+	const INT32 width = patch->width, height = patch->height;
+	const INT64 texheight = (INT64)height * FRACUNIT;
+	INT32 loaded[2] = {-1, -1};
+
+	for (INT32 x = vis->x1; x <= vis->x2; ++x, frac += vis->xiscale)
+	{
+		const INT32 start = max(max(0, rows->top), mceilingclip[x] + 1);
+		const INT32 end = min(min(viewheight, rows->top + rows->height), mfloorclip[x]);
+		if (start >= end)
+			continue;
+
+		const INT64 u = frac - FRACUNIT / 2;
+		const INT32 base_x = (INT32)(u >> FRACBITS);
+		const INT32 a = max(0, min(width - 1, base_x));
+		const INT32 b = max(0, min(width - 1, base_x + 1));
+		const INT32 slot_a = a & 1, slot_b = b & 1;
+		if (loaded[slot_a] != a)
+		{
+			R_LoadFilteredSpriteColumn(software_sprite_columns[slot_a], &patch->columns[a],
+				height, dc_translation);
+			loaded[slot_a] = a;
+		}
+		if (loaded[slot_b] != b)
+		{
+			R_LoadFilteredSpriteColumn(software_sprite_columns[slot_b], &patch->columns[b],
+				height, dc_translation);
+			loaded[slot_b] = b;
+		}
+
+		const UINT16 *left = software_sprite_columns[slot_a];
+		const UINT16 *right = software_sprite_columns[slot_b];
+		const UINT16 *center_column = ((UINT32)u & (FRACUNIT / 2)) ? right : left;
+		const UINT32 horizontal = R_SoftwareFilterWeight(u, mode);
+		INT64 v = (INT64)(start - rows->top) * dc_iscale + dc_iscale / 2;
+		INT32 step = dc_iscale;
+		if (flipped)
+		{
+			v = texheight - 1 - v;
+			step = -step;
+		}
+		v -= FRACUNIT / 2;
+
+		UINT8 *dest = topleft + (size_t)start * vid.width + x;
+		RGBA_t *colors = V_SoftwareColorsAt(dest, false);
+		const RGBA_t *palette = colors ? V_SoftwarePalette() : NULL;
+		const softwareblend_t effect = R_GetSoftwareBlend(blend);
+		for (INT32 y = start; y < end; ++y, dest += vid.width, v += step)
+		{
+			const INT32 base_y = (INT32)(v >> FRACBITS);
+			const INT32 top = max(0, min(height - 1, base_y));
+			const INT32 bottom = max(0, min(height - 1, base_y + 1));
+			const UINT16 center = center_column[((UINT32)v & (FRACUNIT / 2)) ? bottom : top];
+			// Preserve the drawn silhouette. Transparent neighbors never contribute
+			// a key color to the visible edge.
+			if (!center)
+				continue;
+			const UINT8 index = R_SoftwareFilterQuad(
+				(UINT8)(left[top] ? left[top] : center), (UINT8)(right[top] ? right[top] : center),
+				(UINT8)(left[bottom] ? left[bottom] : center), (UINT8)(right[bottom] ? right[bottom] : center),
+				horizontal, R_SoftwareFilterWeight(v, mode));
+			if (colors)
+				R_WriteWorldColor(colors + (size_t)(y - start) * vid.width, NULL, palette, index, index, *dest, effect.opacity, effect.style);
+			*dest = blend ? blend[(index << 8) | *dest] : index;
+		}
+	}
 }
 
 UINT8 *R_GetTranslationForThing(mobj_t *mobj, skincolornum_t color, UINT16 translation)
@@ -1216,7 +1427,7 @@ static void R_DrawVisSprite(vissprite_t *vis)
 		sprtopscreen += vis->shear.tan * vis->shear.offset;
 		dc_iscale = FixedDiv(FRACUNIT, vis->scale);
 		if (!(vis->cut & (SC_SHADOW|SC_SHEAR)) && !vis->shear.tan
-			&& (!(vis->cut & SC_SNAPX) || !R_SetSpriteRows(&rows, patch->height)))
+			&& (!(vis->cut & SC_SNAPX) || !R_SetSpriteRows(&rows, patch->height, vis->spriteyoffset, flipped)))
 		{
 			const INT64 top = ((INT64)sprtopscreen + FRACUNIT/2) & ~(INT64)(FRACUNIT - 1);
 			const INT64 texturemid = (INT64)dc_texturemid
@@ -1249,9 +1460,21 @@ static void R_DrawVisSprite(vissprite_t *vis)
 	localcolfunc = flipped ? R_DrawFlippedMaskedColumn : R_DrawMaskedColumn;
 	lengthcol = patch->height;
 	pwidth = patch->width;
+	const RGBA_t *rgba = NULL;
+#ifdef HWRENDER
+	if (!(vis->cut & SC_SHADOW) && V_SoftwareWorldTrueColor())
+		rgba = patch->hardware_pixels;
+#endif
 
-	// Split drawing loops for paper and non-paper to reduce conditional checks per sprite
-	if (vis->scalestep)
+	// Filter ordinary upright billboards with the same screen bounds and clipping.
+	if (!rgba && cv_swspritefilter.value && rows.height && pwidth > 0
+		&& lengthcol <= MAX_PATCH_DIMENSIONS && !R_ThingIsFlashing(vis->mobj)
+		&& (abs(vis->xiscale) < FRACUNIT || dc_iscale < FRACUNIT))
+	{
+		R_DrawFilteredSprite(vis, &rows, frac, flipped, vis->transmap);
+	}
+	// Split drawing loops for paper and non-paper to reduce conditional checks per sprite.
+	else if (vis->scalestep)
 	{
 		fixed_t horzscale = FixedMul(vis->spritexscale, this_scale);
 		fixed_t scalestep = FixedMul(vis->scalestep, vis->spriteyscale);
@@ -1271,6 +1494,7 @@ static void R_DrawVisSprite(vissprite_t *vis)
 			sprtopscreen = (centeryfrac - FixedMul(dc_texturemid, spryscale));
 			dc_iscale = (0xffffffffu / (unsigned)spryscale);
 
+			R_SetWorldColorColumn(rgba ? rgba + texturecolumn : NULL, pwidth);
 			column = &patch->columns[texturecolumn];
 
 			localcolfunc (column, lengthcol);
@@ -1284,6 +1508,7 @@ static void R_DrawVisSprite(vissprite_t *vis)
 			const INT64 texcolumn = frac >> FRACBITS;
 			if ((UINT64)texcolumn >= (UINT32)pwidth)
 				continue;
+			R_SetWorldColorColumn(rgba ? rgba + texcolumn : NULL, pwidth);
 			column = &patch->columns[texcolumn];
 			sprtopscreen = (centeryfrac - FixedMul(dc_texturemid, spryscale));
 			localcolfunc (column, lengthcol);
@@ -1297,6 +1522,7 @@ static void R_DrawVisSprite(vissprite_t *vis)
 			const INT64 texcolumn = frac >> FRACBITS;
 			if ((UINT64)texcolumn >= (UINT32)pwidth)
 				continue;
+			R_SetWorldColorColumn(rgba ? rgba + texcolumn : NULL, pwidth);
 			column = &patch->columns[texcolumn];
 			if (rows.height)
 				R_DrawSpriteColumnRows(column, patch->height, flipped, &rows);
@@ -1305,6 +1531,7 @@ static void R_DrawVisSprite(vissprite_t *vis)
 		}
 	}
 
+	R_SetWorldColorColumn(NULL, 0);
 	colfunc = colfuncs[BASEDRAWFUNC];
 
 	vis->x1 = x1;
@@ -1406,7 +1633,8 @@ static void R_SplitSprite(vissprite_t *sprite)
 			newsprite->pzt = newsprite->gzt;
 		}
 
-		newsprite->szt -= 8;
+		if (!(sprite->cut & SC_ROLL))
+			newsprite->szt -= 8;
 
 		newsprite->cut |= SC_TOP;
 		if (!(sector->lightlist[i].caster->fofflags & FOF_NOSHADE))
@@ -1585,6 +1813,8 @@ static void R_SkewShadowSprite(
 	*shadowskew = xslope;
 }
 
+#include "r_flatshadow.inc"
+
 static void R_ProjectDropShadow(mobj_t *thing, vissprite_t *vis, fixed_t scale, fixed_t tx, fixed_t tz)
 {
 	vissprite_t *shadow;
@@ -1601,7 +1831,8 @@ static void R_ProjectDropShadow(mobj_t *thing, vissprite_t *vis, fixed_t scale, 
 
 	groundz = R_GetShadowZ(thing, &groundslope);
 
-	if (abs(groundz-viewz)/tz > 4) return; // Prevent stretchy shadows and possible crashes
+	if (tz <= 0 || (groundslope && abs(groundz - viewz) / tz > 4))
+		return;
 
 	if (R_UsingFrameInterpolation() && !paused)
 	{
@@ -1639,6 +1870,11 @@ static void R_ProjectDropShadow(mobj_t *thing, vissprite_t *vis, fixed_t scale, 
 	scalemul = FixedMul(FRACUNIT - floordiff/640, scale);
 
 	patch = W_CachePatchName("DSHADOW", PU_SPRITE);
+	if (!groundslope)
+	{
+		R_ProjectFlatDropShadow(thing, vis, &interp, patch, groundz, FixedMul(interp.radius, scalemul), tx, tz, trans);
+		return;
+	}
 	xscale = FixedDiv(projection, tz);
 	yscale = FixedDiv(projectiony, tz);
 	shadowxscale = FixedMul(interp.radius*2, scalemul);
@@ -1713,7 +1949,7 @@ static void R_ProjectDropShadow(mobj_t *thing, vissprite_t *vis, fixed_t scale, 
 		shadow->extra_colormap = P_GetColormapFromSectorAt(thing->subsector->sector, interp.x, interp.y, shadow->gzt);
 
 	shadow->transmap = R_GetTranslucencyTable(trans + 1);
-	shadow->colormap = scalelight[0][0]; // full dark!
+	shadow->colormap = colormaps + (NUMCOLORMAPS - 1)*256;
 
 	objectsdrawn++;
 }
@@ -1878,6 +2114,10 @@ static boolean R_ProjectMapSpriteTilt(const mapspritetilt_t *tilt, dvector3_t qu
 	return true;
 }
 
+#ifdef HWRENDER
+#include "r_swmodel.inc"
+#endif
+
 static void R_ProjectSprite(mobj_t *thing)
 {
 	mobj_t *oldthing = thing;
@@ -1930,7 +2170,12 @@ static void R_ProjectSprite(mobj_t *thing)
 	dvector3_t mapquad[4];
 	double mapnear = 0;
 	INT16 mapTop = 0, mapBottom = 0;
-	boolean maptilted;
+	boolean maptilted, rolled = false;
+	boolean modeled = false;
+#ifdef HWRENDER
+	md2_t *model_definition = NULL;
+	sw_model_pose_t model;
+#endif
 
 	INT32 dispoffset = thing->dispoffset;
 
@@ -1984,13 +2229,21 @@ static void R_ProjectSprite(mobj_t *thing)
 	basetz = tz = FixedMul(tr_x, viewcos) + FixedMul(tr_y, viewsin); // near/far distance
 	basetx = tx = FixedMul(tr_x, viewsin) - FixedMul(tr_y, viewcos); // sideways distance
 	maptilted = R_GetMapSpriteTilt(thing, &tilt);
-
-
-	if (!(papersprite || maptilted) && (tz < FixedMul(MINZ, this_scale)
-		|| abs(tx) > FixedMul(tz, fovtan)<<2))
+	const boolean sprite_outside = !(papersprite || maptilted || (splat && !(thing->renderflags & RF_SHADOWEFFECTS)))
+		&& (tz < FixedMul(MINZ, this_scale) || abs(tx) > FixedMul(tz, fovtan)<<2);
+#ifdef HWRENDER
+	if (cv_swmodels.value && !splat && !papersprite && !maptilted
+		&& !(thing->renderflags & (RF_SHADOWDRAW | RF_SHADOWEFFECTS)) && R_AllowModel(thing))
+		model_definition = HWR_ModelForMobj(thing);
+	if (sprite_outside && !model_definition)
 		return;
+#else
+	if (sprite_outside)
+		return;
+#endif
 
-	const fixed_t scaleDepth = maptilted ? max(tz, max(MINZ, FixedMul(MINZ, this_scale))) : tz;
+	const fixed_t scaleDepth = (maptilted || splat || sprite_outside)
+		? max(tz, max(MINZ, FixedMul(MINZ, this_scale))) : tz;
 	xscale = FixedDiv(projection, scaleDepth);
 	sortscale = FixedDiv(projectiony, scaleDepth);
 
@@ -2100,15 +2353,34 @@ static void R_ProjectSprite(mobj_t *thing)
 	spr_offset = spritecachedinfo[lump].offset;
 	spr_topoffset = spritecachedinfo[lump].topoffset;
 
-	//Fab: lumppat is the lump number of the patch to use, this is different
-	//     than lumpid for sprites-in-pwad : the graphics are patched
-	patch = W_CachePatchNum(sprframe->lumppat[rot], PU_SPRITE);
+#ifdef HWRENDER
+	if (model_definition)
+		modeled = R_ProjectSoftwareModel(&model, model_definition, thing, &interp, sprframe->rotate != SRF_SINGLE, hflip, vflip);
+	if (sprite_outside && !modeled)
+		return;
+#endif
 
 #ifdef ROTSPRITE
 	spriterotangle = R_SpriteRotationAngle(&interp);
+#endif
+	// A textured model normally never uses its 2D sprite. Keep the lump ready
+	// as a fallback without decoding it during projection.
+	patch = NULL;
+	if (!modeled || (thing->flags2 & MF2_LINKDRAW)
+#ifdef ROTSPRITE
+		|| spriterotangle
+#endif
+		)
+		patch = W_CachePatchNum(sprframe->lumppat[rot], PU_SPRITE);
 
-	if (spriterotangle != 0
-	&& !(splat && !(thing->renderflags & RF_NOSPLATROLLANGLE)))
+#ifdef ROTSPRITE
+	const mobj_t *shadowowner = ((thing->flags2 & MF2_LINKDRAW) && !P_MobjWasRemoved(thing->tracer))
+		? thing->tracer : thing;
+	rolled = spriterotangle != 0 && patch->width > 0 && patch->height > 0
+		&& !papersprite && !splat && !maptilted
+		&& !((thing->renderflags | shadowowner->renderflags) & (RF_SHADOWDRAW | RF_SHADOWEFFECTS));
+
+	if (spriterotangle && !rolled && (!splat || (thing->renderflags & RF_NOSPLATROLLANGLE)))
 	{
 		if (papersprite && ang >= ANGLE_180)
 		{
@@ -2218,6 +2490,23 @@ static void R_ProjectSprite(mobj_t *thing)
 		yscale = sortscale;
 		cut |= SC_MAPTILT;
 	}
+	else if (splat)
+	{
+		// Keep a splat whose footprint can reach the view even if its center cannot.
+		const INT64 scale_y = FixedMul(spriteyscale, this_scale);
+		const INT64 edge_y = (INT64)spr_topoffset * scale_y / FRACUNIT;
+		const INT64 height_y = (INT64)spr_height * scale_y / FRACUNIT;
+		const INT64 edge_x = offset;
+		const INT64 extent = max(llabs(edge_x), llabs(edge_x + offset2))
+			+ max(llabs(edge_y), llabs(edge_y - height_y));
+		const INT64 farthest = (INT64)tz + extent;
+		if (farthest < FRACUNIT || (double)(llabs(tx) - extent) > (double)farthest * fovtan / FRACUNIT)
+			return;
+		x1 = 0;
+		x2 = viewwidth - 1;
+		scalestep = 0;
+		yscale = sortscale;
+	}
 	else if (papersprite)
 	{
 		fixed_t xscale2, yscale2, cosmul, sinmul, tx2, tz2;
@@ -2314,17 +2603,71 @@ static void R_ProjectSprite(mobj_t *thing)
 		yscale = sortscale;
 		if (!splat && !(thing->renderflags & (RF_SHADOWDRAW|RF_SHADOWEFFECTS)))
 		{
-			// Round the origin and the width separately so a sideways
-			// subpixel move cannot add or remove a column.
+			// A sideways move keeps the same width, and size rounding keeps
+			// the sprite anchored at its projected world origin.
 			const INT64 left = centerxfrac + ((((INT64)tx + offset) * xscale) >> FRACBITS);
 			const INT64 width = ((INT64)offset2 * xscale) >> FRACBITS;
-			const INT64 first = (left + FRACUNIT/2) >> FRACBITS;
-			const INT64 last = first + max(1, (width + FRACUNIT/2) >> FRACBITS) - 1;
-			if (first >= viewwidth || last < 0)
-				return;
-			x1 = (INT32)first;
-			x2 = (INT32)last;
-			cut |= SC_SNAPX;
+			const INT64 columns = max(1, (width + FRACUNIT/2) >> FRACBITS);
+#ifdef ROTSPRITE
+			if (rolled)
+			{
+				const INT64 first = (left + FRACUNIT/2) >> FRACBITS;
+				INT32 xpivot, ypivot;
+				R_GetSpriteRotationPivot(sprinfo, thing->frame & FF_FRAMEMASK, patch, &xpivot, &ypivot);
+
+				const double w = patch->width, h = patch->height;
+				const double pivotX = flip ? w - xpivot : xpivot;
+				const double pivotY = vflip ? h - ypivot : ypivot;
+				const double angle = (hflip != vflip ? spriterotangle : InvAngle(spriterotangle))
+					* ((double)M_PIl / ANGLE_180);
+				const double cosine = cos(angle), sine = sin(angle);
+				const double worldScaleY = (double)spriteyscale * this_scale / ((double)FRACUNIT * FRACUNIT);
+				const double worldTop = (double)interp.z + (vflip ? interp.height : 0)
+					+ (vflip ? (double)spr_height - spr_topoffset : spr_topoffset) * worldScaleY;
+				const double top = floor(((double)centeryfrac
+					- (worldTop - viewz) * sortscale / FRACUNIT) / FRACUNIT + 0.5);
+				const double rows = max(1.0, floor(h * worldScaleY * sortscale / FRACUNIT + 0.5));
+				const double outX = columns / w, outY = rows / h;
+				double lowX = viewwidth, highX = -1, lowY = viewheight, highY = -1;
+
+				for (INT32 corner = 0; corner < 4; corner++)
+				{
+					const double dx = ((corner & 1) ? w : 0) - pivotX;
+					const double dy = (corner >= 2 ? h : 0) - pivotY;
+					const double u = pivotX + dx * cosine - dy * sine;
+					const double v = pivotY + dx * sine + dy * cosine;
+					const double px = first + u * outX, py = top + v * outY;
+					const double worldZ = worldTop - v * worldScaleY * FRACUNIT;
+					const fixed_t z = (fixed_t)min(INT32_MAX, max(INT32_MIN, worldZ));
+
+					mapquad[corner] = (dvector3_t){px, py, 0};
+					lowX = min(lowX, px);
+					highX = max(highX, px);
+					lowY = min(lowY, py);
+					highY = max(highY, py);
+					gz = corner == 0 ? z : min(gz, z);
+					gzt = corner == 0 ? z : max(gzt, z);
+				}
+				if (lowX >= viewwidth || highX <= 0 || lowY >= viewheight || highY <= 0)
+					return;
+
+				x1 = (INT32)max(0, floor(lowX));
+				x2 = (INT32)min(viewwidth - 1, ceil(highX) - 1);
+				mapTop = (INT16)max(0, floor(lowY));
+				mapBottom = (INT16)min(viewheight - 1, ceil(highY) - 1);
+				cut |= SC_ROLL;
+			}
+			else
+#endif
+			{
+				const INT64 first = R_RoundSpriteEdge(left, width, columns, offset, offset2);
+				const INT64 last = first + columns - 1;
+				if (!modeled && (first >= viewwidth || last < 0))
+					return;
+				x1 = (INT32)first;
+				x2 = (INT32)last;
+				cut |= SC_SNAPX;
+			}
 		}
 		else
 		{
@@ -2334,7 +2677,7 @@ static void R_ProjectSprite(mobj_t *thing)
 			x2 = ((centerxfrac + FixedMul(tx, xscale)) >> FRACBITS) - 1;
 		}
 
-		if (x1 >= viewwidth || x2 < 0)
+		if (!modeled && (x1 >= viewwidth || x2 < 0))
 			return;
 	}
 
@@ -2349,7 +2692,7 @@ static void R_ProjectSprite(mobj_t *thing)
 		tr_x = (interp.x + sort_x) - viewx;
 		tr_y = (interp.y + sort_y) - viewy;
 		sort_z = FixedMul(tr_x, viewcos) + FixedMul(tr_y, viewsin);
-		sortscale = FixedDiv(projectiony, sort_z);
+		sortscale = FixedDiv(projectiony, max(FRACUNIT, sort_z));
 	}
 
 	if ((thing->flags2 & MF2_LINKDRAW) && thing->tracer) // toast 16/09/16 (SYMMETRY)
@@ -2401,7 +2744,7 @@ static void R_ProjectSprite(mobj_t *thing)
 		tr_x = (interp.x - sort_x) - viewx;
 		tr_y = (interp.y - sort_y) - viewy;
 		sort_z = FixedMul(tr_x, viewcos) + FixedMul(tr_y, viewsin);
-		sortsplat = FixedDiv(projectiony, sort_z);
+		sortsplat = FixedDiv(projectiony, max(FRACUNIT, sort_z));
 		centerangle = interp.angle;
 	}
 
@@ -2507,7 +2850,7 @@ static void R_ProjectSprite(mobj_t *thing)
 		}
 	}
 
-	if (!shadowskew && !maptilted)
+	if (!(shadowskew || maptilted || rolled))
 	{
 		//SoM: 3/17/2000: Disregard sprites that are out of view..
 		if (vflip)
@@ -2525,9 +2868,15 @@ static void R_ProjectSprite(mobj_t *thing)
 		}
 	}
 
+#ifdef HWRENDER
+	const fixed_t object_bottom = modeled ? model.world_bottom : gz;
+	const fixed_t object_top = modeled ? model.world_top : gzt;
+#else
+	const fixed_t object_bottom = gz, object_top = gzt;
+#endif
 	if (thing->subsector->sector->cullheight)
 	{
-		if (R_DoCulling(thing->subsector->sector->cullheight, viewsector->cullheight, viewz, gz, gzt))
+		if (R_DoCulling(thing->subsector->sector->cullheight, viewsector->cullheight, viewz, object_bottom, object_top))
 			return;
 	}
 
@@ -2553,7 +2902,7 @@ static void R_ProjectSprite(mobj_t *thing)
 	if (heightsec != -1 && phs != -1) // only clip things which are in special sectors
 	{
 		fixed_t top = gzt;
-		fixed_t bottom = maptilted ? gz : interp.z;
+		fixed_t bottom = (maptilted || rolled) ? gz : interp.z;
 
 		if (splat)
 			top = bottom;
@@ -2585,7 +2934,7 @@ static void R_ProjectSprite(mobj_t *thing)
 	vis->thingheight = height;
 	vis->pz = interp.z;
 	vis->pzt = vis->pz + vis->thingheight;
-	vis->texturemid = maptilted ? 0 : FixedDiv(gzt - viewz, spriteyscale);
+	vis->texturemid = (maptilted || rolled) ? 0 : FixedDiv(gzt - viewz, spriteyscale);
 	vis->scalestep = scalestep;
 	vis->paperoffset = paperoffset;
 	vis->paperdistance = paperdistance;
@@ -2614,7 +2963,7 @@ static void R_ProjectSprite(mobj_t *thing)
 	vis->sector = thing->subsector->sector;
 
 	vis->cut = cut;
-	if (maptilted)
+	if (maptilted || rolled)
 	{
 		memcpy(vis->mapquad, mapquad, sizeof vis->mapquad);
 		vis->mapnear = mapnear;
@@ -2655,7 +3004,7 @@ static void R_ProjectSprite(mobj_t *thing)
 		iscale = spr_width / (x2 - x1 + 1);
 	}
 	else
-		iscale = maptilted ? FRACUNIT : FixedDiv(FRACUNIT, vis->xscale);
+		iscale = (maptilted || rolled) ? FRACUNIT : FixedDiv(FRACUNIT, vis->xscale);
 
 	vis->shadowscale = shadowscale;
 
@@ -2671,7 +3020,7 @@ static void R_ProjectSprite(mobj_t *thing)
 		vis->xiscale = iscale;
 	}
 
-	if (!maptilted && vis->x1 > x1)
+	if (!(maptilted || rolled) && vis->x1 > x1)
 	{
 		const fixed_t clipstep = (vis->cut & SC_SNAPX) ? vis->xiscale
 			: FixedDiv(vis->xiscale, this_scale);
@@ -2701,7 +3050,7 @@ static void R_ProjectSprite(mobj_t *thing)
 		vis->colormap = colormaps;
 	}
 	else if (vis->cut & SC_FULLDARK)
-		vis->colormap = scalelight[0][0];
+		vis->colormap = colormaps + (NUMCOLORMAPS - 1)*256;
 	else
 	{
 		// diminished light
@@ -2722,6 +3071,23 @@ static void R_ProjectSprite(mobj_t *thing)
 		vis->cut |= SC_SPLAT; // I like ya cut g
 
 	vis->patch = patch;
+
+#ifdef HWRENDER
+	if (modeled)
+	{
+		model.sprite_left = vis->x1;
+		model.sprite_right = vis->x2;
+		model.sprite_lump = sprframe->lumppat[rot];
+		vis->model = model;
+		vis->cut |= SC_MODEL;
+		vis->x1 = max(portalclipstart, min(vis->x1, model.left));
+		vis->x2 = min(portalclipend - 1, max(vis->x2, model.right));
+		vis->szt = (INT16)model.top;
+		vis->sz = (INT16)model.bottom;
+		vis->gz = model.world_bottom;
+		vis->gzt = model.world_top;
+	}
+#endif
 
 	if (thing->subsector->sector->numlights && !(shadowdraw || splat || maptilted))
 		R_SplitSprite(vis);
@@ -3620,15 +3986,103 @@ static void R_DrawMapSpriteTilt(const vissprite_t *spr)
 	}
 }
 
+#ifdef ROTSPRITE
+static void R_DrawRolledSprite(const vissprite_t *spr)
+{
+	patch_t *patch = spr->patch;
+	const INT32 width = patch->width, height = patch->height;
+	const boolean flipX = spr->xiscale < 0, flipY = (spr->cut & SC_VFLIP) != 0;
+	const UINT8 *translation = R_GetTranslationForThing(spr->mobj, spr->color, spr->translation);
+	const UINT8 *blend = R_ThingIsFlashing(spr->mobj) ? NULL : spr->transmap;
+	const lighttable_t *light = spr->colormap ? spr->colormap : colormaps;
+	const dvector3_t *quad = spr->mapquad;
+
+	const double ux = quad[1].x - quad[0].x, uy = quad[1].y - quad[0].y;
+	const double vx = quad[2].x - quad[0].x, vy = quad[2].y - quad[0].y;
+	const double determinant = ux * vy - uy * vx;
+	if (fabs(determinant) < 1e-12)
+		return;
+
+	const double sx = vy * width / determinant, sy = -vx * width / determinant;
+	const double tx = -uy * height / determinant, ty = ux * height / determinant;
+	const double startX = spr->x1 + 0.5 - quad[0].x;
+	const INT32 stepX = flipX ? -1 : 1, stepY = flipY ? -width : width;
+
+	// Each source patch needs at most one flat copy, even when flipped.
+	if ((size_t)width * height <= 512 * 512)
+		Patch_GenerateFlat(patch, 0);
+
+	const UINT16 *pixels = patch->flats[0];
+	if (pixels)
+		pixels += (flipX ? width - 1 : 0) + (flipY ? (height - 1) * width : 0);
+
+	if (spr->extra_colormap && !(spr->renderflags & RF_NOCOLORMAPS))
+		light = spr->extra_colormap->colormap + (light - colormaps);
+
+	double columnS = startX * sx, columnT = startX * tx;
+	for (INT32 x = spr->x1; x <= spr->x2; x++, columnS += sx, columnT += tx)
+	{
+		const INT32 first = max(spr->szt, spr->cliptop[x] + 1);
+		const INT32 last = min(spr->sz, spr->clipbot[x] - 1);
+		const double dy = first + 0.5 - quad[0].y;
+		double s = columnS + dy * sy, t = columnT + dy * ty;
+		for (INT32 y = first; y <= last; y++, s += sy, t += ty)
+		{
+			if (s < 0.0 || s >= width || t < 0.0 || t >= height)
+				continue;
+
+			const INT32 u = (INT32)s, v = (INT32)t;
+			UINT8 index;
+			if (pixels)
+			{
+				const UINT16 texel = pixels[u * stepX + v * stepY];
+				if (!(texel & 0xff00))
+					continue;
+				index = (UINT8)texel;
+			}
+			else
+			{
+				const UINT8 *texel = Picture_GetPatchPixel(patch, PICFMT_PATCH,
+					flipX ? width - 1 - u : u, flipY ? height - 1 - v : v, 0);
+				if (!texel)
+					continue;
+				index = *texel;
+			}
+			const UINT8 color = light[translation ? translation[index] : index];
+			UINT8 *dest = &topleft[y * vid.width + x];
+			*dest = blend ? blend[(color << 8) | *dest] : color;
+		}
+	}
+}
+#endif
+
 static void R_DrawSprite(vissprite_t *spr)
 {
 	mfloorclip = spr->clipbot;
 	mceilingclip = spr->cliptop;
 
+#ifdef HWRENDER
+	if (spr->cut & SC_MODEL)
+	{
+		if (R_DrawSoftwareModel(spr))
+			return;
+		if (!R_GetSoftwareModelFallbackPatch(spr))
+			return;
+		spr->x1 = spr->model.sprite_left;
+		spr->x2 = spr->model.sprite_right;
+	}
+#endif
+
 	if (spr->cut & SC_BBOX)
 		R_DrawThingBoundingBox(spr);
+	else if (spr->cut & SC_FLATSHADOW)
+		R_DrawFlatDropShadow(spr);
 	else if (spr->cut & SC_SPLAT)
 		R_DrawFloorSplat(spr);
+#ifdef ROTSPRITE
+	else if (spr->cut & SC_ROLL)
+		R_DrawRolledSprite(spr);
+#endif
 	else if (spr->cut & SC_MAPTILT)
 		R_DrawMapSpriteTilt(spr);
 	else
@@ -3990,7 +4444,7 @@ void R_ClipSprites(drawseg_t* dsstart, portal_t* portal)
 		}
 
 		INT32 x1 = (spr->cut & SC_SPLAT) ? 0 : spr->x1;
-		INT32 x2 = (spr->cut & SC_SPLAT) ? viewwidth : spr->x2;
+		INT32 x2 = (spr->cut & SC_SPLAT) ? viewwidth - 1 : spr->x2;
 
 		if (x2 < cx)
 		{

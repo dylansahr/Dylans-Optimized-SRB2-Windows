@@ -245,6 +245,12 @@ patch_t *Patch_GetRotated(patch_t *patch, INT32 angle, boolean flip)
 	return RotatedPatch_FindNearest(rotsprite, angle % rotsprite->angles, flip);
 }
 
+void R_GetSpriteRotationPivot(const spriteinfo_t *info, size_t frame, const patch_t *patch, INT32 *x, INT32 *y)
+{
+	*x = info->available ? info->pivot[frame].x : patch->leftoffset;
+	*y = info->available ? info->pivot[frame].y : patch->height / 2;
+}
+
 patch_t *Patch_GetRotatedSprite(
 	spriteframe_t *sprite,
 	size_t frame, size_t spriteangle,
@@ -278,16 +284,7 @@ patch_t *Patch_GetRotatedSprite(
 
 		patch = W_CachePatchNum(lump, PU_SPRITE);
 
-		if (sprinfo->available)
-		{
-			xpivot = sprinfo->pivot[frame].x;
-			ypivot = sprinfo->pivot[frame].y;
-		}
-		else
-		{
-			xpivot = patch->leftoffset;
-			ypivot = patch->height / 2;
-		}
+		R_GetSpriteRotationPivot(sprinfo, frame, patch, &xpivot, &ypivot);
 
 		if (!RotatedPatch_DoRotation(rotsprite, patch, rotationangle, xpivot, ypivot, flip))
 		{

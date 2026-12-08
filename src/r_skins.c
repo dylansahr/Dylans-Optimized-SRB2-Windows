@@ -416,6 +416,10 @@ static void SetSkin(player_t *player, INT32 skinnum)
 	UINT16 newcolor = 0;
 
 	player->skin = skinnum;
+#if defined(HWRENDER) && defined(HAVE_ARCHIVE_RENDER_PRECACHE)
+	if (P_IsLocalPlayer(player))
+		HWR_QueuePlayerModel(skinnum);
+#endif
 
 	player->camerascale = skin->camerascale;
 	player->shieldscale = skin->shieldscale;
@@ -604,7 +608,6 @@ static UINT16 W_CheckForPatchSkinMarkerInPwad(UINT16 wadid, UINT16 startlump)
 static void R_LoadSkinSprites(UINT16 wadnum, UINT16 *lump, UINT16 *lastlump, skin_t *skin, UINT16 start_spr2)
 {
 	UINT16 newlastlump;
-	UINT16 sprite2;
 
 	*lump += 1; // start after S_SKIN
 	*lastlump = W_CheckNumForNamePwad("S_END",wadnum,*lump); // stop at S_END
@@ -623,16 +626,14 @@ static void R_LoadSkinSprites(UINT16 wadnum, UINT16 *lump, UINT16 *lastlump, ski
 	{
 		newlastlump++;
 		// load all sprite sets we are aware of... for super!
-		for (sprite2 = start_spr2; sprite2 < free_spr2; sprite2++)
-			R_AddSingleSpriteDef(spr2names[sprite2], &skin->super.sprites[sprite2], wadnum, newlastlump, *lastlump, false);
+		R_AddSkinSpriteDefs(skin->super.sprites, skin->name, wadnum, newlastlump, *lastlump, start_spr2);
 
 		newlastlump--;
 		*lastlump = newlastlump; // okay, make the normal sprite set loading end there
 	}
 
 	// load all sprite sets we are aware of... for normal stuff.
-	for (sprite2 = start_spr2; sprite2 < free_spr2; sprite2++)
-		R_AddSingleSpriteDef(spr2names[sprite2], &skin->sprites[sprite2], wadnum, *lump, *lastlump, false);
+	R_AddSkinSpriteDefs(skin->sprites, skin->name, wadnum, *lump, *lastlump, start_spr2);
 
 	if (skin->sprites[0].numframes == 0)
 		CONS_Alert(CONS_ERROR, M_GetText("No frames found for sprite SPR2_%s\n"), spr2names[0]);
@@ -1098,7 +1099,7 @@ static UINT16 W_CheckForEitherSkinMarkerInPwad(UINT16 wadid, UINT16 startlump)
 	return INT16_MAX; // not found
 }
 
-static void R_RefreshSprite2ForWad(UINT16 wadnum, UINT8 start_spr2)
+static void R_RefreshSprite2ForWad(UINT16 wadnum, UINT16 start_spr2)
 {
 	UINT16 lump, lastlump = 0;
 	char *buf;

@@ -16,7 +16,7 @@
 #include "m_anigif.h"
 #include "d_main.h"
 #if defined(HAVE_SDL) && defined(HAVE_THREADS)
-#include "SDL.h"
+#include "SDL3/SDL.h"
 #define GIF_BACKGROUND 1
 #endif
 #include "v_video.h"
@@ -61,7 +61,9 @@ typedef struct
 static FILE *gif_out;
 static boolean gif_optimize, gif_localcolortable, gif_colorprofile;
 static UINT8 gif_dynamicdelay;
-static INT32 gif_width, gif_height, gif_source_width, gif_source_height, gif_step;
+static INT32 gif_width, gif_height, gif_source_width, gif_source_height;
+static INT32 gif_xmap[MAXVIDWIDTH], gif_ymap[MAXVIDHEIGHT];
+static UINT32 gif_fps;
 static RGBA_t gif_headerpalette[256], gif_previouspalette[256];
 static UINT8 *gif_pixels, *gif_previous;
 static gif_capture_t gif_queue[GIF_QUEUE_SIZE];
@@ -74,8 +76,8 @@ static UINT8 gif_writeover;
 
 #ifdef GIF_BACKGROUND
 static SDL_Thread *gif_thread;
-static SDL_mutex *gif_mutex;
-static SDL_cond *gif_ready;
+static SDL_Mutex *gif_mutex;
+static SDL_Condition *gif_ready;
 static unsigned gif_head, gif_tail, gif_count;
 static boolean gif_finishing;
 #endif
@@ -202,47 +204,13 @@ static void GIF_prepareLZW(void)
 	memset(giflzw_hashTable, 0, sizeof giflzw_hashTable);
 }
 
-//
-// GIF_searchHash
-// searches the LZW hash table for a match
-//
-static char GIF_searchHash(UINT32 key, UINT32 *pOutput)
+static UINT32 *GIF_LzwSlot(UINT32 key)
 {
-	UINT32 entry, position = (key >> 6) & 0x3FFF;
-
-	while (giflzw_hashTable[position] != 0)
-	{
-		entry = giflzw_hashTable[position];
-		if ((entry >> 12) == key)
-		{
-			*pOutput = (entry & 0xFFF);
-			return 1;
-		}
-
+	// Hash both the prefix and the palette index to avoid long probe chains.
+	UINT32 position = (key * 0x9e3779b9u) >> 18;
+	while (giflzw_hashTable[position] && (giflzw_hashTable[position] >> 12) != key)
 		position = (position + 1) & 0x3FFF;
-	}
-
-	return 0;
-}
-
-//
-// GIF_addHash
-// stores a hash in the hash table
-//
-static void GIF_addHash(UINT32 key, UINT32 value)
-{
-	UINT32 position = (key >> 6) & 0x3FFF;
-
-	for (;;)
-	{
-		if (giflzw_hashTable[position] == 0)
-		{
-			giflzw_hashTable[position] = (key << 12) | (value & 0xFFF);
-			return;
-		}
-
-		position = (position + 1) & 0x3FFF;
-	}
+	return &giflzw_hashTable[position];
 }
 
 //
@@ -252,8 +220,6 @@ static void GIF_addHash(UINT32 key, UINT32 value)
 //
 static void GIF_feedByte(UINT8 pbyte)
 {
-	UINT32 key, hashOutput = 0;
-
 	// Prepare a code with this byte if we have none
 	if (giflzw_workingCode == UINT16_MAX)
 	{
@@ -263,9 +229,10 @@ static void GIF_feedByte(UINT8 pbyte)
 
 	// If we're here, this means we have a code in progress
 	// Is this string already in the dictionary?
-	key = (giflzw_workingCode << 8) | pbyte;
+	const UINT32 key = ((UINT32)giflzw_workingCode << 8) | pbyte;
+	UINT32 *slot = GIF_LzwSlot(key);
 
-	if (0 == GIF_searchHash(key, &hashOutput))
+	if (!*slot)
 	{
 		// It wasn't found.
 		// That means we can output what we already had, and
@@ -275,7 +242,7 @@ static void GIF_feedByte(UINT8 pbyte)
 			++gifbwr_bits_min; // out of room, extend minbits
 
 		GIF_bwrwrite(giflzw_workingCode);
-		GIF_addHash(key, giflzw_nextCodeToAssign);
+		*slot = (key << 12) | giflzw_nextCodeToAssign;
 		++giflzw_nextCodeToAssign;
 
 		// Seed the working code with this byte, for the next
@@ -285,7 +252,7 @@ static void GIF_feedByte(UINT8 pbyte)
 	}
 
 	// This string is in there, so update our working code!
-	giflzw_workingCode = hashOutput;
+	giflzw_workingCode = *slot & 0xFFF;
 }
 
 //
@@ -354,7 +321,7 @@ static const RGBA_t *GIF_getpalette(size_t palnum)
 {
 	// In hardware mode, always returns the local palette
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 		return pLocalPalette;
 	else
 #endif
@@ -400,14 +367,28 @@ static boolean GIF_headwrite(void)
 // ---
 const UINT8 gifframe_gchead[4] = {0x21,0xF9,0x04,0x04}; // GCE, bytes, packed byte (no trans = 0 | no input = 0 | don't remove = 4)
 
-static UINT8 *gifframe_data;
+static UINT8 *gifframe_data, *gif_pending_frame;
+static size_t gif_pending_size;
 
 #ifdef HWRENDER
 static colorlookup_t gif_colorlookup;
 #endif
 
+static boolean GIF_WritePendingFrame(UINT16 delay)
+{
+	if (!gif_pending_size)
+		return true;
+	UINT8 *field = gif_pending_frame + sizeof gifframe_gchead;
+	WRITEUINT16(field, delay);
+	return fwrite(gif_pending_frame, 1, gif_pending_size, gif_out) == gif_pending_size;
+}
+
 static boolean GIF_framewrite(gif_capture_t *capture)
 {
+	// The time between captures is how long the preceding frame was visible.
+	if (!GIF_WritePendingFrame(capture->delay))
+		return false;
+
 	const size_t pixels = (size_t)gif_width * gif_height;
 #ifdef HWRENDER
 	if (capture->rgb)
@@ -416,10 +397,13 @@ static boolean GIF_framewrite(gif_capture_t *capture)
 		InitColorLUT(&gif_colorlookup, capture->palette, false);
 		for (INT32 y = 0; y < gif_height; y++)
 		{
-			const UINT8 *rgb = capture->pixels + (size_t)y * gif_step * gif_source_width * 3;
+			const UINT8 *row = capture->pixels + (size_t)gif_ymap[y] * gif_source_width * 3;
 			UINT8 *out = gif_pixels + (size_t)y * gif_width;
-			for (INT32 x = 0; x < gif_width; x++, rgb += gif_step * 3)
+			for (INT32 x = 0; x < gif_width; x++)
+			{
+				const UINT8 *rgb = row + gif_xmap[x] * 3;
 				out[x] = GetColorLUT(&gif_colorlookup, rgb[0], rgb[1], rgb[2]);
+			}
 		}
 	}
 	else
@@ -471,8 +455,10 @@ static boolean GIF_framewrite(gif_capture_t *capture)
 	}
 	WRITEUINT8(p, 0);
 
-	if (fwrite(gifframe_data, 1, p - gifframe_data, gif_out) != (size_t)(p - gifframe_data))
-		return false;
+	gif_pending_size = (size_t)(p - gifframe_data);
+	UINT8 *encoded = gifframe_data;
+	gifframe_data = gif_pending_frame;
+	gif_pending_frame = encoded;
 
 	UINT8 *next = gif_previous;
 	gif_previous = gif_pixels;
@@ -486,14 +472,14 @@ static boolean GIF_framewrite(gif_capture_t *capture)
 static int SDLCALL GIF_writer(void *unused)
 {
 	(void)unused;
-	SDL_SetThreadPriority(SDL_THREAD_PRIORITY_LOW);
+	SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
 
 	SDL_LockMutex(gif_mutex);
 	while (!gif_finishing || gif_count)
 	{
 		if (!gif_count)
 		{
-			SDL_CondWait(gif_ready, gif_mutex);
+			SDL_WaitCondition(gif_ready, gif_mutex);
 			continue;
 		}
 
@@ -513,13 +499,14 @@ static void GIF_freeBuffers(void)
 {
 #ifdef GIF_BACKGROUND
 	if (gif_ready)
-		SDL_DestroyCond(gif_ready);
+		SDL_DestroyCondition(gif_ready);
 	if (gif_mutex)
 		SDL_DestroyMutex(gif_mutex);
 	gif_ready = NULL;
 	gif_mutex = NULL;
 #endif
 	free(gifframe_data);
+	free(gif_pending_frame);
 	free(gif_pixels);
 	free(gif_previous);
 	for (unsigned i = 0; i < GIF_QUEUE_SIZE; i++)
@@ -528,7 +515,8 @@ static void GIF_freeBuffers(void)
 		gif_queue[i].pixels = NULL;
 		gif_queue[i].capacity = 0;
 	}
-	gifframe_data = gif_pixels = gif_previous = NULL;
+	gifframe_data = gif_pending_frame = gif_pixels = gif_previous = NULL;
+	gif_pending_size = 0;
 }
 
 INT32 GIF_open(const char *filename)
@@ -539,18 +527,27 @@ INT32 GIF_open(const char *filename)
 	gif_colorprofile = cv_screenshot_colorprofile.value != 0;
 	gif_source_width = vid.width;
 	gif_source_height = vid.height;
-	gif_step = cv_gif_downscale.value ? max(1, vid.dup) : 1;
-	gif_width = vid.width / gif_step;
-	gif_height = vid.height / gif_step;
+	const INT32 step = cv_gif_downscale.value ? max(1, vid.dup) : 1;
+	gif_height = max(1, vid.height / step);
+	if (cv_movie_resolution.value > 0)
+		gif_height = min(gif_height, cv_movie_resolution.value);
+	gif_width = max(1, (INT32)((INT64)vid.width * gif_height / vid.height));
+	for (INT32 x = 0; x < gif_width; ++x)
+		gif_xmap[x] = (INT32)((INT64)x * gif_source_width / gif_width);
+	for (INT32 y = 0; y < gif_height; ++y)
+		gif_ymap[y] = (INT32)((INT64)y * gif_source_height / gif_height);
+	// GIF frame times use centiseconds. Keep every delay at two or more.
+	gif_fps = min(cv_gif_maxfps.value, 50);
 
 	const size_t pixels = (size_t)gif_width * gif_height;
-	const size_t slot_size = rendermode == render_opengl
+	const size_t slot_size = VID_IsHardwareRenderer(rendermode)
 		? (size_t)gif_source_width * gif_source_height * 3 : pixels;
 	gif_pixels = malloc(pixels);
 	gif_previous = malloc(pixels);
 
 	gifframe_data = malloc(pixels * 2 + 2048);
-	if (!gif_pixels || !gif_previous || !gifframe_data)
+	gif_pending_frame = malloc(pixels * 2 + 2048);
+	if (!gif_pixels || !gif_previous || !gifframe_data || !gif_pending_frame)
 		goto fail;
 	for (unsigned i = 0; i < GIF_QUEUE_SIZE; i++)
 	{
@@ -561,7 +558,7 @@ INT32 GIF_open(const char *filename)
 	}
 #ifdef GIF_BACKGROUND
 	gif_mutex = SDL_CreateMutex();
-	gif_ready = SDL_CreateCond();
+	gif_ready = SDL_CreateCondition();
 	if (!gif_mutex || !gif_ready)
 		goto fail;
 	gif_head = gif_tail = gif_count = 0;
@@ -596,14 +593,26 @@ fail:
 	return 0;
 }
 
+static UINT16 GIF_FrameDelay(precise_t now, UINT64 precision)
+{
+	if (gif_dynamicdelay && !singletics && precision && gif_captures)
+	{
+		const UINT64 scaled = (now - gif_lastcapturetime) * 100 + gif_delayremainder;
+		gif_delayremainder = scaled % precision;
+		return (UINT16)min(UINT16_MAX, max(2ULL, scaled / precision));
+	}
+	const UINT64 scaled = (UINT64)(gif_captures ? gif_captures - 1 : 0) * 100;
+	return (UINT16)((scaled + 100) / gif_fps - scaled / gif_fps);
+}
+
 void GIF_frame(void)
 {
 	const precise_t now = I_GetPreciseTime();
 	const UINT64 precision = I_GetPrecisePrecision();
-	const UINT32 fps = max(cv_gif_maxfps.value, 1);
-	const UINT64 interval = max(1, precision / fps);
-	if (!gif_out || now < gif_nextcapturetime)
+	if (!gif_out || now < gif_nextcapturetime
+		|| (gif_lastcapturetime && now - gif_lastcapturetime < (precision + 49) / 50))
 		return;
+	const UINT64 interval = max(1, precision / gif_fps);
 	if (vid.width != gif_source_width || vid.height != gif_source_height)
 	{
 		CONS_Printf("The recording was saved before the video mode changed.\n");
@@ -628,7 +637,7 @@ void GIF_frame(void)
 #endif
 
 
-	capture->rgb = rendermode == render_opengl;
+	capture->rgb = VID_IsHardwareRenderer(rendermode);
 #ifdef HWRENDER
 	if (capture->rgb)
 	{
@@ -653,36 +662,26 @@ void GIF_frame(void)
 	{
 		for (INT32 y = 0; y < gif_height; y++)
 		{
-			const UINT8 *source = screens[0] + (size_t)y * gif_step * vid.rowbytes;
+			const UINT8 *source = screens[0] + (size_t)gif_ymap[y] * vid.rowbytes;
 			UINT8 *target = capture->pixels + (size_t)y * gif_width;
-			if (gif_step == 1)
+			if (gif_width == gif_source_width)
 				memcpy(target, source, gif_width);
 			else
 				for (INT32 x = 0; x < gif_width; x++)
-					target[x] = source[x * gif_step];
+					target[x] = source[gif_xmap[x]];
 		}
 	}
 	const RGBA_t *palette = gif_localcolortable ? GIF_getpalette(max(st_palette, 0)) : gif_headerpalette;
 	memcpy(capture->palette, palette, sizeof capture->palette);
 
-	if (gif_dynamicdelay && !singletics && precision && gif_captures)
-	{
-		const UINT64 scaled = (now - gif_lastcapturetime) * 100 + gif_delayremainder;
-		capture->delay = (UINT16)min(UINT16_MAX, max(1ULL, scaled / precision));
-		gif_delayremainder = scaled % precision;
-	}
-	else
-	{
-		const UINT64 scaled = (UINT64)gif_captures * 100;
-		capture->delay = (UINT16)((scaled + 100) / fps - scaled / fps);
-	}
+	capture->delay = GIF_FrameDelay(now, precision);
 	gif_captures++;
 	gif_lastcapturetime = now;
 #ifdef GIF_BACKGROUND
 	SDL_LockMutex(gif_mutex);
 	gif_tail = (gif_tail + 1) % GIF_QUEUE_SIZE;
 	gif_count++;
-	SDL_CondSignal(gif_ready);
+	SDL_SignalCondition(gif_ready);
 	SDL_UnlockMutex(gif_mutex);
 #else
 	if (!gif_write_failed)
@@ -694,14 +693,17 @@ INT32 GIF_close(void)
 {
 	if (!gif_out)
 		return 0;
+	const UINT16 final_delay = GIF_FrameDelay(I_GetPreciseTime(), I_GetPrecisePrecision());
 #ifdef GIF_BACKGROUND
 	SDL_LockMutex(gif_mutex);
 	gif_finishing = true;
-	SDL_CondSignal(gif_ready);
+	SDL_SignalCondition(gif_ready);
 	SDL_UnlockMutex(gif_mutex);
 	SDL_WaitThread(gif_thread, NULL);
 	gif_thread = NULL;
 #endif
+	if (!gif_write_failed && !GIF_WritePendingFrame(final_delay))
+		gif_write_failed = true;
 	if (fputc(';', gif_out) == EOF)
 		gif_write_failed = true;
 	if (fclose(gif_out) != 0)

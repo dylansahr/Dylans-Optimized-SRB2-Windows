@@ -35,6 +35,7 @@
 #include "am_map.h"
 #include "console.h"
 #include "netcode/d_net.h"
+#include "netcode/client_connection.h"
 #include "f_finale.h"
 #include "g_game.h"
 #include "hu_stuff.h"
@@ -86,6 +87,9 @@
 
 #ifdef HWRENDER
 #include "hardware/hw_main.h" // 3D View Rendering
+#ifdef __ANDROID__
+#include "SDL3/SDL_system.h"
+#endif
 #endif
 
 #ifdef _WINDOWS
@@ -97,6 +101,9 @@
 #endif
 
 #include "lua_script.h"
+#ifdef __ANDROID__
+#include "jni_android.h"
+#endif
 
 // Version numbers for netplay :upside_down_face:
 int    VERSION;
@@ -107,6 +114,7 @@ UINT8 window_notinfocus = false;
 
 static addfilelist_t startupwadfiles;
 static addfilelist_t startuppwads;
+UINT16 firstaddonwad;
 
 boolean devparm = false; // started game with -devparm
 
@@ -154,6 +162,7 @@ static char addonsdir[MAX_WADPATH];
 
 event_t events[MAXEVENTS];
 static precise_t input_event_times[MAXEVENTS];
+static precise_t input_source_times[MAXEVENTS];
 INT32 eventhead, eventtail;
 
 boolean dedicated = false;
@@ -164,9 +173,26 @@ boolean dedicated = false;
 //
 void D_PostEvent(const event_t *ev)
 {
+	D_PostEventWithInputAge(ev, 0);
+}
+
+void D_PostEventWithInputAge(const event_t *ev, UINT64 source_age_ns)
+{
 	events[eventhead] = *ev;
-	input_event_times[eventhead] = inputlatency_recording && ev->type == ev_keydown
-		? I_GetPreciseTime() : 0;
+	input_event_times[eventhead] = 0;
+	input_source_times[eventhead] = 0;
+	if (inputlatency_recording && ev->type == ev_keydown)
+	{
+		const precise_t posted = I_GetPreciseTime();
+		input_event_times[eventhead] = posted;
+		// SDL event ticks and the engine performance counter have different epochs.
+		if (source_age_ns)
+		{
+			const double age = source_age_ns * (I_GetPrecisePrecision() / 1000000000.0);
+			if (age < posted)
+				input_source_times[eventhead] = posted - (precise_t)age;
+		}
+	}
 	eventhead = (eventhead+1) & (MAXEVENTS-1);
 }
 
@@ -198,6 +224,13 @@ void D_ProcessEvents(void)
 		boolean hooked = false;
 
 		ev = &events[eventtail];
+#ifdef __ANDROID__
+		// A release can arrive after the button switched the active overlay.
+		if (ev->type == ev_keyup && ev->key >= KEY_TOUCH_FIRST && ev->key < NUMINPUTS)
+			gamekeydown[ev->key] = 0;
+#endif
+		if (inputlatency_recording && ev->type == ev_keyup)
+			M_InputLatencyReleased(ev->key);
 
 		// Set mouse buttons early in case event is eaten later
 		if (ev->type == ev_keydown || ev->type == ev_keyup || ev->type == ev_text)
@@ -291,7 +324,7 @@ void D_ProcessEvents(void)
 			continue;
 
 		if (inputlatency_recording && ev->type == ev_keydown)
-			M_InputLatencyKeyDown(ev->key, input_event_times[eventtail]);
+			M_InputLatencyKeyDown(ev->key, input_event_times[eventtail], input_source_times[eventtail]);
 		G_Responder(ev);
 	}
 
@@ -313,6 +346,11 @@ gamestate_t wipegamestate = GS_LEVEL;
 INT16 wipetypepre = -1;
 INT16 wipetypepost = -1;
 
+#if defined(_WIN32) && defined(HAVE_SDL) && defined(HWRENDER)
+#include "hardware/vulkan/vk_driver.h"
+#include "hardware/vulkan/ship_profile.inc"
+#endif
+
 static void D_Display(void)
 {
 	boolean forcerefresh = false;
@@ -325,6 +363,7 @@ static void D_Display(void)
 	if (nodrawers)
 		return; // for comparative timing/profiling
 
+	const precise_t frame_started = inputlatency_recording ? I_GetPreciseTime() : 0;
 
 
 	PS_UpdateFrameStats();
@@ -368,10 +407,15 @@ static void D_Display(void)
 	// draw buffered stuff to screen
 	// Used only by linux GGI version
 	I_UpdateNoBlit();
-	V_BeginSoftwareFrame(false);
+	if (!F_UseSoftwareRGBWipe())
+		V_BeginSoftwareFrame(false);
 
 	// save the current screen if about to wipe
 	wipe = (gamestate != wipegamestate);
+#if defined(_WIN32) && defined(HAVE_SDL) && defined(HWRENDER)
+	if (ship_profile_output)
+		wipe = false;
+#endif
 	if (wipe && wipetypepre != INT16_MAX)
 	{
 		// set for all later
@@ -416,7 +460,14 @@ static void D_Display(void)
 		wipetypepre = -1;
 
 
-	V_BeginSoftwareFrame(!wipe);
+	V_BeginSoftwareFrame(!wipe || F_UseSoftwareRGBWipe());
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+	W_BeginRenderPrecacheFrame();
+#endif
+#ifdef HAVE_NATIVE_VULKAN
+	if (gamestate == GS_LEVEL && players[displayplayer].mo)
+		VK_BeginLevelTexturePreload();
+#endif
 	// do buffered drawing
 	switch (gamestate)
 	{
@@ -533,7 +584,7 @@ static void D_Display(void)
 					viewwindowy = vid.height / 2;
 
 #ifdef HWRENDER
-					if (rendermode == render_opengl)
+					if (VID_IsHardwareRenderer(rendermode))
 						HWR_RenderPlayerView(1, &players[secondarydisplayplayer]);
 					else
 #endif
@@ -557,6 +608,9 @@ static void D_Display(void)
 						V_DoPostProcessor(0, postimgtype, postimgparam);
 					if (postimgtype2)
 						V_DoPostProcessor(1, postimgtype2, postimgparam2);
+#ifdef HAVE_SDL
+					V_ApplySoftwareAntialiasing();
+#endif
 				}
 				PS_STOP_TIMING(ps_rendercalltime);
 				R_RestoreLevelInterpolators();
@@ -627,6 +681,9 @@ static void D_Display(void)
 	// focus lost moved to M_Drawer
 
 	CON_Drawer();
+#ifdef HAVE_NATIVE_VULKAN
+	VK_EndLevelTexturePreload();
+#endif
 
 	PS_STOP_TIMING(ps_uitime);
 
@@ -717,10 +774,11 @@ static void D_Display(void)
 		}
 
 		PS_START_TIMING(ps_swaptime);
-		I_FinishUpdate(); // page flip or blit buffer
+		const precise_t present_started = ps_swaptime.value.p;
+		const boolean presented = I_FinishUpdate(); // page flip or blit buffer
 		PS_STOP_TIMING(ps_swaptime);
 		if (inputlatency_recording)
-			M_InputLatencyPresented();
+			M_InputLatencyPresented(frame_started, present_started, present_started + ps_swaptime.value.p, presented);
 	}
 }
 
@@ -825,6 +883,12 @@ static void D_RunFrame(boolean window_move)
 	else
 	{
 		renderisnewtic = false;
+		// The title-screen portrait drag is UI input and can follow every frame.
+		if (interp && gamestate == GS_TITLESCREEN && !netgame && M_CharacterDragActive())
+		{
+			I_OsPolling();
+			D_ProcessEvents();
+		}
 	}
 
 	if (interp)
@@ -861,8 +925,14 @@ static void D_RunFrame(boolean window_move)
 		I_SetCrashPhase("rendering and presenting");
 #endif
 		R_BeginNetworkViewFrame(viewtime, network_view);
+#if defined(_WIN32) && defined(HAVE_SDL) && defined(HWRENDER)
+		ShipProfile_Init();
+#endif
 		D_Display();
 		R_EndNetworkViewFrame();
+#if defined(_WIN32) && defined(HAVE_SDL) && defined(HWRENDER)
+		ShipProfile_Frame(viewtime, I_GetPreciseTime(), precision);
+#endif
 	}
 
 #if defined(_WIN32) && !defined(DEDICATED)
@@ -870,6 +940,7 @@ static void D_RunFrame(boolean window_move)
 #endif
 	// Only take screenshots after drawing.
 	M_PollAsyncScreenshots();
+	M_PollMovieCapture();
 	if (moviemode)
 		M_SaveFrame();
 	if (takescreenshot)
@@ -922,6 +993,10 @@ static void D_RunFrame(boolean window_move)
 		if (warmup_now - enterprecise + warmup_margin < warmup_budget)
 			R_ContinueLevelSpritePrecache(false);
 	}
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+	if (!window_move)
+		W_RunRenderPrecache();
+#endif
 
 	// Fully completed frame made.
 	finishprecise = I_GetPreciseTime();
@@ -1212,6 +1287,10 @@ static inline void D_CleanFile(addfilelist_t *list)
 ///       Done because browsers (at least, Firefox on Windows) launch the game from the browser's directory, which causes problems.
 static void ChangeDirForUrlHandler(void)
 {
+#if defined(_WIN32) && defined(HAVE_SDL)
+	if (I_OptimizedInstallDirectory())
+		return;
+#endif
 	// URL handlers are opened by web browsers (at least Firefox) from the browser's working directory, not the game's stored directory,
 	// so chdir to that directory unless overridden.
 	if (M_GetUrlProtocolArg() != NULL && !M_CheckParm("-nochdir"))
@@ -1452,7 +1531,7 @@ void D_SRB2Main(void)
 		else
 		{
 			// use user specific config file
-#ifdef DEFAULTDIR
+#if defined(DEFAULTDIR) && !defined(__ANDROID__)
 			snprintf(srb2home, sizeof srb2home, "%s" PATHSEP DEFAULTDIR, userhome);
 			snprintf(downloaddir, sizeof downloaddir, "%s" PATHSEP "DOWNLOAD", srb2home);
 			if (dedicated)
@@ -1465,9 +1544,13 @@ void D_SRB2Main(void)
 			strcatbf(liveeventbackup, srb2home, PATHSEP);
 
 			snprintf(luafiledir, sizeof luafiledir, "%s" PATHSEP "luafiles", srb2home);
-#else // DEFAULTDIR
+#else
 			snprintf(srb2home, sizeof srb2home, "%s", userhome);
+#ifdef __ANDROID__
+			snprintf(downloaddir, sizeof downloaddir, "%s" PATHSEP "DOWNLOAD", srb2home);
+#else
 			snprintf(downloaddir, sizeof downloaddir, "%s", userhome);
+#endif
 			if (dedicated)
 				snprintf(configfile, sizeof configfile, "%s" PATHSEP "d"CONFIGFILENAME, userhome);
 			else
@@ -1570,6 +1653,18 @@ void D_SRB2Main(void)
 	// load wad, including the main wad file
 	CONS_Printf("W_InitMultipleFiles(): Adding IWAD and main PWADs.\n");
 	W_InitMultipleFiles(&startupwadfiles);
+#if defined(__ANDROID__) && defined(HWRENDER)
+	// Load the app's model pack before add-ons, with the other cosmetic data.
+	const char *storage = SDL_GetAndroidInternalStoragePath();
+	if (storage)
+	{
+		char models[MAX_WADPATH];
+		const int length = snprintf(models, sizeof models, "%s/official-models-v2215.pk3", storage);
+		if (length > 0 && (size_t)length < sizeof models && FIL_ReadFileOK(models))
+			W_InitFileVerified(models, false, false, true, NULL);
+	}
+#endif
+	firstaddonwad = numwadfiles;
 	D_CleanFile(&startupwadfiles);
 
 #ifndef DEVELOP // md5s last updated 22/02/20 (ddmmyy)
@@ -1612,6 +1707,7 @@ void D_SRB2Main(void)
 
 	D_RegisterServerCommands();
 	D_RegisterClientCommands(); // be sure that this is called before D_CheckNetGame
+	CL_RegisterReconnect();
 	M_RegisterEarlyMenuVariables();
 	R_RegisterEngineStuff();
 	S_RegisterSoundStuff();
@@ -1650,6 +1746,10 @@ void D_SRB2Main(void)
 
 	// set user default mode or mode set at cmdline
 	SCR_CheckDefaultMode();
+
+#ifdef HAVE_NATIVE_VULKAN
+	VID_PreloadVulkan();
+#endif
 
 	wipegamestate = gamestate;
 
@@ -1762,10 +1862,19 @@ void D_SRB2Main(void)
 	}
 
 	// user settings come before "+" parameters.
-	if (dedicated)
-		COM_ImmedExecute(va("exec \"%s"PATHSEP"adedserv.cfg\"\n", srb2home));
-	else if (!M_CheckParm("-cleanjoin"))
-		COM_ImmedExecute(va("exec \"%s"PATHSEP"autoexec.cfg\" -noerror\n", srb2home));
+	if (dedicated || !M_CheckParm("-cleanjoin"))
+	{
+		char startupconfig[sizeof(srb2home) + sizeof(PATHSEP "adedserv.cfg")];
+		snprintf(startupconfig, sizeof startupconfig, "%s" PATHSEP "%s", srb2home,
+			dedicated ? "adedserv.cfg" : "autoexec.cfg");
+#if defined(_WIN32) && defined(HAVE_SDL)
+		if (!I_OptimizedInstallDirectory() || FIL_FileOK(startupconfig))
+#endif
+		{
+			if (!COM_ExecFile(startupconfig, 0, false) && dedicated)
+				CONS_Printf(M_GetText("Couldn't execute file %s\n"), startupconfig);
+		}
+	}
 
 	if (!autostart)
 		M_PushSpecialParameters(); // push all "+" parameters at the command buffer
@@ -1900,6 +2009,10 @@ void D_SRB2Main(void)
 	else
 		F_StartIntro(); // Tails 03-03-2002
 
+	// The first title frame can be shown as soon as startup is complete.
+	if (gamestate == GS_TITLESCREEN)
+		wipegamestate = GS_TITLESCREEN;
+
 	CON_ToggleOff();
 
 	if (dedicated && server)
@@ -1915,12 +2028,17 @@ const char *D_Home(void)
 {
 	const char *userhome = NULL;
 
-#ifdef ANDROID
-	return "/data/data/org.srb2/";
-#endif
 
 	if (M_CheckParm("-home") && M_IsNextParm())
 		userhome = M_GetNextParm();
+#ifdef __ANDROID__
+	else if (JNI_SharedStorage)
+		userhome = JNI_SharedStorage;
+#endif
+#if defined(_WIN32) && defined(HAVE_SDL)
+	else if (I_OptimizedInstallDirectory())
+		return NULL;
+#endif
 	else
 	{
 #if !(defined (__unix__) || defined (__APPLE__) || defined (UNIXCOMMON))

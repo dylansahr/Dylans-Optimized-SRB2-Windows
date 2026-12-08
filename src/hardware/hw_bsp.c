@@ -1479,6 +1479,10 @@ void HWR_CreatePlanePolygons(INT32 bspnum)
 	polyvertex_t *rootpv;
 	size_t i;
 	fixed_t rootbbox[4];
+	static INT32 prepared_tjoins;
+
+	if (extrasubsectors && prepared_tjoins == cv_glsolvetjoin.value)
+		return;
 
 	CONS_Debug(DBG_RENDER, "Creating polygons, please wait...\n");
 #ifdef HWR_LOADING_SCREEN
@@ -1542,6 +1546,7 @@ void HWR_CreatePlanePolygons(INT32 bspnum)
 	SolveTProblem();
 	HWR_ConstrainSectorPlanes();
 	AdjustSegs();
+	prepared_tjoins = cv_glsolvetjoin.value;
 
 	//debug debug..
 	//if (nobackpoly)

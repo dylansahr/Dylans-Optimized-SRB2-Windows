@@ -100,6 +100,7 @@ typedef enum
 } refreshdir_enum;
 
 void closefilemenu(boolean validsize);
+void FIL_VisitConfigFiles(const char *directory, void (*visit)(const char *path, const char *name));
 void searchfilemenu(char *tempname);
 boolean preparefilemenu(boolean samedepth);
 #endif // __FILESRCH_H__

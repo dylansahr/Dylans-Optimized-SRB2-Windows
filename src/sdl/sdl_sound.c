@@ -269,17 +269,27 @@ typedef struct
 // This function loads the sound data from the WAD lump,
 //  for single sound.
 //
-static void *getsfx(lumpnum_t sfxlump, size_t *len)
+static void *getsfx(lumpnum_t sfxlump, size_t *len, sfxloadfailure_t *failure)
 {
 	dssfx_t *sfx, *paddedsfx;
 	Uint16 sr , csr;
 	size_t size = *len;
 	SDL_AudioCVT sfxcvt;
 
-	sfx = (dssfx_t *)malloc(size);
-	if (sfx) W_ReadLump(sfxlump, (void *)sfx);
-	else return NULL;
+	if (size <= sizeof(dssfx_t))
+		return NULL;
+	sfx = W_TryCacheLumpNum(sfxlump, PU_SOUND);
+	if (!sfx)
+	{
+		*failure = SFX_LOAD_UNREADABLE;
+		return NULL;
+	}
 	sr = SHORT(sfx->samplerate);
+	if (SHORT(sfx->header) != 3 || !sr)
+	{
+		Z_Free(sfx);
+		return NULL;
+	}
 	csr = Snd_LowerRate(sr);
 
 	if (sr > csr && SDL_BuildAudioCVT(&sfxcvt, AUDIO_U8, 1, sr, AUDIO_U8, 1, csr))
@@ -323,7 +333,7 @@ static void *getsfx(lumpnum_t sfxlump, size_t *len)
 	}
 
 	// Remove the cached lump.
-	free(sfx);
+	Z_Free(sfx);
 
 	// Return allocated padded data.
 	return paddedsfx;
@@ -345,8 +355,8 @@ static void I_SetChannelParams(chan_t *c, INT32 vol, INT32 sep, INT32 step)
 	// x^2 separation, that is, orientation/stereo.
 	//  range is: 0 (left) - 255 (right)
 
-	// Volume arrives in range 0..255 and it must be in 0..cv_soundvolume...
-	vol = (vol * cv_soundvolume.value) >> 7;
+	// Apply the master percentage while keeping the channel mix range.
+	vol = vol * cv_soundvolume.value * 31 / (100 * 128);
 	// note: >> 6 would use almost the entire dynamical range, but
 	// then there would be no "dynamical room" for other sounds :-/
 
@@ -541,24 +551,12 @@ void I_SetSfxVolume(UINT8 volume)
 	//Snd_UnlockAudio();
 }
 
-void *I_GetSfx(sfxinfo_t *sfx)
+void *I_GetSfx(sfxinfo_t *sfx, sfxloadfailure_t *failure)
 {
-	if (sfx->lumpnum == LUMPERROR)
-		sfx->lumpnum = S_GetSfxLumpNum(sfx);
-//	else if (sfx->lumpnum != S_GetSfxLumpNum(sfx))
-//		I_FreeSfx(sfx);
-
-#ifdef HW3SOUND
-	if (hws_mode != HWS_DEFAULT_MODE)
-		return HW3S_GetSfx(sfx);
-#endif
-
 	if (sfx->data)
 		return sfx->data; //Alam: I have it done!
 
-	sfx->length = W_LumpLength(sfx->lumpnum);
-
-	return getsfx(sfx->lumpnum, &sfx->length);
+	return getsfx(sfx->lumpnum, &sfx->length, failure);
 
 }
 
@@ -616,7 +614,7 @@ void I_FreeSfx(sfxinfo_t * sfx)
 // Pitching (that is, increased speed of playback)
 //  is set, but currently not used by mixing.
 //
-INT32 I_StartSound(sfxenum_t id, UINT8 vol, UINT8 sep, UINT8 pitch, UINT8 priority, INT32 channel)
+INT32 I_StartSound(sfxenum_t id, UINT8 vol, UINT8 sep, UINT8 pitch, UINT8 priority, INT32 channel, fixed_t distance_gain)
 {
 	(void)priority;
 	(void)pitch;
@@ -628,7 +626,7 @@ INT32 I_StartSound(sfxenum_t id, UINT8 vol, UINT8 sep, UINT8 pitch, UINT8 priori
 	if (S_sfx[id].data == NULL) return -1;
 
 	Snd_LockAudio();
-	id = addsfx(id, vol, steptable[pitch], sep);
+	id = addsfx(id, (vol * distance_gain + FRACUNIT / 2) / FRACUNIT, steptable[pitch], sep);
 	Snd_UnlockAudio();
 
 	return id; // Returns a handle (not used).
@@ -1076,7 +1074,7 @@ static void SDLCALL I_UpdateStream(void *userdata, Uint8 *stream, int len)
 	}
 }
 
-void I_UpdateSoundParams(INT32 handle, UINT8 vol, UINT8 sep, UINT8 pitch)
+void I_UpdateSoundParams(INT32 handle, UINT8 vol, UINT8 sep, UINT8 pitch, fixed_t distance_gain)
 {
 	// Would be using the handle to identify
 	//  on which channel the sound might be active,
@@ -1087,7 +1085,8 @@ void I_UpdateSoundParams(INT32 handle, UINT8 vol, UINT8 sep, UINT8 pitch)
 	if (i != -1 && channels[i].end)
 	{
 		//Snd_LockAudio(); //Alam: too much?
-		I_SetChannelParams(&channels[i], vol, sep, steptable[pitch]);
+		I_SetChannelParams(&channels[i], (vol * distance_gain + FRACUNIT / 2) / FRACUNIT,
+			sep, steptable[pitch]);
 		//Snd_UnlockAudio(); //Alam: too much?
 	}
 

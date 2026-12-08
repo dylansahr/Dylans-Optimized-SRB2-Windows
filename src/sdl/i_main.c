@@ -36,18 +36,13 @@
 #ifdef HAVE_SDL
 
 #ifdef HAVE_TTF
-#include "SDL.h"
+#include "SDL3/SDL.h"
 #include "i_ttf.h"
 #endif
 
-#if defined (_WIN32) && !defined (main)
-#define SDLMAIN
-#endif
-
-#ifdef SDLMAIN
-#include "SDL_main.h"
-#elif defined(FORCESDLMAIN)
-extern int SDL_main(int argc, char *argv[]);
+#include <SDL3/SDL_main.h>
+#ifdef __ANDROID__
+#include "jni_android.h"
 #endif
 
 #ifdef LOGMESSAGES
@@ -81,11 +76,19 @@ static void InitLogging(void)
 	int left;
 	boolean fileabs;
 	boolean customfile = false;
-#if defined (__unix__) || defined(__APPLE__) || defined (UNIXCOMMON)
+#if !defined(__ANDROID__) && (defined (__unix__) || defined(__APPLE__) || defined (UNIXCOMMON))
 	const char *link;
 #endif
 
 	logdir = D_Home();
+#ifdef __ANDROID__
+	if (!M_CheckParm("-logfile") && !M_CheckParm("-logdir"))
+	{
+		snprintf(logfilename, sizeof logfilename, "%s/latest-log.txt", JNI_SharedStorage);
+		logstream = fopen(logfilename, "w");
+		return;
+	}
+#endif
 
 	my_time = time(NULL);
 	timeinfo = localtime(&my_time);
@@ -119,7 +122,7 @@ static void InitLogging(void)
 					"%s"PATHSEP, reldir);
 		}
 		else
-#ifdef DEFAULTDIR
+#if defined(DEFAULTDIR) && !defined(__ANDROID__)
 		if (logdir)
 		{
 			left = snprintf(logfilename, sizeof logfilename,
@@ -140,7 +143,9 @@ static void InitLogging(void)
 			M_PathParts(logdir) - 1,
 			M_PathParts(logfilename) - 1, 0755);
 
-#if defined (__unix__) || defined(__APPLE__) || defined (UNIXCOMMON)
+#if defined(__ANDROID__)
+	logstream = fopen(logfilename, "w");
+#elif defined (__unix__) || defined(__APPLE__) || defined (UNIXCOMMON)
 	logstream = fopen(logfilename, "w");
 #ifdef DEFAULTDIR
 	if (logdir)
@@ -171,14 +176,20 @@ static void InitLogging(void)
 #pragma GCC diagnostic ignored "-Wmissing-noreturn"
 #endif
 
-#ifdef FORCESDLMAIN
-int SDL_main(int argc, char **argv)
-#else
 int main(int argc, char **argv)
-#endif
 {
 	myargc = argc;
 	myargv = argv; /// \todo pull out path to exe from this string
+
+#ifdef _WIN32
+	const char *optimized = I_OptimizedInstallDirectory();
+	if (optimized && !SetCurrentDirectoryA(optimized))
+	{
+		MessageBoxA(NULL, "Could not open the SRB2 Optimized folder.",
+			"Sonic Robo Blast 2", MB_OK | MB_ICONERROR);
+		return EXIT_FAILURE;
+	}
+#endif
 
 #ifdef HAVE_TTF
 #ifdef _WIN32
@@ -186,6 +197,15 @@ int main(int argc, char **argv)
 #else
 	I_StartupTTF(FONTPOINTSIZE, SDL_INIT_VIDEO, SDL_SWSURFACE);
 #endif
+#endif
+
+#ifdef __ANDROID__
+	I_StartupSystem();
+	JNI_Startup();
+	JNI_SharedStorage = JNI_GetGameDirectory();
+	if (!JNI_SharedStorage || chdir(JNI_SharedStorage) != 0)
+		I_Error("Could not open the Android SRB2 game data folder.");
+	JNI_StoragePermission = true;
 #endif
 
 	// disable text input right off the bat, since we don't need it at the start.
@@ -197,7 +217,9 @@ int main(int argc, char **argv)
 #endif/*LOGMESSAGES*/
 
 	//I_OutputMsg("I_StartupSystem() ...\n");
+#ifndef __ANDROID__
 	I_StartupSystem();
+#endif
 #if defined (_WIN32)
 	{
 #if 0 // just load the DLL

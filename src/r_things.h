@@ -30,7 +30,8 @@
 
 spritenum_t R_GetSpriteNumByName(const char *name);
 
-boolean R_AddSingleSpriteDef(const char *sprname, spritedef_t *spritedef, UINT16 wadnum, UINT16 startlump, UINT16 endlump, boolean longname);
+void R_AddSkinSpriteDefs(spritedef_t *spriteset, const char *skinname, UINT16 wadnum,
+	UINT16 start, UINT16 end, UINT16 first_spr2);
 
 //faB: find sprites in wadfile, replace existing, add new ones
 //     (only sprites from namelist are added or replaced)
@@ -160,10 +161,29 @@ typedef enum
 	SC_BBOX       = 1<<14,
 	SC_MAPTILT    = 1<<15,
 	SC_SNAPX      = 1<<16,
+	SC_ROLL       = 1<<17,
+	SC_MODEL      = 1<<18,
+	SC_FLATSHADOW = 1<<19,
 	// masks
 	SC_CUTMASK    = SC_TOP|SC_BOTTOM|SC_NOTVISIBLE,
 	SC_FLAGMASK   = ~SC_CUTMASK
 } spritecut_e;
+
+#ifdef HWRENDER
+typedef struct
+{
+	struct md2_s *definition;
+	float origin[3], axes[3][3];
+	float cx, cy, fx, fy, near_plane;
+	float fraction;
+	INT32 frame, nextframe;
+	INT32 left, right, top, bottom;
+	INT32 sprite_left, sprite_right;
+	lumpnum_t sprite_lump;
+	fixed_t world_bottom, world_top;
+	boolean reverse_winding;
+} sw_model_pose_t;
+#endif
 
 // A vissprite_t is a thing that will be drawn during a refresh,
 // i.e. a sprite object that is partly visible.
@@ -214,6 +234,10 @@ typedef struct vissprite_s
 	fixed_t texturemid;
 	patch_t *patch;
 
+#ifdef HWRENDER
+	sw_model_pose_t model;
+#endif
+
 	lighttable_t *colormap; // for color translation and shadow draw
 	                        // maxbright frames as well
 
@@ -246,6 +270,7 @@ typedef struct vissprite_s
 	INT16 clipbot[MAXVIDWIDTH], cliptop[MAXVIDWIDTH];
 
 	INT32 dispoffset; // copy of mobj->dispoffset, affects ordering but not drawing
+	float shadow_x, shadow_depth, shadow_radius;
 } vissprite_t;
 
 extern UINT32 visspritecount, numvisiblesprites;

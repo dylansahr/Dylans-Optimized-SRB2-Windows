@@ -31,14 +31,14 @@
 
 #ifdef HAVE_SDL
 
-#include "SDL.h"
+#include "SDL3/SDL.h"
 
 #ifdef _MSC_VER
 #pragma warning(default : 4214 4244)
 #endif
 
 #ifndef NOLOADSO
-#include "SDL_loadso.h"
+#include "SDL3/SDL_loadso.h"
 #endif
 
 #define  _CREATE_DLL_  // necessary for Unix AND Windows

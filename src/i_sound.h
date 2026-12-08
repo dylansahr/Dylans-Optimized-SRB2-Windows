@@ -41,13 +41,20 @@ extern UINT8 sound_started;
 extern consvar_t cv_samplerate;
 //extern consvar_t cv_rndsoundpitch;
 
-/**	\brief	The I_GetSfx function
+typedef enum
+{
+	SFX_LOAD_OK,
+	SFX_LOAD_UNASSIGNED,
+	SFX_LOAD_MISSING,
+	SFX_LOAD_EMPTY,
+	SFX_LOAD_UNREADABLE,
+	SFX_LOAD_BAD_FORMAT,
+	SFX_LOAD_TOO_LARGE,
+	SFX_LOAD_NO_MEMORY
+} sfxloadfailure_t;
 
-	\param	sfx	sfx to setup
-
-	\return	data for sfx
-*/
-void *I_GetSfx(sfxinfo_t *sfx);
+// Load a sound whose lump and length have already been resolved.
+void *I_GetSfx(sfxinfo_t *sfx, sfxloadfailure_t *failure);
 
 /**	\brief	The I_FreeSfx function
 
@@ -65,6 +72,30 @@ void I_StartupSound(void);
 */
 void I_ShutdownSound(void);
 
+#if defined(HAVE_SDL) && defined(HAVE_MIXER) && SOUND == SOUND_MIXER
+#define MUSIC_LAYER_COUNT 4
+void I_RestartSound(void);
+INT32 I_LoadMusicLayerBank(const char *const names[MUSIC_LAYER_COUNT], const UINT32 offsets[MUSIC_LAYER_COUNT]);
+void I_SetMusicLayerGains(INT32 bank, const fixed_t gains[MUSIC_LAYER_COUNT]);
+void I_ClearMusicLayers(void);
+
+#ifdef _WIN32
+#define HAVE_AUDIO_OUTPUT_PICKER
+#define AUDIO_OUTPUT_KEY_SIZE 17
+#define AUDIO_OUTPUT_DEFAULT "Default"
+
+typedef struct
+{
+	char key[AUDIO_OUTPUT_KEY_SIZE];
+	char name[256];
+} audio_output_t;
+
+INT32 I_ListAudioOutputs(audio_output_t **outputs);
+const char *I_ActiveAudioOutput(void);
+UINT8 I_GetInternalMusicVolume(void);
+#endif
+#endif
+
 
 
 boolean I_StartMovieAudioCapture(const char *filename);
@@ -75,6 +106,8 @@ void I_StopMovieAudioCapture(void);
 ///  SFX I/O
 /// ------------------------
 
+// distance_gain is the positional gain from zero to FRACUNIT.
+
 /**	\brief	Starts a sound in a particular sound channel.
 	\param	id	sfxid
 	\param	vol	volume for sound
@@ -84,7 +117,7 @@ void I_StopMovieAudioCapture(void);
 
 	\return	sfx handle
 */
-INT32 I_StartSound(sfxenum_t id, UINT8 vol, UINT8 sep, UINT8 pitch, UINT8 priority, INT32 channel);
+INT32 I_StartSound(sfxenum_t id, UINT8 vol, UINT8 sep, UINT8 pitch, UINT8 priority, INT32 channel, fixed_t distance_gain);
 
 /**	\brief	Stops a sound channel.
 
@@ -115,7 +148,7 @@ boolean I_SoundIsPlaying(INT32 handle);
 
 	\return	void
 */
-void I_UpdateSoundParams(INT32 handle, UINT8 vol, UINT8 sep, UINT8 pitch);
+void I_UpdateSoundParams(INT32 handle, UINT8 vol, UINT8 sep, UINT8 pitch, fixed_t distance_gain);
 
 /**	\brief	The I_SetSfxVolume function
 

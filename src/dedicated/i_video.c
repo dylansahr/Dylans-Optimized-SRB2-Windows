@@ -61,7 +61,7 @@ boolean I_CompositorProvidesPacing(void) { return false; }
 
 void I_UpdateNoBlit(void){}
 
-void I_FinishUpdate(void){}
+boolean I_FinishUpdate(void){ return false; }
 
 void I_UpdateNoVsync(void) {}
 

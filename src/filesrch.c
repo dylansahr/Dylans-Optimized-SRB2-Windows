@@ -1267,3 +1267,25 @@ boolean preparefilemenu(boolean samedepth)
 
 	return true;
 }
+
+void FIL_VisitConfigFiles(const char *directory, void (*visit)(const char *path, const char *name))
+{
+	DIR *handle = opendir(directory);
+	struct dirent *entry;
+	char path[MAX_WADPATH];
+	struct stat fileinfo;
+
+	if (!handle)
+		return;
+	while ((entry = readdir(handle)) != NULL)
+	{
+		const char *extension = strrchr(entry->d_name, '.');
+		if (!extension || extension == entry->d_name || stricmp(extension, ".cfg"))
+			continue;
+		if (snprintf(path, sizeof path, "%s" PATHSEP "%s", directory, entry->d_name) >= (int)sizeof path)
+			continue;
+		if (!stat(path, &fileinfo) && S_ISREG(fileinfo.st_mode))
+			visit(path, entry->d_name);
+	}
+	closedir(handle);
+}

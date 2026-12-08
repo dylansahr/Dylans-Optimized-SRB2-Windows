@@ -53,6 +53,7 @@ void LUA_DumpFile(const char *filename);
 #endif
 fixed_t LUA_EvalMath(const char *word);
 void LUA_Step(void);
+INT32 LUA_GetSharedChatNameColor(const player_t *player);
 void LUA_Archive(save_t *save_p);
 boolean LUA_UnArchive(save_t *save_p);
 int LUA_PushGlobals(lua_State *L, const char *word);

@@ -16,6 +16,9 @@ Documentation available here.
 
 #ifdef HAVE_CURL
 #include <curl/curl.h>
+#ifdef __ANDROID__
+#include <SDL3/SDL_system.h>
+#endif
 #endif
 
 #include <time.h>
@@ -267,6 +270,14 @@ HMS_connect (int proto, const char *format, ...)
 	buffer->needle = 0;
 	buffer->query_id = -1;
 	buffer->response = 0;
+#ifdef __ANDROID__
+	{
+		const char *storage = SDL_GetAndroidInternalStoragePath();
+		if (storage)
+			curl_easy_setopt(curl, CURLOPT_CAINFO,
+				va("%s" PATHSEP "hms-cert.pem", storage));
+	}
+#endif
 
 	if (cv_masterserver_debug.value)
 	{

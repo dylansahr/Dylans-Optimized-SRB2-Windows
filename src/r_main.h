@@ -135,6 +135,16 @@ extern consvar_t cv_flipcam, cv_flipcam2;
 extern consvar_t cv_shadow;
 extern consvar_t cv_glmsaa;
 extern consvar_t cv_translucency;
+extern consvar_t cv_swshearing;
+#ifdef HWRENDER
+extern consvar_t cv_swmodels;
+#endif
+extern consvar_t cv_swwatereffects, cv_titlewaterreflections;
+extern consvar_t cv_swsmoothfades, cv_swantialiasing;
+extern consvar_t cv_swmaplighting, cv_swlook;
+extern consvar_t cv_swtexturefilter;
+extern consvar_t cv_swspritefilter;
+extern consvar_t cv_swanisotropic;
 extern consvar_t cv_drawdist, cv_drawdist_nights, cv_drawdist_precip;
 extern consvar_t cv_fov, cv_fovchange;
 extern consvar_t cv_screenshake;
@@ -168,6 +178,7 @@ fixed_t R_GetPlayerFov(player_t *player);
 
 void R_SetupFrame(player_t *player);
 void R_SkyboxFrame(player_t *player);
+void R_SetViewTrig(void);
 
 
 boolean R_ViewpointHasChasecam(const player_t *player);
@@ -175,6 +186,7 @@ boolean R_IsViewpointThirdPerson(player_t *player, boolean skybox);
 
 // Called by D_Display.
 void R_RenderPlayerView(player_t *player);
+void R_SetupSoftwareView(player_t *player, fixed_t pitch);
 void R_MarkViewCutout(void);
 
 // add commands related to engine, at game startup

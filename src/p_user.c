@@ -5298,6 +5298,15 @@ static boolean P_PlayerShieldThink(player_t *player, ticcmd_t *cmd, mobj_t *lock
 //
 // Handles player jumping
 //
+static boolean jump_on_landing[MAXPLAYERS];
+
+static void P_DoGroundJump(player_t *player)
+{
+	P_DoJump(player, true, true);
+	player->secondjump = 0;
+	player->pflags &= ~PF_THOKKED;
+}
+
 static void P_DoJumpStuff(player_t *player, ticcmd_t *cmd)
 {
 	mobj_t *lockonthok = NULL, *visual = NULL;
@@ -5412,11 +5421,11 @@ static void P_DoJumpStuff(player_t *player, ticcmd_t *cmd)
 
 	if (cmd->buttons & BT_JUMP && !player->exiting && !P_PlayerInPain(player))
 	{
+		const boolean autojump = (player->pflags & PF_JUMPDOWN) && G_LocalJumpOnLanding(player);
 		if (LUA_HookPlayer(player, HOOK(JumpSpecial)))
 			;
-		// all situations below this require jump button not to be pressed already
-		else if (player->pflags & PF_JUMPDOWN)
-			;
+		else if ((player->pflags & PF_JUMPDOWN) && !(autojump && onground))
+			jump_on_landing[player - players] = autojump;
 		// Jump S3&K style while in quicksand.
 		else if (P_InQuicksand(player->mo))
 		{
@@ -5432,11 +5441,7 @@ static void P_DoJumpStuff(player_t *player, ticcmd_t *cmd)
 		}
 		// can't jump while in air, can't jump while jumping
 		else if (onground || player->climbing || player->powers[pw_carry])
-		{
-			P_DoJump(player, true, true);
-			player->secondjump = 0;
-			player->pflags &= ~PF_THOKKED;
-		}
+			P_DoGroundJump(player);
 		else if (player->pflags & PF_SLIDING || ((gametyperules & GTR_TEAMFLAGS) && player->gotflag) || player->pflags & PF_SHIELDABILITY)
 			;
 		/*else if (P_SuperReady(player))
@@ -10243,7 +10248,7 @@ boolean P_MoveChaseCamera(player_t *player, camera_t *thiscam, boolean resetcall
 	if (camorbit) //Sev here, I'm guessing this is where orbital cam lives
 	{
 #ifdef HWRENDER
-		if (rendermode == render_opengl && !cv_glshearing.value)
+		if (VID_IsHardwareRenderer(rendermode) && !cv_glshearing.value)
 			distxy = FixedMul(dist, FINECOSINE((focusaiming>>ANGLETOFINESHIFT) & FINEMASK));
 		else
 #endif
@@ -11735,6 +11740,8 @@ void P_PlayerThink(player_t *player)
 		I_Error("p_playerthink: players[%s].mo == NULL", sizeu1(playeri));
 #endif
 
+	jump_on_landing[playeri] = false;
+
 	// Reset terrain blocked status for this frame
 	player->blocked = false;
 
@@ -12734,6 +12741,21 @@ void P_PlayerAfterThink(player_t *player)
 			P_SetTarget(&player->followmobj, NULL);
 		}
 		return;
+	}
+
+	// The physics thinker has resolved floor contact for this tic.
+	if (jump_on_landing[player - players] && (cmd->buttons & BT_JUMP)
+		&& G_LocalJumpOnLanding(player) && !P_MobjWasRemoved(player->mo)
+		&& (player->mo->eflags & MFE_JUSTHITFLOOR)
+		&& !(player->pflags & (PF_JUMPSTASIS|PF_JUMPED|PF_GLIDING))
+		&& !P_PlayerInPain(player) && player->mo->health
+		&& P_IsObjectOnGround(player->mo)
+		&& P_MobjFlip(player->mo)*player->mo->momz <= 0)
+	{
+		const boolean previous_ground = onground;
+		onground = true;
+		P_DoGroundJump(player);
+		onground = previous_ground;
 	}
 
 	if (player->powers[pw_carry] == CR_NIGHTSMODE)

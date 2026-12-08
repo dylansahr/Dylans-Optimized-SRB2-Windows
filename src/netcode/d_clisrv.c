@@ -98,6 +98,7 @@ typedef struct
 	boolean valid;
 	tic_t tic;
 	tic_t leveltic;
+	INT16 map;
 	UINT16 aggregate;
 	UINT32 playerfold;
 	UINT32 rngseed;
@@ -182,6 +183,7 @@ static tic_t joinstate_next_action;
 static UINT8 joinstate_mapping_attempts;
 static UINT8 joinstate_config_attempts;
 static boolean joinstate_failure_reported;
+static boolean joinstate_retry_needed;
 
 static void D_PrintHostHealth(void);
 static void Command_HostHealth(void);
@@ -195,6 +197,7 @@ static void D_ResetJoinStateRepair(void)
 	joinstate_mapping_attempts = 0;
 	joinstate_config_attempts = 0;
 	joinstate_failure_reported = false;
+	joinstate_retry_needed = false;
 }
 
 static boolean D_LocalPlayerMapped(void)
@@ -249,7 +252,7 @@ static boolean D_NodeIsLoopback(INT32 node)
 		|| !strnicmp(address, "::ffff:127.", 11);
 }
 
-static INT32 D_EffectiveNetTicBuffer(void)
+INT32 D_EffectiveNetTicBuffer(void)
 {
 	if (cv_netlowlatency.value == 0)
 		return cv_netticbuffer.value;
@@ -376,6 +379,7 @@ consvar_t cv_httpsource = CVAR_INIT ("http_source", "", CV_SAVE, NULL, NULL);
 
 void ResetNode(INT32 node)
 {
+	SV_EndResyncTracking(node, "node_reset");
 	memset(&netnodes[node], 0, sizeof(*netnodes));
 	D_ResetConsistencyTracker(node);
 	netnodes[node].player = -1;
@@ -384,6 +388,8 @@ void ResetNode(INT32 node)
 
 void CL_Reset(void)
 {
+	CL_ResetResyncTracking();
+	memset(consistency_snapshots, 0, sizeof consistency_snapshots);
 	D_ResetJoinStateRepair();
 	D_ResetNetLatency();
 	netlatency_mode_changed = false;
@@ -982,16 +988,28 @@ void D_QuitNetGame(void)
 #endif
 }
 
+static void CL_LeaveWithRetry(const char *reason, boolean timedout)
+{
+	char address[SERVER_ADDRESS_SIZE];
+	CL_CopyServerAddress(address);
+	LUA_HookBool(false, HOOK(GameQuit));
+	if (timedout && client && servernode > 0 && servernode < MAXNETNODES)
+	{
+		netnodes[(UINT8)servernode].ingame = false;
+		Net_ForceCloseConnection(servernode);
+	}
+	D_QuitNetGame();
+	CL_Reset();
+	D_StartTitle();
+	M_ServerRetryMessage(reason, address);
+}
+
 void CL_HandleTimeout(void)
 {
 	CONS_Alert(CONS_WARNING, gamestate == GS_WAITINGPLAYERS
 		? M_GetText("Server connection timed out while joining.\n")
 		: M_GetText("Server connection timed out during play.\n"));
-	LUA_HookBool(false, HOOK(GameQuit));
-	D_QuitNetGame();
-	CL_Reset();
-	D_StartTitle();
-	M_StartMessage(M_GetText("Server Timeout\n\nPress Esc\n"), NULL, MM_NOTHING);
+	CL_LeaveWithRetry(M_GetText("Server timeout"), true);
 }
 
 void CL_AddSplitscreenPlayer(void)
@@ -1132,8 +1150,7 @@ void SV_StopServer(void)
 		Y_EndIntermission();
 	gamestate = wipegamestate = GS_NULL;
 
-	localtextcmd[0] = 0;
-	localtextcmd2[0] = 0;
+	CL_ClearNetCommands();
 
 	for (tic_t i = firstticstosend; i < firstticstosend + BACKUPTICS; i++)
 		D_Clearticcmd(i);
@@ -1603,6 +1620,17 @@ boolean TryRunTics(tic_t realtics, precise_t frame_deadline)
 		GetPackets();
 	}
 
+	if (joinstate_retry_needed)
+	{
+		joinstate_retry_needed = false;
+		if (client && netgame && cl_mode == CL_CONNECTED && !cl_redownloadinggamestate
+			&& D_LocalJoinStateProblem())
+		{
+			CL_LeaveWithRetry(M_GetText("The server did not finish setting up your player."), false);
+			return false;
+		}
+	}
+
 	live_net_level = D_InLiveNetLevel();
 	mode = cv_netlowlatency.value;
 	available = D_QueuedServerTics();
@@ -1848,6 +1876,9 @@ static void D_ClientJoinStateTicker(void)
 		return;
 	}
 
+	if (cl_redownloadinggamestate)
+		return;
+
 	problem = D_LocalJoinStateProblem();
 	if (!problem)
 	{
@@ -1929,8 +1960,10 @@ static void D_ClientJoinStateTicker(void)
 		attempts = joinstate_mapping_attempts + joinstate_config_attempts;
 		D_WriteJoinStateReport("client-join-state-unrecovered",
 			D_LocalPlayerMapped() ? consoleplayer : -1, servernode, attempts);
+		joinstate_retry_needed = !D_LocalPlayerMapped()
+			|| Net_HasPendingReliablePacket(servernode, PT_TEXTCMD);
 		CONS_Alert(CONS_WARNING,
-			"Automatic join-state repair did not finish. The connection was kept open; details were saved in diagnostics/join-state-incidents-v1.txt.\n");
+			"Automatic player setup repair did not finish. Details were saved in diagnostics/join-state-incidents-v1.txt.\n");
 	}
 }
 
@@ -2040,7 +2073,10 @@ static void HandleNodeTimeouts(void)
 	{
 		for (INT32 i = 1; i < MAXNETNODES; i++)
 			if (netnodes[i].ingame && netnodes[i].freezetimeout < I_GetTime())
+			{
+				SV_EndResyncTracking(i, "connection_timeout");
 				Net_ConnectionTimeout(i);
+			}
 
 		// In case the cvar value was lowered
 		if (joindelay)
@@ -2704,12 +2740,13 @@ void D_WriteJoinStateReport(const char *event, INT32 playernum, SINT8 node,
 	fclose(report);
 }
 
-void D_WriteConsistencyReport(const char *trigger, tic_t tic, SINT8 node,
+UINT64 D_WriteConsistencyReport(const char *trigger, tic_t tic, SINT8 node,
 	INT16 expected, INT16 received, const char *detail)
 {
 	char reportdir[MAX_WADPATH];
 	char reportpath[MAX_WADPATH * 2];
 	time_t now = time(NULL);
+	const UINT64 report_id = ((UINT64)now << 32) | ++consistency_report_serial;
 	FILE *report;
 	INT32 playernum = -1;
 	INT32 i;
@@ -2725,7 +2762,7 @@ void D_WriteConsistencyReport(const char *trigger, tic_t tic, SINT8 node,
 		trigger = "unknown";
 	have_peer_checksum = server && !strcmp(trigger, "server-mismatch");
 	if (node >= 0 && node < MAXNETNODES)
-		playernum = netnodes[node].player;
+		playernum = server ? netnodes[node].player : consoleplayer;
 	for (i = 0; i < numwadfiles; i++)
 		if (wadfiles[i] && !wadfiles[i]->important && wadfiles[i]->type == RET_LUA)
 			local_lua_count++;
@@ -2735,17 +2772,18 @@ void D_WriteConsistencyReport(const char *trigger, tic_t tic, SINT8 node,
 	I_mkdir(reportdir, 0755);
 	snprintf(reportpath, sizeof reportpath,
 		"%s" PATHSEP "resync-%s-%llu-tic%u-%u.txt", reportdir, trigger,
-		(unsigned long long)now, (unsigned)tic, ++consistency_report_serial);
+		(unsigned long long)now, (unsigned)tic, consistency_report_serial);
 	reportpath[sizeof reportpath - 1] = '\0';
 
 	report = fopen(reportpath, "w");
 	if (!report)
 	{
 		CONS_Alert(CONS_WARNING, "Could not write resync diagnostics to %s\n", reportpath);
-		return;
+		return 0;
 	}
 
 	fprintf(report, "SRB2 optimized consistency/resync report\n");
+	fprintf(report, "report_id=%llu\n", (unsigned long long)report_id);
 	fprintf(report, "custom_build=%s\n", CUSTOM_BUILD_ID);
 	fprintf(report, "trigger=%s\nside=%s\nversion=%s\nprocess_bits=%u\n",
 		trigger, server ? "server" : "client", VERSIONSTRING,
@@ -2757,22 +2795,20 @@ void D_WriteConsistencyReport(const char *trigger, tic_t tic, SINT8 node,
 	fprintf(report, "reported_tic=%u\ngametic=%u\nleveltime=%u\nmaketic=%u\nneededtic=%u\n",
 		(unsigned)tic, (unsigned)gametic, (unsigned)leveltime,
 		(unsigned)maketic, (unsigned)neededtic);
-	fprintf(report, "node=%d\nplayer=%d\nplayer_name=%s\nexpected=%hd\nreceived=%hd\n",
+	fprintf(report, "node=%d\nplayer=%d\nplayer_name=%s\n",
 		node, playernum,
-		(playernum >= 0 && playernum < MAXPLAYERS) ? player_names[playernum] : "unknown",
-		expected, received);
-	if (!have_peer_checksum)
-		fprintf(report, "checksum_evidence=local_snapshot_only\n"
-			"server_failed_tic=unknown\nserver_expected_checksum=unknown\nserver_received_checksum=unknown\n"
-			"expected_received_fields=local_placeholders\n");
+		(playernum >= 0 && playernum < MAXPLAYERS) ? player_names[playernum] : "unknown");
+	if (have_peer_checksum)
+		fprintf(report, "checksum_evidence=peer_checksum_at_reported_tic\n"
+			"expected=%hd\nreceived=%hd\n", expected, received);
+	else
+		fprintf(report, "checksum_evidence=local_snapshot_only\nlocal_checksum_at_event=%hd\n", expected);
 	fprintf(report,
 		"reported_tic_age=%u\n",
 		(unsigned)(gametic >= tic ? gametic - tic : 0));
-	fprintf(report, "likely_cause=%s\n",
-		!have_peer_checksum ? "unknown from this local snapshot; pair a client resync notice with the host mismatch report"
-		: local_lua_count ? "gameplay state diverged; local bypass Lua is relevant only if it changed synchronized state"
-		: modifiedgame ? "gameplay add-on/script or engine state diverged between peers"
-		: "base-game engine state diverged between peers");
+	if (have_peer_checksum)
+		fprintf(report, "confirmed_trigger=host and client reported different checksums for the same tic\n");
+	fprintf(report, "match_reports=If a state was transferred, find this report_id in resync-transfers.txt and match the payload_id across both peers.\n");
 	fprintf(report, "packet_loss_assessment=%s\n",
 		(lostpercent > 5.0f || gamelostpercent > 5.0f)
 		? "high loss can delay commands/recovery, but does not by itself create a checksum mismatch"
@@ -2782,16 +2818,18 @@ void D_WriteConsistencyReport(const char *trigger, tic_t tic, SINT8 node,
 
 
 
-	for (i = 0; i < BACKUPTICS; i++)
+	for (i = 0; have_peer_checksum && i < BACKUPTICS; i++)
 	{
 		consistency_snapshot_t *snapshot = &consistency_snapshots[i];
-		if (!snapshot->valid || (INT16)snapshot->aggregate != received)
+		if (!snapshot->valid || snapshot->map != gamemap || snapshot->tic > gametic
+			|| gametic - snapshot->tic > leveltime || (INT16)snapshot->aggregate != received)
 			continue;
 		if (received_match_count < (INT32)(sizeof received_match_tics / sizeof received_match_tics[0]))
 			received_match_tics[received_match_count] = snapshot->tic;
 		received_match_count++;
 	}
-	fprintf(report, "received_checksum_matches_in_local_history=%d\n", received_match_count);
+	if (have_peer_checksum)
+		fprintf(report, "received_checksum_matches_in_local_history=%d\n", received_match_count);
 	for (i = 0; i < min(received_match_count,
 		(INT32)(sizeof received_match_tics / sizeof received_match_tics[0])); i++)
 	{
@@ -2817,7 +2855,7 @@ void D_WriteConsistencyReport(const char *trigger, tic_t tic, SINT8 node,
 	fprintf(report, "system_memory_free=%llu\nsystem_memory_total=%llu\n",
 		(unsigned long long)freememory, (unsigned long long)totalmemory);
 	if (playernum >= 0 && playernum < MAXPLAYERS)
-		fprintf(report, "player_ping_tics=%u\n", (unsigned)playerpingtable[playernum]);
+		fprintf(report, "player_ping_ms=%u\n", (unsigned)playerpingtable[playernum]);
 	if (node >= 0 && node < MAXNETNODES)
 	{
 		UINT16 reliable_retries = 0;
@@ -2832,18 +2870,13 @@ void D_WriteConsistencyReport(const char *trigger, tic_t tic, SINT8 node,
 			(unsigned)reliable_backlog, (unsigned)reliable_retries);
 	}
 
-	fprintf(report, "\nprobable_cause_guide:\n");
+	fprintf(report, "\ninterpreting_the_evidence:\n");
 	if (have_peer_checksum)
-		fprintf(report, "- The host observed two distinct mismatching samples; a single transient sample is ignored.\n");
+		fprintf(report, "- Compare checksums, RNG and player values at the same map and tic in both reports. A nearby checksum match can be a collision.\n");
 	else
-		fprintf(report, "- This is a local snapshot. A stock client resync notice carries no failing host tic or checksum; it cannot identify the cause by itself.\n");
-	fprintf(report, "- Different or hot-reloaded gameplay add-ons/scripts.\n");
-	fprintf(report, "- Bypass Lua is local by design and is only a cause if it directly changes synchronized gameplay state.\n");
-	fprintf(report, "- Nondeterministic Lua or an unsynchronized gameplay RNG call.\n");
-	fprintf(report, "- An engine/add-on state bug, uninitialized data, or memory corruption.\n");
-	fprintf(report, "- Packet loss normally causes delay/retry, not a checksum mismatch by itself.\n");
-	fprintf(report, "- High loss plus low node tic availability can explain repeated/slow resync delivery.\n");
-	fprintf(report, "- OpenGL versus Software rendering should not alter synchronized gameplay.\n");
+		fprintf(report, "- The host's replacement-state notice carries no mismatch details. Match the host report to see why it was sent.\n");
+	fprintf(report, "- The first different checksum is the first difference observed by this check. The underlying change can be earlier.\n");
+	fprintf(report, "- Packet loss and reliable retries help explain recovery delays.\n");
 
 	fprintf(report, "\nnode_transport_state:\n");
 	for (i = 0; i < MAXNETNODES; i++)
@@ -2861,8 +2894,8 @@ void D_WriteConsistencyReport(const char *trigger, tic_t tic, SINT8 node,
 			(unsigned)reliable_backlog, (unsigned)reliable_retries);
 	}
 
-	fprintf(report, "\nrecent_local_snapshots (newest first):\n");
-	for (i = 0; i < min(BACKUPTICS, 16); i++)
+	fprintf(report, "\nrecent_local_snapshots (newest first, positions are x/y/shield):\n");
+	for (i = 0; i < min(BACKUPTICS, 96); i++)
 	{
 		consistency_snapshot_t *snapshot;
 		tic_t snap_tic;
@@ -2871,15 +2904,21 @@ void D_WriteConsistencyReport(const char *trigger, tic_t tic, SINT8 node,
 			break;
 		snap_tic = tic - (tic_t)i;
 		snapshot = &consistency_snapshots[snap_tic % BACKUPTICS];
-		if (!snapshot->valid || snapshot->tic != snap_tic)
+		if (!snapshot->valid || snapshot->tic != snap_tic || snap_tic > gametic
+			|| snapshot->map != gamemap || gametic - snap_tic > leveltime)
 			continue;
 		if (!focus)
 			focus = snapshot;
 		fprintf(report,
-			"tic=%u leveltime=%u checksum=%u playerfold=%u rng_used=%d rng=%u\n",
+			"tic=%u leveltime=%u checksum=%u playerfold=%u rng_used=%d rng=%u",
 			(unsigned)snapshot->tic, (unsigned)snapshot->leveltic,
 			snapshot->aggregate, snapshot->playerfold,
 			snapshot->usesrng, snapshot->rngseed);
+		for (INT32 player = 0; player < MAXPLAYERS; player++)
+			if (snapshot->player[player].ingame && snapshot->player[player].hasmobj)
+				fprintf(report, " p%d=%d/%d/%d", player, snapshot->player[player].x,
+					snapshot->player[player].y, snapshot->player[player].shield);
+		fputc('\n', report);
 	}
 
 	if (focus)
@@ -2944,8 +2983,14 @@ void D_WriteConsistencyReport(const char *trigger, tic_t tic, SINT8 node,
 		}
 	}
 
-	fclose(report);
+	const boolean written = !ferror(report);
+	if (fclose(report) != 0 || !written)
+	{
+		CONS_Alert(CONS_WARNING, "Could not finish writing resync diagnostics to %s\n", reportpath);
+		return 0;
+	}
 	CONS_Alert(CONS_WARNING, "Resync diagnostics saved to %s\n", reportpath);
+	return report_id;
 }
 
 INT16 Consistancy(void)
@@ -2961,6 +3006,7 @@ INT16 Consistancy(void)
 	snapshot->valid = true;
 	snapshot->tic = gametic;
 	snapshot->leveltic = leveltime;
+	snapshot->map = gamemap;
 
 	DEBFILE(va("TIC %u ", gametic));
 

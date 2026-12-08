@@ -38,7 +38,7 @@ static void HWR_FlushTextBatch(void)
 {
 	FSurfaceInfo surface = {0};
 	if (!text_quad_count) return;
-	if (text_batch_page->dirty && text_batch_page->mipmap.downloaded)
+	if (text_batch_page->dirty && HWR_TextureHandle(&text_batch_page->mipmap))
 		HWD.pfnUpdateTexture(&text_batch_page->mipmap);
 	else
 		HWD.pfnSetTexture(&text_batch_page->mipmap);
@@ -56,8 +56,7 @@ void HWR_ClearTextCache(void)
 	if (!text_glyph_count) return;
 	for (size_t i = 0; i < TEXT_ATLAS_PAGES; i++)
 	{
-		if (text_pages[i].mipmap.downloaded && HWD.pfnDeleteTexture)
-			HWD.pfnDeleteTexture(&text_pages[i].mipmap);
+		HWR_DeleteTextureCopies(&text_pages[i].mipmap);
 		Z_Free(text_pages[i].mipmap.data);
 	}
 	memset(text_pages, 0, sizeof text_pages);
@@ -80,7 +79,7 @@ void HWR_ForgetTextPatch(const patch_t *patch)
 
 void HWR_BeginTextBatch(void)
 {
-	if (rendermode != render_opengl || !cv_gluibatching.value || !HWD.pfnDrawIndexedTriangles) return;
+	if (!VID_IsHardwareRenderer(rendermode) || !cv_gluibatching.value || !HWD.pfnDrawIndexedTriangles) return;
 	if (!text_batch_depth)
 	{
 		RGBA_t *palette = HWR_GetTexturePalette();

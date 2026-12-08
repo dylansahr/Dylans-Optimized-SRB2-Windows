@@ -54,6 +54,9 @@
 
 #include "lua_hud.h"
 #include "lua_libs.h"
+#ifdef __ANDROID__
+#include "jni_android.h"
+#endif
 
 gameaction_t gameaction;
 gamestate_t gamestate = GS_NULL;
@@ -307,6 +310,16 @@ consvar_t cv_chatheight= CVAR_INIT ("chatheight", "8", CV_SAVE, chatheight_cons_
 // chat notifications (do you want to hear beeps? I'd understand if you didn't.)
 consvar_t cv_chatnotifications= CVAR_INIT ("chatnotifications", "On", CV_SAVE, CV_OnOff, NULL);
 
+static CV_PossibleValue_t chatnamecolor_cons_t[] =
+{
+	{0, "Auto"}, {1, "White"}, {2, "Magenta"}, {3, "Yellow"},
+	{4, "Green"}, {5, "Blue"}, {6, "Red"}, {7, "Gray"},
+	{8, "Orange"}, {9, "Sky"}, {10, "Purple"}, {11, "Aqua"},
+	{12, "Peridot"}, {13, "Azure"}, {14, "Brown"}, {15, "Rose"},
+	{16, "Invert"}, {0, NULL}
+};
+consvar_t cv_chatnamecolor = CVAR_INIT ("cl_chatnamecolor", "Auto", CV_SAVE|CV_ALLOWLUA, chatnamecolor_cons_t, NULL);
+
 // chat spam protection (why would you want to disable that???)
 consvar_t cv_chatspamprotection= CVAR_INIT ("chatspamprotection", "On", CV_SAVE|CV_NETVAR, CV_OnOff, NULL);
 consvar_t cv_chatspamspeed= CVAR_INIT ("chatspamspeed", "35", CV_SAVE|CV_NETVAR, CV_Unsigned, NULL);
@@ -354,6 +367,20 @@ consvar_t cv_directionchar[2] = {
 };
 consvar_t cv_autobrake = CVAR_INIT ("autobrake", "On", CV_SAVE|CV_CALL, CV_OnOff, AutoBrake_OnChange);
 consvar_t cv_autobrake2 = CVAR_INIT ("autobrake2", "On", CV_SAVE|CV_CALL, CV_OnOff, AutoBrake2_OnChange);
+
+enum
+{
+	AUTOJUMP_OFF,
+	AUTOJUMP_LANDING,
+	AUTOJUMP_REPEAT
+};
+
+static CV_PossibleValue_t autojump_cons_t[] =
+{
+	{AUTOJUMP_OFF, "Off"}, {AUTOJUMP_LANDING, "On Landing"}, {AUTOJUMP_REPEAT, "Repeat"}, {0, NULL}
+};
+consvar_t cv_autojump = CVAR_INIT ("autojump", "Off", CV_SAVE, autojump_cons_t, NULL);
+consvar_t cv_autojump2 = CVAR_INIT ("autojump2", "Off", CV_SAVE, autojump_cons_t, NULL);
 
 // hi here's some new controls
 static CV_PossibleValue_t zerotoone_cons_t[] = {{0, "MIN"}, {FRACUNIT, "MAX"}, {0, NULL}};
@@ -1094,6 +1121,102 @@ static void G_HandleAxisDeadZone(UINT8 splitnum, joystickvector2_t *joystickvect
 	}
 }
 
+static boolean G_AutoJumpAvailable(const player_t *player)
+{
+	return gamestate == GS_LEVEL && !demoplayback
+		&& player->playerstate == PST_LIVE && player->mo && !player->spectator
+		&& !player->exiting && !player->powers[pw_carry] && !player->climbing
+		&& !menuactive && !CON_Ready() && !chat_on;
+}
+
+boolean G_LocalJumpOnLanding(const player_t *player)
+{
+	// Network games and demos reproduce jumps from the recorded button presses.
+	if (netgame || demorecording || !G_AutoJumpAvailable(player))
+		return false;
+	if (player == &players[consoleplayer])
+		return cv_autojump.value == AUTOJUMP_LANDING;
+	return splitscreen && player == &players[secondarydisplayplayer]
+		&& player->bot != BOT_2PAI && cv_autojump2.value == AUTOJUMP_LANDING;
+}
+
+typedef struct
+{
+	precise_t tap_deadline;
+	boolean held, active, pressed;
+} repeat_jump_t;
+
+static repeat_jump_t repeat_jump[2];
+
+static boolean G_RepeatJump(UINT8 slot, boolean held)
+{
+	repeat_jump_t *jump = &repeat_jump[slot];
+
+	if (!held)
+	{
+		jump->held = jump->active = false;
+		return false;
+	}
+
+	if (!jump->held)
+	{
+		const precise_t now = I_GetPreciseTime();
+
+		// A quick second press repeats only while that press is held.
+		jump->active = jump->tap_deadline && now <= jump->tap_deadline;
+		jump->tap_deadline = jump->active ? 0 : now + I_GetPrecisePrecision() * 3 / 10;
+		jump->held = jump->pressed = true;
+	}
+	else if (jump->active)
+		jump->pressed = !jump->pressed;
+
+	return jump->pressed;
+}
+
+static enum
+{
+	LANDING_JUMP_READY,
+	LANDING_JUMP_RELEASED,
+	LANDING_JUMP_PRESSED
+} landing_jump[2];
+
+static boolean G_JumpButton(const player_t *player, UINT8 slot, boolean held)
+{
+	const INT32 mode = slot == 0 ? cv_autojump.value : cv_autojump2.value;
+	const boolean available = mode != AUTOJUMP_OFF && G_AutoJumpAvailable(player);
+
+	if (available && mode == AUTOJUMP_REPEAT)
+	{
+		landing_jump[slot] = LANDING_JUMP_READY;
+		return G_RepeatJump(slot, held);
+	}
+
+	repeat_jump[slot] = (repeat_jump_t){.held = held, .pressed = held};
+	if (!available || !held)
+	{
+		landing_jump[slot] = LANDING_JUMP_READY;
+		return held;
+	}
+
+	if (G_LocalJumpOnLanding(player))
+	{
+		landing_jump[slot] = LANDING_JUMP_READY;
+		return true;
+	}
+
+	// Queue one release and press per contact without waiting for their echo.
+	if (landing_jump[slot] == LANDING_JUMP_RELEASED)
+		landing_jump[slot] = LANDING_JUMP_PRESSED;
+	else if (!P_IsObjectOnGround(player->mo))
+		landing_jump[slot] = LANDING_JUMP_READY;
+	else if (landing_jump[slot] == LANDING_JUMP_READY && (player->pflags & PF_JUMPDOWN))
+	{
+		landing_jump[slot] = LANDING_JUMP_RELEASED;
+		return false;
+	}
+	return true;
+}
+
 //
 // G_BuildTiccmd
 // Builds a ticcmd from all of the available inputs
@@ -1182,12 +1305,16 @@ void G_BuildTiccmd(ticcmd_t *cmd, INT32 realtics, UINT8 ssplayer)
 		((cv_cam_lockedinput[forplayer].value && !ticcmd_ztargetfocus[forplayer]) || (player->pflags & PF_STARTDASH)) &&
 		!player->climbing && player->powers[pw_carry] != CR_MINECART;
 
+	const boolean jump_held = PLAYERINPUTDOWN(ssplayer, GC_JUMP)
+		|| (usejoystick && PlayerJoyAxis(ssplayer, JA_JUMP) > 0);
+
 	// why build a ticcmd if we're paused?
 	// Or, for that matter, if we're being reborn.
 	// ...OR if we're blindfolded. No looking into the floor.
 	if (ignoregameinputs || paused || P_AutoPause() || (gamestate == GS_LEVEL && (player->playerstate == PST_REBORN || ((gametyperules & GTR_TAG)
 	&& (leveltime < hidetime * TICRATE) && (player->pflags & PF_TAGIT)))))
 	{//@TODO splitscreen player
+		repeat_jump[forplayer] = (repeat_jump_t){.held = jump_held, .pressed = jump_held};
 		cmd->angleturn = ticcmd_oldangleturn[forplayer];
 		cmd->aiming = G_ClipAimingPitch(myaiming);
 		return;
@@ -1508,8 +1635,7 @@ void G_BuildTiccmd(ticcmd_t *cmd, INT32 realtics, UINT8 ssplayer)
 
 
 	// jump button
-	axis = PlayerJoyAxis(ssplayer, JA_JUMP);
-	if (PLAYERINPUTDOWN(ssplayer, GC_JUMP) || (usejoystick && axis > 0))
+	if (G_JumpButton(player, forplayer, jump_held))
 		cmd->buttons |= BT_JUMP;
 
 	// player aiming shit, ahhhh...
@@ -2009,6 +2135,9 @@ static boolean titlecardforreload = false;
 //
 boolean G_IsTitleCardAvailable(void)
 {
+	if (titledemo)
+		return false;
+
 	// The current level header explicitly disabled the title card.
 	UINT16 titleflag = LF_NOTITLECARDFIRST;
 
@@ -2041,10 +2170,13 @@ static boolean ViewpointSwitchResponder(event_t *ev)
 	// ViewpointSwitch Lua hook.
 	UINT8 canSwitchView = 0;
 
+	if (gamestate != GS_LEVEL || ev->type != ev_keydown || ev->key == KEY_NULL)
+		return false;
+
 	INT32 direction = 0;
-	if (ev->key == KEY_F12 || ev->key == gamecontrol[GC_VIEWPOINTNEXT][0] || ev->key == gamecontrol[GC_VIEWPOINTNEXT][1])
+	if (G_KeyTriggersControl(ev->key, GC_VIEWPOINTNEXT))
 		direction = 1;
-	if (ev->key == gamecontrol[GC_VIEWPOINTPREV][0] || ev->key == gamecontrol[GC_VIEWPOINTPREV][1])
+	if (G_KeyTriggersControl(ev->key, GC_VIEWPOINTPREV))
 		direction = -1;
 	// This enabled reverse-iterating with shift+F12, sadly I had to
 	// disable this in case your shift key is bound to a control =((
@@ -2052,7 +2184,7 @@ static boolean ViewpointSwitchResponder(event_t *ev)
 	//	direction = -direction;
 
 	// allow spy mode changes even during the demo
-	if (!(gamestate == GS_LEVEL && ev->type == ev_keydown && direction != 0))
+	if (!direction)
 		return false;
 
 	if (splitscreen || !netgame)
@@ -2208,9 +2340,8 @@ boolean G_Responder(event_t *ev)
 	switch (ev->type)
 	{
 		case ev_keydown:
-			if (ev->key == gamecontrol[GC_PAUSE][0]
-				|| ev->key == gamecontrol[GC_PAUSE][1]
-				|| ev->key == KEY_PAUSE)
+			if (ev->key != KEY_NULL
+				&& (G_KeyTriggersControl(ev->key, GC_PAUSE)))
 			{
 				if (modeattacking && !demoplayback && (gamestate == GS_LEVEL))
 				{
@@ -2239,8 +2370,7 @@ boolean G_Responder(event_t *ev)
 					}
 				}
 			}
-			if (ev->key == gamecontrol[GC_CAMTOGGLE][0]
-				|| ev->key == gamecontrol[GC_CAMTOGGLE][1])
+			if (G_KeyTriggersControl(ev->key, GC_CAMTOGGLE))
 			{
 				if (!camtoggledelay)
 				{
@@ -3309,6 +3439,9 @@ void G_DoReborn(INT32 playernum)
 		else
 		{
 			LUA_HookInt(gamemap, HOOK(MapChange));
+#if defined(_WIN32) && !defined(DEDICATED)
+			I_MarkLevelTransitionStart(reborn_started);
+#endif
 			titlecardforreload = true;
 			G_DoLoadLevel(true);
 			titlecardforreload = false;
@@ -3316,6 +3449,7 @@ void G_DoReborn(INT32 playernum)
 				G_BeginMetal();
 #if defined(_WIN32) && !defined(DEDICATED)
 			I_ReportHitch("death-triggered level reload", reborn_started, 100);
+			I_MarkLevelTransitionEnd();
 #endif
 			return;
 		}
@@ -5503,8 +5637,20 @@ INT32 G_FindMapByNameOrCode(const char *mapname, char **realmapnamep)
 void G_SetGamestate(gamestate_t newstate)
 {
 	if (gamestate != newstate)
+	{
 		M_InputLatencyCancel();
+#if defined(HAVE_SDL) && defined(HAVE_MIXER) && SOUND == SOUND_MIXER
+		if (gamestate == GS_LEVEL)
+			I_ClearMusicLayers();
+#endif
+	}
 	gamestate = newstate;
+#ifdef __ANDROID__
+	JNI_SetTouchVisible(true);
+	JNI_SetTouchLayout(menuactive || gamestate == GS_TITLESCREEN || gamestate == GS_TIMEATTACK
+		? "MenuNavigation" : gamestate == GS_LEVEL || gamestate == GS_WAITINGPLAYERS
+		? "Gameplay" : "FakeNothing");
+#endif
 }
 
 /* These functions handle the exitgame flag. Before, when the user

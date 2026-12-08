@@ -84,11 +84,12 @@ void NetUpdate(void);
 
 // Maintain connections to nodes without timing them all out.
 void NetKeepAlive(void);
+INT32 D_EffectiveNetTicBuffer(void);
 
 void GetPackets(void);
 void ResetNode(INT32 node);
 INT16 Consistancy(void);
-void D_WriteConsistencyReport(const char *trigger, tic_t tic, SINT8 node,
+UINT64 D_WriteConsistencyReport(const char *trigger, tic_t tic, SINT8 node,
 	INT16 expected, INT16 received, const char *detail);
 void D_WriteJoinStateReport(const char *event, INT32 playernum, SINT8 node,
 	UINT8 attempt);

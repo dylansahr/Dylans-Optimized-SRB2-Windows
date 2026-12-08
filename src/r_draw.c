@@ -21,6 +21,7 @@
 #include "r_translation.h"
 #include "i_video.h"
 #include "v_video.h"
+#include "r_worldcolor.h"
 #include "m_misc.h"
 #include "w_wad.h"
 #include "z_zone.h"
@@ -142,6 +143,21 @@ static INT32 CacheIndexToSkin(INT32 index)
 
 CV_PossibleValue_t Color_cons_t[MAXSKINCOLORS+1];
 
+UINT8 software_filter_blends[11][256][256];
+
+static void R_InitSoftwareFilterTables(void)
+{
+	memcpy(software_filter_blends + 1, transtables, NUMTRANSTABLES * 0x10000);
+	for (INT32 a = 0; a < 256; ++a)
+	{
+		memset(software_filter_blends[0][a], a, 256);
+		for (INT32 b = 0; b < 256; ++b)
+			software_filter_blends[10][a][b] = (UINT8)b;
+		for (INT32 level = 1; level < 10; ++level)
+			software_filter_blends[level][a][a] = (UINT8)a;
+	}
+}
+
 /** \brief Initializes the translucency tables used by the Software renderer.
 */
 void R_InitTranslucencyTables(void)
@@ -160,6 +176,7 @@ void R_InitTranslucencyTables(void)
 	W_ReadLump(W_GetNumForName("TRANS80"), transtables+0x70000);
 	W_ReadLump(W_GetNumForName("TRANS90"), transtables+0x80000);
 
+	R_InitSoftwareFilterTables();
 	R_GenerateBlendTables();
 }
 
@@ -302,6 +319,35 @@ void R_GenerateBlendTables(void)
 #define ClipBlendLevel(style, trans) max(min((trans), BlendTab_Count[BlendTab_FromStyle[style]]-1), 0)
 #define ClipTransLevel(trans) max(min((trans), NUMTRANSMAPS-2), 0)
 
+const RGBA_t *dc_rgba_column;
+INT32 dc_rgba_stride;
+
+softwareblend_t R_GetSoftwareBlend(const UINT8 *blend)
+{
+	softwareblend_t effect = {255, AST_TRANSLUCENT};
+	if (!blend)
+		return effect;
+	const uintptr_t offset = (uintptr_t)blend - (uintptr_t)transtables;
+	if (offset < (NUMTRANSMAPS - 1u) * (1u << FF_TRANSSHIFT))
+	{
+		effect.opacity = (UINT8)(255 - ((offset >> FF_TRANSSHIFT) + 1) * 255 / 10);
+		return effect;
+	}
+	for (INT32 style = AST_ADD; style <= AST_MODULATE; style++)
+	{
+		const INT32 table = BlendTab_FromStyle[style];
+		const uintptr_t position = (uintptr_t)blend - (uintptr_t)blendtables[table];
+		if (position < (size_t)BlendTab_Count[table] * (1u << FF_TRANSSHIFT))
+		{
+			effect.style = style;
+			effect.opacity = (UINT8)(255 - (position >> FF_TRANSSHIFT) * 255 / 10);
+			return effect;
+		}
+	}
+	effect.opacity = 128;
+	return effect;
+}
+
 UINT8 *R_GetTranslucencyTable(INT32 alphalevel)
 {
 	return transtables + (ClipTransLevel(alphalevel-1) << FF_TRANSSHIFT);
@@ -337,6 +383,67 @@ UINT8 *R_GetBlendTable(int style, INT32 alphalevel)
 		return transtables + (ClipTransLevel(alphalevel) << FF_TRANSSHIFT);
 	else
 		return NULL;
+}
+
+// Blend in RGB and map the result back to the active palette. Cache only
+// the opacities the map uses so the span and column drawers keep one lookup per pixel.
+static UINT8 *R_GetSoftwareSurfaceTranslucency(INT32 alpha)
+{
+	static colorlookup_t lookup;
+	static UINT8 *tables[32];
+	static UINT32 ready;
+	const INT32 weight = min(31, max(1, (alpha * 32 + 127) / 255));
+	const UINT32 bit = UINT32_C(1) << weight;
+
+	if (!lookup.init || memcmp(lookup.palette, pMasterPalette, sizeof lookup.palette))
+	{
+		InitColorLUT(&lookup, pMasterPalette, false);
+		ready = 0;
+	}
+
+	UINT8 *table = tables[weight];
+	if (ready & bit)
+		return table;
+	if (!table)
+		table = tables[weight] = Z_MallocAlign(0x10000, PU_STATIC, NULL, 16);
+
+	const INT32 inverse = 32 - weight;
+	for (INT32 fg = 0; fg < 256; fg++)
+	{
+		const byteColor_t front = pMasterPalette[fg].s;
+		for (INT32 bg = 0; bg < 256; bg++)
+		{
+			const byteColor_t back = pMasterPalette[bg].s;
+			const UINT8 red = (front.red * weight + back.red * inverse + 16) >> 5;
+			const UINT8 green = (front.green * weight + back.green * inverse + 16) >> 5;
+			const UINT8 blue = (front.blue * weight + back.blue * inverse + 16) >> 5;
+			table[fg * 256 + bg] = fg == bg ? (UINT8)fg : GetColorLUT(&lookup, red, green, blue);
+		}
+	}
+	ready |= bit;
+	return table;
+}
+
+boolean R_GetSoftwareFOFBlend(INT32 style, INT32 alpha, UINT8 **table)
+{
+	*table = NULL;
+	if (alpha <= 0)
+		return false;
+
+	alpha = min(alpha, 255);
+	const INT32 trans = (10 * (268 - alpha)) / 255;
+	if (style > AST_TRANSLUCENT)
+	{
+		if (trans >= 10)
+			return false;
+		*table = R_GetBlendTable(style, trans);
+	}
+	else if (alpha < 255 && (cv_swlook.value || trans >= 10))
+		*table = R_GetSoftwareSurfaceTranslucency(alpha);
+	else if (trans > 0)
+		*table = R_GetTranslucencyTable(trans);
+
+	return true;
 }
 
 boolean R_BlendLevelVisible(INT32 blendmode, INT32 alphalevel)
@@ -804,5 +911,7 @@ static void R_CalcSlopeLight(void)
 
 
 
+#include "r_worldplane.inc"
 #include "r_draw8.c"
 #include "r_draw8_npo2.c"
+#include "r_draw8_filter.inc"

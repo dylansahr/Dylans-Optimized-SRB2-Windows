@@ -81,6 +81,10 @@
 #include "hardware/hw_main.h"
 #include "hardware/hw_light.h"
 #include "hardware/hw_model.h"
+#ifdef HAVE_NATIVE_VULKAN
+#include "hardware/hw_glob.h"
+#include "hardware/vulkan/vk_driver.h"
+#endif
 #endif
 
 #include <libgen.h>
@@ -7822,7 +7826,7 @@ static void P_RunSpecialStageWipe(void)
 
 #ifdef HWRENDER
 	// uh..........
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 		F_WipeColorFill(0);
 #endif
 
@@ -7846,6 +7850,7 @@ static void P_RunSpecialStageWipe(void)
 			I_UpdateTime(cv_timescale.value);
 		}
 		lastwipetic = nowtime;
+		I_UpdateSound();
 		if (moviemode) // make sure we save frames for the white hold too
 			M_SaveFrame();
 		NetKeepAlive(); // Prevent timeout
@@ -7856,20 +7861,26 @@ static void P_RunLevelWipe(void)
 {
 	F_WipeStartScreen();
 	wipestyleflags |= WSF_FADEOUT;
-
-#ifdef HWRENDER
-	// uh..........
-	if (rendermode == render_opengl)
-		F_WipeColorFill(31);
-#endif
-
+	F_TryColormapFade(31);
 	F_WipeEndScreen();
 	// for titlemap: run a specific wipe if specified
 	// needed for exiting time attack
 	if (wipetypepre != INT16_MAX)
-		F_RunWipe(
-		(wipetypepre >= 0 && F_WipeExists(wipetypepre)) ? wipetypepre : wipedefs[wipe_level_toblack],
-			false);
+	{
+		const UINT8 wipetype = (wipetypepre >= 0 && F_WipeExists(wipetypepre))
+			? wipetypepre : wipedefs[wipe_level_toblack];
+		if (!titlemapinaction && S_MusicPlaying() && (RESETMUSIC ||
+			strnicmp(S_MusicName(), (mapmusflags & MUSIC_RELOADRESET)
+				? mapheaderinfo[gamemap-1]->musname : mapmusname, 7)))
+		{
+			// Reach silence just before the wipe ends. S_Start will change
+			// the track after the wipe, including for MIDI music.
+			const tic_t length = F_GetWipeLength(wipetype);
+			if (length > 2)
+				S_FadeMusic(0, FixedMul(FixedDiv((length - 2) * NEWTICRATERATIO, NEWTICRATE), MUSICRATE));
+		}
+		F_RunWipe(wipetype, false);
+	}
 	wipetypepre = -1;
 }
 
@@ -7995,6 +8006,10 @@ boolean P_LoadLevel(boolean fromnetsave, boolean reloadinggamestate)
 	I_MarkLevelTransitionStart(load_started);
 #endif
 	levelloading = true;
+#if defined(HAVE_SDL) && defined(HAVE_MIXER) && SOUND == SOUND_MIXER
+	if (!reloadinggamestate)
+		I_ClearMusicLayers();
+#endif
 #if defined(_WIN32) && !defined(DEDICATED)
 	I_SetCrashContext(va("loading map %s (netsave=%d resync=%d)",
 		G_BuildMapName(gamemap), fromnetsave, reloadinggamestate));
@@ -8066,7 +8081,7 @@ boolean P_LoadLevel(boolean fromnetsave, boolean reloadinggamestate)
 
 	// Cancel all d_main.c fadeouts (keep fade in though).
 	if (reloadinggamestate)
-		wipegamestate = gamestate; // Don't fade if reloading the gamestate
+		wipegamestate = gamestate;
 	else
 		wipegamestate = FORCEWIPEOFF;
 	wipestyleflags = 0;
@@ -8095,20 +8110,7 @@ boolean P_LoadLevel(boolean fromnetsave, boolean reloadinggamestate)
 	S_StopSounds();
 	S_ResetSoundPrecacheQueue();
 
-	// Fade out music here. Deduct 2 tics so the fade volume actually reaches 0.
-	// But don't halt the music! S_Start will take care of that. This dodges a MIDI crash bug.
-	if (!(reloadinggamestate || titlemapinaction) && (RESETMUSIC ||
-		strnicmp(S_MusicName(),
-			(mapmusflags & MUSIC_RELOADRESET) ? mapheaderinfo[gamemap-1]->musname : mapmusname, 7)))
-	{
-		S_FadeMusic(0, FixedMul(
-			FixedDiv((F_GetWipeLength(wipedefs[wipe_level_toblack])-2)*NEWTICRATERATIO, NEWTICRATE), MUSICRATE));
-	}
-
-
-
-	if (rendermode != render_none && !(ranspecialwipe || reloadinggamestate)
-		&& (!titledemo || wipetypepre >= 0))
+	if (rendermode != render_none && !(ranspecialwipe || reloadinggamestate))
 		P_RunLevelWipe();
 
 #if defined(_WIN32) && !defined(DEDICATED)
@@ -8125,8 +8127,8 @@ boolean P_LoadLevel(boolean fromnetsave, boolean reloadinggamestate)
 			S_StartSound(NULL, sfx_s3k73);
 		}
 
-		// Print "SPEEDING OFF TO [ZONE] [ACT 1]..."
-		if (rendermode != render_none)
+		// Present the map loading text during ordinary level transitions.
+		if (rendermode != render_none && !titledemo)
 		{
 			// Don't include these in the fade!
 			char tx[64];
@@ -8173,7 +8175,7 @@ boolean P_LoadLevel(boolean fromnetsave, boolean reloadinggamestate)
 
 
 
-	if (rendermode == render_opengl && (vid.glstate == VID_GL_LIBRARY_LOADED))
+	if (VID_IsHardwareRenderer(rendermode))
 		HWR_ClearLevelTextures();
 
 	// Delete light table textures
@@ -8285,8 +8287,14 @@ boolean P_LoadLevel(boolean fromnetsave, boolean reloadinggamestate)
 	HWR_FreeExtraSubsectors();
 
 	// Create plane polygons.
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 		HWR_LoadLevel();
+#ifdef HAVE_NATIVE_VULKAN
+	// Keep the cost of preparing the hardware mesh bounded on Software map loads.
+	else if (precache && !titlemapinaction && !reloadinggamestate
+		&& numsubsectors <= 12000 && numsegs <= 65536 && VK_CanPrepareSoftwareLevel())
+		HWR_CreatePlanePolygons((INT32)numnodes - 1);
+#endif
 #endif
 
 #if defined(_WIN32) && !defined(DEDICATED)
@@ -8322,7 +8330,17 @@ boolean P_LoadLevel(boolean fromnetsave, boolean reloadinggamestate)
 		F_WipeColorFill(levelfadecol);
 
 	if (precache || dedicated)
-		R_PrecacheLevel();
+		R_PrecacheLevel(true);
+#ifdef HAVE_NATIVE_VULKAN
+	VK_ResetSoftwareLevelPreload();
+	if (precache && !titlemapinaction && !reloadinggamestate)
+	{
+		if (rendermode == render_soft)
+			R_PreloadSoftwareVulkanTextures();
+		else
+			VK_RequestLevelTexturePreload();
+	}
+#endif
 
 #if defined(_WIN32) && !defined(DEDICATED)
 	I_ReportHitch("level graphic precache", phase_started, 25);
@@ -8692,7 +8710,7 @@ static boolean P_LoadAddon(UINT16 numlumps, boolean bypass)
 
 #ifdef HWRENDER
 	// Free GPU textures before freeing patches.
-	if (rendermode == render_opengl && (vid.glstate == VID_GL_LIBRARY_LOADED))
+	if (VID_IsHardwareRenderer(rendermode))
 		HWR_ClearAllTextures();
 #endif
 

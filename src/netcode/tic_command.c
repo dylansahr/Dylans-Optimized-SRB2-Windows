@@ -22,6 +22,7 @@
 #include "../i_system.h"
 #include "../i_time.h"
 #include "../m_inputlatency.h"
+#include "../p_tick.h"
 #include "../byteptr.h"
 #include "../doomstat.h"
 #include "../doomtype.h"
@@ -35,8 +36,13 @@ ticcmd_t netcmds[BACKUPTICS][MAXPLAYERS];
 
 typedef struct
 {
+	tic_t firsttic;
 	tic_t lasttic;
+	tic_t last_matching_tic;
 	tic_t lastfailuretime;
+	INT16 first_expected;
+	INT16 first_received;
+	boolean has_matching_tic;
 	UINT8 samples;
 	UINT8 resyncs;
 } consistency_mismatch_tracker_t;
@@ -197,6 +203,8 @@ static void CheckConsistancy(SINT8 nodenum, tic_t tic)
 	if (neededconsistancy == clientconsistancy)
 	{
 		tracker->samples = 0;
+		tracker->last_matching_tic = tic;
+		tracker->has_matching_tic = true;
 
 
 
@@ -209,7 +217,12 @@ static void CheckConsistancy(SINT8 nodenum, tic_t tic)
 
 	if (!tracker->samples || tic <= tracker->lasttic
 		|| tic - tracker->lasttic > TICRATE)
+	{
 		tracker->samples = 1;
+		tracker->firsttic = tic;
+		tracker->first_expected = neededconsistancy;
+		tracker->first_received = clientconsistancy;
+	}
 	else if (tracker->samples < UINT8_MAX)
 		tracker->samples++;
 	tracker->lasttic = tic;
@@ -233,8 +246,23 @@ static void CheckConsistancy(SINT8 nodenum, tic_t tic)
 		return;
 	}
 
-	D_WriteConsistencyReport("server-mismatch", tic, nodenum,
-		neededconsistancy, clientconsistancy, "host confirmed repeated checksum mismatches");
+	const boolean will_resync = cv_resynchattempts.value
+		&& tracker->resyncs < (UINT8)cv_resynchattempts.value;
+	const boolean have_prior_match = tracker->has_matching_tic && tracker->last_matching_tic < tracker->firsttic
+		&& gametic - tracker->last_matching_tic <= leveltime;
+	char prior_match[32] = "unavailable";
+	if (have_prior_match)
+		snprintf(prior_match, sizeof prior_match, "%u", (unsigned)tracker->last_matching_tic);
+	char detail[320];
+	snprintf(detail, sizeof detail,
+		"first_mismatch_tic=%u first_expected=%hd first_received=%hd last_matching_tic=%s "
+		"observed_samples=%u required_samples=%u nearby_matching_tic_delta=%+d "
+		"recovery_attempts_used=%u attempt_limit=%d action=%s",
+		(unsigned)tracker->firsttic, tracker->first_expected, tracker->first_received, prior_match,
+		(unsigned)tracker->samples, (unsigned)confirmations, (int)nearbydelta,
+		(unsigned)tracker->resyncs, cv_resynchattempts.value, will_resync ? "request_resync" : "consistency_kick");
+	const UINT64 report_id = D_WriteConsistencyReport("server-mismatch", tic, nodenum,
+		neededconsistancy, clientconsistancy, detail);
 	tracker->samples = 0;
 	{
 		const tic_t now = I_GetTime();
@@ -257,14 +285,12 @@ static void CheckConsistancy(SINT8 nodenum, tic_t tic)
 		if (consistency_cluster.nodes == 3)
 		{
 			CONS_Alert(CONS_WARNING, M_GetText(
-				"Three clients reported the same consistency offset (%hd). "
-				"They agree with one another, so check host-only Lua or a "
-				"custom-host gameplay difference rather than packet loss.\n"), delta);
+				"Three clients had the same checksum difference (%hd). "
+				"Compare the resync reports for a shared cause.\n"), delta);
 		}
 	}
 
-	if (cv_resynchattempts.value
-		&& tracker->resyncs < (UINT8)cv_resynchattempts.value)
+	if (will_resync)
 	{
 		tracker->resyncs++;
 		CONS_Alert(CONS_WARNING, M_GetText(
@@ -274,9 +300,7 @@ static void CheckConsistancy(SINT8 nodenum, tic_t tic)
 			cv_resynchattempts.value, (unsigned)tic,
 			neededconsistancy, clientconsistancy);
 
-		// Tell the client we are about to resend them the gamestate
-		netbuffer->packettype = PT_WILLRESENDGAMESTATE;
-		HSendPacket(nodenum, true, 0, 0);
+		SV_SendResyncNotice(nodenum, report_id);
 
 		node->resendingsavegame = true;
 
@@ -423,7 +447,7 @@ void PT_ServerTics(SINT8 node, INT32 netconsole)
 		}
 
 		if (inputlatency_recording && consoleplayer >= 0 && consoleplayer < packet->numslots)
-			M_InputLatencyServerTics(neededtic, realend);
+			M_InputLatencyServerTics(neededtic, realend, cl_packetmissed);
 		neededtic = realend;
 
 		cl_packetmissed = false;

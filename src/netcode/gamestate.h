@@ -20,6 +20,9 @@ extern boolean cl_redownloadinggamestate;
 
 boolean SV_ResendingSavegameToAnyone(void);
 void SV_SendSaveGame(INT32 node, boolean resending);
+boolean SV_SendResyncNotice(SINT8 node, UINT64 report_id);
+void SV_EndResyncTracking(INT32 node, const char *stage);
+void CL_ResetResyncTracking(void);
 void SV_SavedGame(void);
 boolean CL_LoadReceivedSavegame(boolean reloading);
 void CL_ReloadReceivedSavegame(void);

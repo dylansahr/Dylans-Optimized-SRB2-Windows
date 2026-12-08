@@ -19,6 +19,9 @@
 #include "r_main.h"
 #include "g_game.h"
 #include "i_video.h"
+#ifdef __ANDROID__
+#include "jni_android.h"
+#endif
 #include "r_plane.h"
 #include "p_spec.h"
 #include "p_slopes.h"
@@ -41,7 +44,15 @@ static CV_PossibleValue_t fpscap_cons_t[] = {
 	{0, "Match refresh rate"},
 	{0, NULL}
 };
+#ifdef __ANDROID__
+static void FPSCapChanged(void)
+{
+	JNI_SetFrameRateLimit(cv_fpscap.value);
+}
+consvar_t cv_fpscap = CVAR_INIT ("fpscap", "Match refresh rate", CV_SAVE|CV_CALL, fpscap_cons_t, FPSCapChanged);
+#else
 consvar_t cv_fpscap = CVAR_INIT ("fpscap", "Match refresh rate", CV_SAVE, fpscap_cons_t, NULL);
+#endif
 consvar_t cv_smoothframepacing = CVAR_INIT (
 	"smoothframepacing", "On", CV_SAVE, CV_OnOff, NULL);
 consvar_t cv_adaptiveeffects = CVAR_INIT (
@@ -381,15 +392,14 @@ static dvector3_t *R_LerpDVector3(const dvector3_t *from, const dvector3_t *to, 
 static void R_SetupFreelook(player_t *player, boolean skybox)
 {
 #ifndef HWRENDER
-	(void)player;
 	(void)skybox;
 #endif
 
 	// clip it in the case we are looking a hardware 90 degrees full aiming
 	// (lmps, network and use F12...)
-	if (rendermode == render_soft
+	if ((rendermode == render_soft && (cv_swshearing.value || splitscreen))
 #ifdef HWRENDER
-		|| (rendermode == render_opengl
+		|| (VID_IsHardwareRenderer(rendermode)
 			&& (cv_glshearing.value == 1
 			|| (cv_glshearing.value == 2 && R_IsViewpointThirdPerson(player, skybox))))
 #endif
@@ -401,15 +411,34 @@ static void R_SetupFreelook(player_t *player, boolean skybox)
 	centeryfrac = (viewheight/2)<<FRACBITS;
 
 	if (rendermode == render_soft)
-		centeryfrac += FixedMul(AIMINGTODY(aimingangle), FixedDiv(viewwidth<<FRACBITS, BASEVIDWIDTH<<FRACBITS));
-
-	centery = FixedInt(FixedRound(centeryfrac));
-
-	if (rendermode == render_soft)
-		yslope = &yslopetab[viewheight*8 - centery];
+	{
+		// The column projection still needs a bounded tangent for its
+		// normal view. Keep the real aim angle for steep Software views.
+		INT32 bounded_pitch = (INT32)aimingangle;
+		G_SoftwareClipAimingPitch(&bounded_pitch);
+		const angle_t pitch = (angle_t)bounded_pitch + ANGLE_90;
+		const UINT32 index = pitch >> ANGLETOFINESHIFT;
+		const fixed_t frac = (pitch & ((1u << ANGLETOFINESHIFT) - 1)) >> (ANGLETOFINESHIFT - FRACBITS);
+		const fixed_t slope = R_LerpFixed(FINETANGENT(index), FINETANGENT(index + 1), frac);
+		R_SetupSoftwareView(player, slope);
+	}
+	else
+		centery = viewheight / 2;
 }
 
-#undef AIMINGTODY
+void R_SetViewTrig(void)
+{
+	const UINT32 index = viewangle >> ANGLETOFINESHIFT;
+	viewsin = FINESINE(index);
+	viewcos = FINECOSINE(index);
+	if (rendermode == render_soft)
+	{
+		const UINT32 next = (index + 1) & FINEMASK;
+		const fixed_t frac = (viewangle & ((1u << ANGLETOFINESHIFT) - 1)) >> (ANGLETOFINESHIFT - FRACBITS);
+		viewsin = R_LerpFixed(viewsin, FINESINE(next), frac);
+		viewcos = R_LerpFixed(viewcos, FINECOSINE(next), frac);
+	}
+}
 
 void R_InterpolateView(fixed_t frac)
 {
@@ -465,8 +494,7 @@ void R_InterpolateView(fixed_t frac)
 		aimingangle = R_LerpAngle(prevview->aim, newview->aim, frac);
 	}
 
-	viewsin = FINESINE(viewangle>>ANGLETOFINESHIFT);
-	viewcos = FINECOSINE(viewangle>>ANGLETOFINESHIFT);
+	R_SetViewTrig();
 
 	// this is gonna create some interesting visual errors for long distance teleports...
 	// might want to recalculate the view sector every frame instead...

@@ -105,8 +105,31 @@ static void Z_CheckTailGuard(memblock_t *block, const char *operation)
 #define ZONE_TAIL_GUARD_SIZE 0U
 #endif
 
-// both the head and tail of the zone memory block list
-static memblock_t head;
+// Lua owns its allocations for the life of its state.
+static memblock_t zone_lists[2];
+
+static void Z_CheckBlockList(const memblock_t *list, INT32 context);
+
+static size_t Z_ListCountForTags(INT32 lowtag, INT32 hightag)
+{
+	return 1 + (lowtag <= PU_LUA && hightag >= PU_LUA);
+}
+
+static void Z_LinkBlock(memblock_t *block, INT32 tag)
+{
+	memblock_t *list = &zone_lists[tag == PU_LUA];
+
+	block->next = list->next;
+	block->prev = list;
+	list->next->prev = block;
+	list->next = block;
+}
+
+static void Z_UnlinkBlock(memblock_t *block)
+{
+	block->prev->next = block->next;
+	block->next->prev = block->prev;
+}
 
 //
 // Function prototypes
@@ -129,9 +152,9 @@ void Z_Init(void)
 {
 	size_t total, memfree;
 
-	memset(&head, 0x00, sizeof(head));
-
-	head.next = head.prev = &head;
+	memset(zone_lists, 0, sizeof zone_lists);
+	for (size_t i = 0; i < sizeof zone_lists / sizeof *zone_lists; ++i)
+		zone_lists[i].next = zone_lists[i].prev = &zone_lists[i];
 
 	memfree = I_GetFreeMem(&total)>>20;
 	CONS_Printf("System memory: %sMB - Free: %sMB\n", sizeu1(total>>20), sizeu2(memfree));
@@ -200,8 +223,7 @@ void Z_Free(void *ptr)
 #ifdef VALGRIND_DESTROY_MEMPOOL
 	VALGRIND_DESTROY_MEMPOOL(block);
 #endif
-	block->prev->next = block->next;
-	block->next->prev = block->prev;
+	Z_UnlinkBlock(block);
 	free(block);
 }
 
@@ -269,10 +291,7 @@ void *Z_MallocAlign(size_t size, INT32 tag, void *user, INT32 alignbits)
 	Z_calloc = false;
 #endif
 
-	block->next = head.next;
-	block->prev = &head;
-	head.next = block;
-	block->next->prev = block;
+	Z_LinkBlock(block, tag);
 
 	block->tag = tag;
 	block->user = NULL;
@@ -432,14 +451,20 @@ void *Z_ReallocAlign(void *ptr, size_t size, INT32 tag, void *user, INT32 alignb
   */
 void Z_FreeTags(INT32 lowtag, INT32 hightag)
 {
-	memblock_t *block, *next;
+	const size_t list_count = Z_ListCountForTags(lowtag, hightag);
 
-	Z_CheckHeap(420);
-	for (block = head.next; block != &head; block = next)
+	for (size_t i = 0; i < list_count; ++i)
+		Z_CheckBlockList(&zone_lists[i], 420);
+
+	for (size_t i = 0; i < list_count; ++i)
 	{
-		next = block->next; // get link before freeing
-		if (block->tag >= lowtag && block->tag <= hightag)
-			Z_Free(MEMORY(block));
+		memblock_t *list = &zone_lists[i];
+		for (memblock_t *block = list->next, *next; block != list; block = next)
+		{
+			next = block->next;
+			if (block->tag >= lowtag && block->tag <= hightag)
+				Z_Free(MEMORY(block));
+		}
 	}
 }
 
@@ -451,34 +476,24 @@ void Z_FreeTags(INT32 lowtag, INT32 hightag)
   */
 void Z_IterateTags(INT32 lowtag, INT32 hightag, boolean (*iterfunc)(void *))
 {
-	memblock_t *block;
-
 	if (!iterfunc)
 		I_Error("Z_IterateTags: no iterator function was given");
 
-	for (block = head.next; block != &head; )
+	const size_t list_count = Z_ListCountForTags(lowtag, hightag);
+	for (size_t i = 0; i < list_count; ++i)
 	{
-		if (block->tag >= lowtag && block->tag <= hightag)
+		memblock_t *list = &zone_lists[i];
+		for (memblock_t *block = list->next; block != list; )
 		{
-			void *mem = MEMORY(block);
-			boolean free = iterfunc(mem);
-
-
-
-
-
-
-			if (free)
+			if (block->tag >= lowtag && block->tag <= hightag && iterfunc(MEMORY(block)))
 			{
 				memblock_t *next = block->next;
-				Z_Free(mem);
+				Z_Free(MEMORY(block));
 				block = next;
 			}
 			else
 				block = block->next;
 		}
-		else
-			block = block->next;
 	}
 }
 
@@ -516,16 +531,14 @@ void Z_CheckMemCleanup(void)
   * \param i Identifies from where in the code Z_CheckHeap was called.
   * \author Graue <graue@oceanbase.org>
   */
-void Z_CheckHeap(INT32 i)
+static void Z_CheckBlockList(const memblock_t *list, INT32 i)
 {
-	memblock_t *block;
 	UINT32 blocknumon = 0;
-	void *given;
 
-	for (block = head.next; block != &head; block = block->next)
+	for (memblock_t *block = list->next; block != list; block = block->next)
 	{
 		blocknumon++;
-		given = MEMORY(block);
+		void *given = MEMORY(block);
 #ifdef ZDEBUG2
 		CONS_Debug(DBG_MEMORY, "block %u owned by %s:%d\n",
 			blocknumon, block->ownerfile, block->ownerline);
@@ -598,6 +611,12 @@ void Z_CheckHeap(INT32 i)
 	}
 }
 
+void Z_CheckHeap(INT32 context)
+{
+	for (size_t i = 0; i < sizeof zone_lists / sizeof *zone_lists; ++i)
+		Z_CheckBlockList(&zone_lists[i], context);
+}
+
 // ------------------------
 // Zone memory modification
 // ------------------------
@@ -630,6 +649,11 @@ void Z_ChangeTag(void *ptr, INT32 tag)
 		I_Error("Internal memory management error: "
 			"tried to make block purgable but it has no owner");
 
+	if ((block->tag == PU_LUA) != (tag == PU_LUA))
+	{
+		Z_UnlinkBlock(block);
+		Z_LinkBlock(block, tag);
+	}
 	block->tag = tag;
 }
 
@@ -679,13 +703,14 @@ void Z_SetUser(void *ptr, void **newuser)
 size_t Z_TagsUsage(INT32 lowtag, INT32 hightag)
 {
 	size_t cnt = 0;
-	memblock_t *rover;
+	const size_t list_count = Z_ListCountForTags(lowtag, hightag);
 
-	for (rover = head.next; rover != &head; rover = rover->next)
+	for (size_t i = 0; i < list_count; ++i)
 	{
-		if (rover->tag < lowtag || rover->tag > hightag)
-			continue;
-		cnt += rover->size + sizeof *rover;
+		const memblock_t *list = &zone_lists[i];
+		for (const memblock_t *block = list->next; block != list; block = block->next)
+			if (block->tag >= lowtag && block->tag <= hightag)
+				cnt += block->size + sizeof *block;
 	}
 
 	return cnt;
@@ -720,7 +745,7 @@ static void Command_Memfree_f(void)
 		sizeu1(Z_TagsUsage(PU_PURGELEVEL, INT32_MAX)>>10));
 
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		CONS_Printf(M_GetText("Patch info headers     : %7s KB\n"), sizeu1(Z_TagUsage(PU_HWRPATCHINFO)>>10));
 		CONS_Printf(M_GetText("Cached textures        : %7s KB\n"), sizeu1(Z_TagUsage(PU_HWRCACHE)>>10));
@@ -746,7 +771,6 @@ static void Command_Memfree_f(void)
   */
 static void Command_Memdump_f(void)
 {
-	memblock_t *block;
 	INT32 mintag = 0, maxtag = INT32_MAX;
 	INT32 i;
 
@@ -756,12 +780,18 @@ static void Command_Memdump_f(void)
 	if ((i = COM_CheckParm("-max")))
 		maxtag = atoi(COM_Argv(i + 1));
 
-	for (block = head.next; block != &head; block = block->next)
-		if (block->tag >= mintag && block->tag <= maxtag)
-		{
-			char *filename = strrchr(block->ownerfile, PATHSEP[0]);
-			CONS_Printf("[%3d] %s (%s) bytes @ %s:%d\n", block->tag, sizeu1(block->size), sizeu2(block->realsize), filename ? filename + 1 : block->ownerfile, block->ownerline);
-		}
+	const size_t list_count = Z_ListCountForTags(mintag, maxtag);
+	for (size_t list_index = 0; list_index < list_count; ++list_index)
+	{
+		const memblock_t *list = &zone_lists[list_index];
+		for (const memblock_t *block = list->next; block != list; block = block->next)
+			if (block->tag >= mintag && block->tag <= maxtag)
+			{
+				const char *filename = strrchr(block->ownerfile, PATHSEP[0]);
+				CONS_Printf("[%3d] %s (%s) bytes @ %s:%d\n", block->tag, sizeu1(block->size),
+					sizeu2(block->realsize), filename ? filename + 1 : block->ownerfile, block->ownerline);
+			}
+	}
 }
 #endif
 

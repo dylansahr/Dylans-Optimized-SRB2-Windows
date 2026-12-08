@@ -1453,6 +1453,8 @@ static const char *SOCK_AddrToStr(mysockaddr_t *sk)
 	else if(sk->any.sa_family == AF_INET6)
 	{
 		s[0] = '[';
+		if (sk->ip6.sin6_scope_id)
+			strcat(s, va("%%%lu", (unsigned long)sk->ip6.sin6_scope_id));
 		strcat(s, "]");
 
 		if (sk->ip6.sin6_port != 0)

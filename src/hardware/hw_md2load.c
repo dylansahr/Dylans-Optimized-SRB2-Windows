@@ -9,6 +9,7 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <math.h>
 #include <string.h>
 #include "../doomdef.h"
 #include "hw_md2load.h"
@@ -231,91 +232,53 @@ typedef struct
 } md2frame_t;
 
 // Load the model
-model_t *MD2_LoadModel(const char *fileName, int ztag, boolean useFloat)
+model_t *MD2_LoadModel(const void *data, size_t size, int ztag)
 {
-	FILE *f;
-
-	model_t *retModel = NULL;
-	md2header_t *header;
-
-	size_t fileLen;
-	int i, j;
-	size_t namelen;
-	char *texturefilename;
-	const char *texPos;
-
-	char *buffer;
+	model_t *retModel;
+	const char *buffer = data;
+	const md2header_t *header = data;
+	size_t i, j;
 
 	const float WUNITS = 1.0f;
-	float dataScale = WUNITS;
 
-	md2triangle_t *tris;
-	md2texcoord_t *texcoords;
-	md2frame_t *frames;
-	char *fname = NULL;
-	int foffset = 0;
+	const md2triangle_t *tris;
+	const md2texcoord_t *texcoords;
+	const md2frame_t *frames;
 
 	int t;
 
-	// MD2 currently does not work with tinyframes, so force useFloat = true
-	//
-	// <SSNTails>
-	// the UV coordinates in MD2 are not compatible with glDrawElements like MD3 is. So they need to be loaded as full float.
-	//
-	// MD2 is intended to be draw in triangle strips and fans
-	// not very compatible with a modern GL implementation, either
-	// so the idea would be to full float expand it, and put it in a vertex buffer object
-	// I'm sure there's a way to convert the UVs to 'tinyframes', but maybe that's a job for someone else.
-	// You'd have to decompress the model, then recompress, reindexing the triangles and weeding out duplicate coordinates
-	// I already have the decompression work done
-
-	useFloat = true;
-
-	f = fopen(fileName, "rb");
-
-	if (!f)
+	if (size < sizeof *header || memcmp(data, "IDP2", 4) || header->version != 8
+		|| header->skinwidth <= 0 || header->skinheight <= 0 || header->numXYZ <= 0
+		|| header->numFrames <= 0 || header->numTris <= 0 || header->numST <= 0
+		|| header->numSkins < 0 || header->numSkins > 256
+		|| header->numXYZ > UINT16_MAX + 1 || header->numST > UINT16_MAX + 1
+		|| (UINT64)header->numTris * header->numFrames > MODEL_MAX_TRIANGLE_FRAMES
+		|| header->framesize < (INT32)(sizeof(md2frame_t) + sizeof(md2vertex_t) * header->numXYZ)
+		|| !ModelBufferRange(size, header->offsetFrames, header->numFrames, header->framesize)
+		|| !ModelBufferRange(size, header->offsetTris, header->numTris, sizeof *tris)
+		|| !ModelBufferRange(size, header->offsetST, header->numST, sizeof *texcoords))
 		return NULL;
 
-	retModel = (model_t*)Z_Calloc(sizeof(model_t), ztag, 0);
+	tris = (const md2triangle_t *)(buffer + header->offsetTris);
+	for (i = 0; i < (size_t)header->numTris; i++)
+		for (j = 0; j < 3; j++)
+			if (tris[i].meshIndex[j] >= header->numXYZ || tris[i].stIndex[j] >= header->numST)
+				return NULL;
 
-	//size_t fileLen;
-
-	//int i, j;
-
-	//size_t namelen;
-	//char *texturefilename;
-	texPos = strchr(fileName, '/');
-
-	if (texPos)
+	frames = (const md2frame_t *)(buffer + header->offsetFrames);
+	for (i = 0; i < (size_t)header->numFrames; i++)
 	{
-		texPos++;
-		namelen = strlen(texPos) + 1;
-		texturefilename = (char*)Z_Malloc(namelen, PU_CACHE, 0);
-		strcpy(texturefilename, texPos);
+		const md2frame_t *frame = (const md2frame_t *)((const char *)frames + i * (size_t)header->framesize);
+		const md2vertex_t *vertices = (const md2vertex_t *)(frame + 1);
+		for (j = 0; j < 3; j++)
+			if (!isfinite(frame->scale[j]) || !isfinite(frame->translate[j]))
+				return NULL;
+		for (j = 0; j < (size_t)header->numXYZ; j++)
+			if (vertices[j].lightNormalIndex >= sizeof avertexnormals / sizeof avertexnormals[0])
+				return NULL;
 	}
-	else
-	{
-		namelen = strlen(fileName) + 1;
-		texturefilename = (char*)Z_Malloc(namelen, PU_CACHE, 0);
-		strcpy(texturefilename, fileName);
-	}
-
-	texturefilename[namelen - 2] = 'z';
-	texturefilename[namelen - 3] = 'u';
-	texturefilename[namelen - 4] = 'b';
-
-	// find length of file
-	fseek(f, 0, SEEK_END);
-	fileLen = ftell(f);
-	fseek(f, 0, SEEK_SET);
-
-	// read in file
-	buffer = malloc(fileLen);
-	if (fread(buffer, fileLen, 1, f)) { } // squash ignored fread error
-	fclose(f);
-
-	// get pointer to file header
-	header = (md2header_t*)buffer;
+	texcoords = (const md2texcoord_t *)(buffer + header->offsetST);
+	retModel = Z_Calloc(sizeof *retModel, ztag, NULL);
 
 	retModel->numMeshes = 1; // MD2 only has one mesh
 	retModel->meshes = (mesh_t*)Z_Calloc(sizeof(mesh_t) * retModel->numMeshes, ztag, 0);
@@ -323,19 +286,11 @@ model_t *MD2_LoadModel(const char *fileName, int ztag, boolean useFloat)
 	// const float WUNITS = 1.0f;
 	// float dataScale = WUNITS;
 
-	// Tris and ST are simple structures that can be straight-copied
-	tris = (md2triangle_t*)&buffer[header->offsetTris];
-	texcoords = (md2texcoord_t*)&buffer[header->offsetST];
-	frames = (md2frame_t*)&buffer[header->offsetFrames];
-
-	retModel->frameNames = (char*)Z_Calloc(header->numFrames*16, ztag, 0);
-	fname = retModel->frameNames;
-	for (i = 0; i < header->numFrames; i++)
+	retModel->frameNames = Z_Calloc((size_t)header->numFrames * 16, ztag, NULL);
+	for (i = 0; i < (size_t)header->numFrames; i++)
 	{
-		md2frame_t *fr = (md2frame_t*)&buffer[header->offsetFrames + foffset];
-		memcpy(fname, fr->name, 16);
-		foffset += sizeof(md2frame_t) + (sizeof(md2vertex_t) * header->numXYZ);
-		fname += 16;
+		const md2frame_t *frame = (const md2frame_t *)((const char *)frames + i * (size_t)header->framesize);
+		memcpy(retModel->frameNames + i * 16, frame->name, sizeof frame->name);
 	}
 
 	// Read in textures
@@ -412,88 +367,11 @@ model_t *MD2_LoadModel(const char *fileName, int ztag, boolean useFloat)
 
 	retModel->meshes[0].numTriangles = header->numTris;
 
-	if (!useFloat) // Decompress to MD3 'tinyframe' space
 	{
-		char *ptr;
-
-		md2triangle_t *trisPtr;
-		unsigned short *indexptr;
+		const md2triangle_t *trisPtr;
 		float *uvptr;
 
-		dataScale = 0.015624f; // 1 / 64.0f
-		retModel->meshes[0].tinyframes = (tinyframe_t*)Z_Calloc(sizeof(tinyframe_t)*header->numFrames, ztag, 0);
-		retModel->meshes[0].numVertices = header->numXYZ;
-		retModel->meshes[0].uvs = (float*)Z_Malloc(sizeof(float) * 2 * retModel->meshes[0].numVertices, ztag, 0);
-
-		ptr = (char*)frames;
-		for (i = 0; i < header->numFrames; i++, ptr += header->framesize)
-		{
-			short *vertptr;
-			char *normptr;
-			// char *tanptr;
-
-			md2vertex_t *vertex;
-
-			md2frame_t *framePtr = (md2frame_t*)ptr;
-			retModel->meshes[0].tinyframes[i].vertices = (short*)Z_Malloc(sizeof(short) * 3 * header->numXYZ, ztag, 0);
-			retModel->meshes[0].tinyframes[i].normals = (char*)Z_Malloc(sizeof(char) * 3 * header->numXYZ, ztag, 0);
-
-			//			if (retModel->materials[0].lightmap)
-			//				retModel->meshes[0].tinyframes[i].tangents = (char*)malloc(sizeof(char));//(char*)Z_Malloc(sizeof(char)*3*header->numVerts, ztag);
-			retModel->meshes[0].indices = (unsigned short*)Z_Malloc(sizeof(unsigned short) * 3 * header->numTris, ztag, 0);
-
-			vertptr = retModel->meshes[0].tinyframes[i].vertices;
-			normptr = retModel->meshes[0].tinyframes[i].normals;
-
-			//			tanptr = retModel->meshes[0].tinyframes[i].tangents;
-			retModel->meshes[0].tinyframes[i].material = &retModel->materials[0];
-
-			framePtr++; // Advance to vertex list
-			vertex = (md2vertex_t*)framePtr;
-			framePtr--;
-			for (j = 0; j < header->numXYZ; j++, vertex++)
-			{
-				*vertptr = (short)(((vertex->v[0] * framePtr->scale[0]) + framePtr->translate[0]) / dataScale);
-				vertptr++;
-				*vertptr = (short)(((vertex->v[2] * framePtr->scale[2]) + framePtr->translate[2]) / dataScale);
-				vertptr++;
-				*vertptr = -1.0f * (short)(((vertex->v[1] * framePtr->scale[1]) + framePtr->translate[1]) / dataScale);
-				vertptr++;
-
-				// Normal
-				*normptr++ = (char)(avertexnormals[vertex->lightNormalIndex][0] * 127);
-				*normptr++ = (char)(avertexnormals[vertex->lightNormalIndex][2] * 127);
-				*normptr++ = (char)(avertexnormals[vertex->lightNormalIndex][1] * 127);
-			}
-		}
-
-		// This doesn't need to be done every frame!
-		trisPtr = tris;
-		indexptr = retModel->meshes[0].indices;
-		uvptr = (float*)retModel->meshes[0].uvs;
-		for (j = 0; j < header->numTris; j++, trisPtr++)
-		{
-			*indexptr = trisPtr->meshIndex[0];
-			indexptr++;
-			*indexptr = trisPtr->meshIndex[1];
-			indexptr++;
-			*indexptr = trisPtr->meshIndex[2];
-			indexptr++;
-
-			uvptr[trisPtr->meshIndex[0] * 2] = texcoords[trisPtr->stIndex[0]].s / (float)header->skinwidth;
-			uvptr[trisPtr->meshIndex[0] * 2 + 1] = (texcoords[trisPtr->stIndex[0]].t / (float)header->skinheight);
-			uvptr[trisPtr->meshIndex[1] * 2] = texcoords[trisPtr->stIndex[1]].s / (float)header->skinwidth;
-			uvptr[trisPtr->meshIndex[1] * 2 + 1] = (texcoords[trisPtr->stIndex[1]].t / (float)header->skinheight);
-			uvptr[trisPtr->meshIndex[2] * 2] = texcoords[trisPtr->stIndex[2]].s / (float)header->skinwidth;
-			uvptr[trisPtr->meshIndex[2] * 2 + 1] = (texcoords[trisPtr->stIndex[2]].t / (float)header->skinheight);
-		}
-	}
-	else // Full float loading method
-	{
-		md2triangle_t *trisPtr;
-		float *uvptr;
-
-		char *ptr;
+		const char *ptr;
 
 		retModel->meshes[0].numVertices = header->numTris * 3;
 		retModel->meshes[0].frames = (mdlframe_t*)Z_Calloc(sizeof(mdlframe_t)*header->numFrames, ztag, 0);
@@ -511,14 +389,14 @@ model_t *MD2_LoadModel(const char *fileName, int ztag, boolean useFloat)
 			*uvptr++ = (texcoords[trisPtr->stIndex[2]].t / (float)header->skinheight);
 		}
 
-		ptr = (char*)frames;
+		ptr = (const char *)frames;
 		for (i = 0; i < header->numFrames; i++, ptr += header->framesize)
 		{
 			float *vertptr, *normptr;
 
-			md2vertex_t *vertex;
+			const md2vertex_t *vertex;
 
-			md2frame_t *framePtr = (md2frame_t*)ptr;
+			const md2frame_t *framePtr = (const md2frame_t *)ptr;
 			retModel->meshes[0].frames[i].normals = (float*)Z_Malloc(sizeof(float) * 3 * header->numTris * 3, ztag, 0);
 			retModel->meshes[0].frames[i].vertices = (float*)Z_Malloc(sizeof(float) * 3 * header->numTris * 3, ztag, 0);
 			//			if (retModel->materials[0].lightmap)
@@ -531,7 +409,7 @@ model_t *MD2_LoadModel(const char *fileName, int ztag, boolean useFloat)
 			retModel->meshes[0].frames[i].material = &retModel->materials[0];
 
 			framePtr++; // Advance to vertex list
-			vertex = (md2vertex_t*)framePtr;
+			vertex = (const md2vertex_t *)framePtr;
 			framePtr--;
 			for (j = 0; j < header->numTris; j++, trisPtr++)
 			{
@@ -571,6 +449,5 @@ model_t *MD2_LoadModel(const char *fileName, int ztag, boolean useFloat)
 		}
 	}
 
-	free(buffer);
 	return retModel;
 }

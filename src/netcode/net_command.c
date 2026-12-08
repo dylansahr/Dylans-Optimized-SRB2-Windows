@@ -35,8 +35,8 @@ struct textcmdbuf_s
 static textcmdbuf_t *textcmdbuf;
 static textcmdbuf_t *textcmdbuf2;
 textcmdtic_t *textcmds[TEXTCMD_HASH_SIZE] = {NULL};
-UINT8 localtextcmd[MAXTEXTCMD];
-UINT8 localtextcmd2[MAXTEXTCMD]; // splitscreen
+static UINT8 localtextcmd[MAXTEXTCMD];
+static UINT8 localtextcmd2[MAXTEXTCMD]; // splitscreen
 static void (*listnetxcmd[MAXNETXCMD])(UINT8 **p, INT32 playernum);
 
 #define ADDON_NOTICE_SLOTS 8
@@ -140,95 +140,65 @@ static void WriteNetXCmd(UINT8 *cmd, netxcmd_t id, const void *param, size_t npa
 	}
 }
 
-void SendNetXCmd(netxcmd_t id, const void *param, size_t nparam)
+static void QueueNetXCmd(UINT8 *packet, textcmdbuf_t **queue, netxcmd_t id,
+	const void *param, size_t nparam)
 {
-	if (localtextcmd[0]+2+nparam > MAXTEXTCMD)
+	if (nparam > MAXTEXTCMD - 2)
 	{
-		textcmdbuf_t *buf = textcmdbuf;
-
-		if (2+nparam > MAXTEXTCMD)
-		{
-			CONS_Alert(CONS_ERROR, M_GetText("packet too large to fit NetXCmd, cannot add netcmd %d! (size: %s, max: %d)\n"), id, sizeu1(2+nparam), MAXTEXTCMD);
-			return;
-		}
-
-		// for future reference: if (cv_debug) != debug disabled.
-		CONS_Alert(CONS_NOTICE, M_GetText("NetXCmd buffer full, delaying netcmd %d... (size: %d, needed: %s)\n"), id, localtextcmd[0], sizeu1(nparam));
-		if (buf == NULL)
-		{
-			textcmdbuf = Z_Malloc(sizeof(textcmdbuf_t), PU_STATIC, NULL);
-			textcmdbuf->cmd[0] = 0;
-			textcmdbuf->next = NULL;
-			WriteNetXCmd(textcmdbuf->cmd, id, param, nparam);
-			return;
-		}
-
-		while (buf->next != NULL)
-			buf = buf->next;
-
-		if (buf->cmd[0]+2+nparam > MAXTEXTCMD)
-		{
-			buf->next = Z_Malloc(sizeof(textcmdbuf_t), PU_STATIC, NULL);
-			buf->next->cmd[0] = 0;
-			buf->next->next = NULL;
-			WriteNetXCmd(buf->next->cmd, id, param, nparam);
-		}
-		else
-		{
-			WriteNetXCmd(buf->cmd, id, param, nparam);
-		}
+		CONS_Alert(CONS_ERROR, M_GetText("packet too large to fit NetXCmd, cannot add netcmd %d! (size: %s, max: %d)\n"),
+			id, sizeu1(nparam), MAXTEXTCMD - 2);
 		return;
 	}
-	WriteNetXCmd(localtextcmd, id, param, nparam);
+
+	if (!*queue && packet[0] + 2 + nparam <= MAXTEXTCMD)
+	{
+		WriteNetXCmd(packet, id, param, nparam);
+		return;
+	}
+
+	// Append behind existing deferred commands even if this one fits in the current packet.
+	if (!*queue)
+		CONS_Debug(DBG_NETPLAY, "NetXCmd buffer full, batching remaining commands for later tics.\n");
+	while (*queue && (*queue)->next)
+		queue = &(*queue)->next;
+	if (*queue && (*queue)->cmd[0] + 2 + nparam > MAXTEXTCMD)
+		queue = &(*queue)->next;
+	if (!*queue)
+		*queue = Z_Calloc(sizeof **queue, PU_STATIC, NULL);
+
+	WriteNetXCmd((*queue)->cmd, id, param, nparam);
 }
 
-// splitscreen player
+void SendNetXCmd(netxcmd_t id, const void *param, size_t nparam)
+{
+	QueueNetXCmd(localtextcmd, &textcmdbuf, id, param, nparam);
+}
+
 void SendNetXCmd2(netxcmd_t id, const void *param, size_t nparam)
 {
-	if (localtextcmd2[0]+2+nparam > MAXTEXTCMD)
-	{
-		textcmdbuf_t *buf = textcmdbuf2;
-
-		if (2+nparam > MAXTEXTCMD)
-		{
-			CONS_Alert(CONS_ERROR, M_GetText("packet too large to fit NetXCmd, cannot add netcmd %d! (size: %s, max: %d)\n"), id, sizeu1(2+nparam), MAXTEXTCMD);
-			return;
-		}
-
-		// for future reference: if (cv_debug) != debug disabled.
-		CONS_Alert(CONS_NOTICE, M_GetText("NetXCmd buffer full, delaying netcmd %d... (size: %d, needed: %s)\n"), id, localtextcmd2[0], sizeu1(nparam));
-		if (buf == NULL)
-		{
-			textcmdbuf2 = Z_Malloc(sizeof(textcmdbuf_t), PU_STATIC, NULL);
-			textcmdbuf2->cmd[0] = 0;
-			textcmdbuf2->next = NULL;
-			WriteNetXCmd(textcmdbuf2->cmd, id, param, nparam);
-			return;
-		}
-
-		while (buf->next != NULL)
-			buf = buf->next;
-
-		if (buf->cmd[0]+2+nparam > MAXTEXTCMD)
-		{
-			buf->next = Z_Malloc(sizeof(textcmdbuf_t), PU_STATIC, NULL);
-			buf->next->cmd[0] = 0;
-			buf->next->next = NULL;
-			WriteNetXCmd(buf->next->cmd, id, param, nparam);
-		}
-		else
-		{
-			WriteNetXCmd(buf->cmd, id, param, nparam);
-		}
-		return;
-	}
-	WriteNetXCmd(localtextcmd2, id, param, nparam);
+	QueueNetXCmd(localtextcmd2, &textcmdbuf2, id, param, nparam);
 }
 
 UINT8 GetFreeXCmdSize(void)
 {
-	// -1 for the size and another -1 for the ID.
-	return (UINT8)(localtextcmd[0] - 2);
+	return textcmdbuf ? 0 : (UINT8)max(0, MAXTEXTCMD - 2 - localtextcmd[0]);
+}
+
+static void ClearNetXCmdBuffer(UINT8 *packet, textcmdbuf_t **queue)
+{
+	packet[0] = 0;
+	while (*queue)
+	{
+		textcmdbuf_t *buffer = *queue;
+		*queue = buffer->next;
+		Z_Free(buffer);
+	}
+}
+
+void CL_ClearNetCommands(void)
+{
+	ClearNetXCmdBuffer(localtextcmd, &textcmdbuf);
+	ClearNetXCmdBuffer(localtextcmd2, &textcmdbuf2);
 }
 
 // Frees all textcmd memory for the specified tic

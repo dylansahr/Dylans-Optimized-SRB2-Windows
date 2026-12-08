@@ -52,6 +52,7 @@
 #include "lua_hud.h"
 #include "lua_hudlib_drawlist.h"
 #include "lua_hook.h"
+#include "lua_script.h"
 
 #ifdef _WIN32
 #include <shellapi.h>
@@ -180,6 +181,7 @@ static huddrawlist_h luahuddrawlist_scores;
 //======================================================================
 
 static tic_t resynch_ticker = 0;
+static boolean chat_mini_layout_dirty;
 
 // just after
 static void Command_Say_f(void);
@@ -211,6 +213,7 @@ void HU_LoadGraphics(void)
 	HU_SetFontProperties(&lt_font,   0, 16, 20, 16);
 	HU_SetFontProperties(&ntb_font,  2,  4, 20, 21);
 	HU_SetFontProperties(&nto_font,  0,  4, 20, 21);
+	chat_mini_layout_dirty = true;
 
 	//cache numbers too!
 	for (i = 0; i < 10; i++)
@@ -270,17 +273,15 @@ void HU_LoadGraphics(void)
 
 void HU_LoadFontCharacters(fontdef_t *font, const char *prefix)
 {
-		char buffer[9];
-		INT32 i, j = FONTSTART;
-
-		for (i = 0; i < FONTSIZE; i++, j++)
-		{
-			sprintf(buffer, "%.5s%.3d", prefix, j);
-			if (W_CheckNumForPatchName(buffer) == LUMPERROR)
-				font->chars[i] = NULL;
-			else
-				font->chars[i] = (patch_t *)W_CachePatchName(buffer, PU_HUDGFX);
-		}
+	INT32 i;
+	for (i = 0; i < FONTSIZE; i++)
+	{
+		char name[9];
+		lumpnum_t lump;
+		snprintf(name, sizeof name, "%.5s%.3d", prefix, FONTSTART + i);
+		lump = W_CheckNumForPatchName(name);
+		font->chars[i] = lump == LUMPERROR ? NULL : W_CachePatchNum(lump, PU_HUDGFX);
+	}
 }
 
 void HU_SetFontProperties(fontdef_t *font, INT32 kerning, UINT32 spacewidth, UINT32 charwidth, UINT32 linespacing)
@@ -333,6 +334,7 @@ void HU_Start(void)
 // EVERY CHANGE IN THIS SCRIPT IS LOL XD! BY VINCYTM
 
 #define HU_CHATDISPLAYLEN (HU_MAXMSGLEN + MAXPLAYERNAME + 64)
+#define HU_CHAT_INITIAL_CAPACITY 64
 #define HU_CHATCOLWIDTH 4
 #define HU_CHATROWHEIGHT 6
 #define HU_CHATBARWIDTH 4
@@ -343,6 +345,7 @@ typedef struct
 {
 	char text[HU_CHATDISPLAYLEN + 1];
 	UINT8 link[HU_CHATDISPLAYLEN + 1];
+	UINT32 player_generation;
 	UINT16 name_start, name_end;
 	SINT8 player;
 } chatmessage_t;
@@ -361,11 +364,12 @@ typedef struct
 } chatrow_t;
 
 static INT16 chatx = 13, chaty = 169;
-static chatmessage_t chat_log[CHAT_BUFSIZE];
-static chatrow_t chat_rows[CHAT_BUFSIZE * (HU_CHATDISPLAYLEN + 1)];
-static UINT32 chat_first_message = 1, chat_nummsg_log;
+static chatmessage_t *chat_log;
+static chatrow_t *chat_rows;
+static size_t chat_log_capacity, chat_row_capacity;
+static UINT32 chat_nummsg_log, chat_laidout_messages;
+static UINT32 chat_player_generation[MAXPLAYERS];
 static INT32 chat_row_count, chat_layout_width;
-static boolean chat_layout_dirty = true;
 static INT32 chat_scroll, chat_maxscroll;
 static boolean chat_follow = true;
 static INT32 chat_view_top, chat_view_width, chat_view_lines;
@@ -393,8 +397,7 @@ static size_t HU_ChatLinkLength(const char *text)
 
 static chatmessage_t *HU_ChatMessage(UINT32 message)
 {
-	const UINT32 index = message - chat_first_message;
-	return index < chat_nummsg_log ? &chat_log[index] : NULL;
+	return message && message <= chat_nummsg_log ? &chat_log[message - 1] : NULL;
 }
 
 static void HU_OpenChatURL(const chatmessage_t *message, UINT16 offset)
@@ -418,11 +421,8 @@ static void HU_OpenChatURL(const chatmessage_t *message, UINT16 offset)
 
 void HU_ForgetChatPlayer(INT32 player)
 {
-	for (UINT32 i = 0; i < chat_nummsg_log; i++)
-	{
-		if (chat_log[i].player == player)
-			chat_log[i].player = -1;
-	}
+	if ((UINT32)player < MAXPLAYERS)
+		chat_player_generation[player]++;
 	if (chat_recipient == player)
 		chat_recipient_left = true;
 }
@@ -443,7 +443,8 @@ static void HU_removeChatText_Mini(void)
 		chat_timers[i] = chat_timers[i+1];
 	}
 	chat_mini[chat_nummsg_min-1][0] = '\0';
-	chat_nummsg_min--; // lost 1 msg.
+	chat_nummsg_min--;
+	chat_mini_layout_dirty = true;
 
 	// use addy and make shit slide smoothly af.
 	addy += (vid.width < 640) ? 8 : 6;
@@ -456,18 +457,18 @@ static void HU_AddChatMessage(const char *text, boolean playsound, INT32 player,
 		return;
 
 	if (playsound && cv_consolechat.value != 2)
-		S_StartSound(NULL, sfx_radio);
+		S_StartChatNotification();
 
-	if (chat_nummsg_log == CHAT_BUFSIZE)
+	if (chat_nummsg_log == chat_log_capacity)
 	{
-		memmove(chat_log, chat_log + 1, (CHAT_BUFSIZE - 1) * sizeof chat_log[0]);
-		chat_nummsg_log--;
-		chat_first_message++;
+		chat_log_capacity = chat_log_capacity ? chat_log_capacity * 2 : HU_CHAT_INITIAL_CAPACITY;
+		chat_log = Z_Realloc(chat_log, chat_log_capacity * sizeof *chat_log, PU_STATIC, NULL);
 	}
 
 	chatmessage_t *message = &chat_log[chat_nummsg_log++];
 	strlcpy(message->text, text, sizeof message->text);
 	message->player = (SINT8)player;
+	message->player_generation = (UINT32)player < MAXPLAYERS ? chat_player_generation[player] : 0;
 	const size_t length = strlen(message->text);
 	message->name_start = (UINT16)min(name_start, length);
 	message->name_end = (UINT16)min(name_end, length);
@@ -479,13 +480,13 @@ static void HU_AddChatMessage(const char *text, boolean playsound, INT32 player,
 			memset(&message->link[i], 1, linklen);
 		i += max(1, linklen);
 	}
-	chat_layout_dirty = true;
 
 	if (chat_nummsg_min >= 8)
 		HU_removeChatText_Mini();
 
 	strlcpy(chat_mini[chat_nummsg_min], message->text, sizeof chat_mini[chat_nummsg_min]);
 	chat_timers[chat_nummsg_min++] = TICRATE * cv_chattime.value;
+	chat_mini_layout_dirty = true;
 
 	if (OLDCHAT)
 		CONS_Printf("%s\n", text);
@@ -502,12 +503,11 @@ static void HU_AttributeHookChat(UINT32 first_message, INT32 player)
 {
 	const char *name = player_names[player];
 	const size_t length = strlen(name);
-	const UINT32 added = chat_first_message + chat_nummsg_log - first_message;
 
 	if (!length)
 		return;
 
-	for (UINT32 i = chat_nummsg_log - min(added, chat_nummsg_log); i < chat_nummsg_log; i++)
+	for (UINT32 i = first_message; i < chat_nummsg_log; i++)
 	{
 		chatmessage_t *message = &chat_log[i];
 		const char *start = message->text;
@@ -543,6 +543,7 @@ static void HU_AttributeHookChat(UINT32 first_message, INT32 player)
 				if (*end == separator)
 				{
 					message->player = (SINT8)player;
+					message->player_generation = chat_player_generation[player];
 					message->name_start = (UINT16)(start - message->text);
 					message->name_end = message->name_start + (UINT16)length;
 					break;
@@ -827,7 +828,7 @@ static void Got_Saycmd(UINT8 **p, INT32 playernum)
 	if (spam_eatmsg)
 		return; // don't proceed if we were supposed to eat the message.
 
-	const UINT32 first_hook_message = chat_first_message + chat_nummsg_log;
+	const UINT32 first_hook_message = chat_nummsg_log;
 	const boolean hook_handled = LUA_HookPlayerMsg(playernum, target, flags, msg);
 	if (!(flags & (HU_CSAY | HU_SERVER_SAY)))
 	{
@@ -881,6 +882,7 @@ static void Got_Saycmd(UINT8 **p, INT32 playernum)
 	{
 		const char *prefix = "", *cstart = "", *cend = "", *adminchar = "\x82~\x83", *remotechar = "\x82@\x83", *fmt2, *textcolor = "\x80";
 		char *tempchar = NULL;
+		char namecolor[2] = {0};
 
 		// player is a spectator?
         if (players[playernum].spectator)
@@ -915,6 +917,17 @@ static void Got_Saycmd(UINT8 **p, INT32 playernum)
 			}
         }
 		prefix = cstart;
+
+		if (target == 0 && !(flags & HU_SERVER_SAY) && !G_GametypeHasTeams())
+		{
+			const INT32 color = LUA_GetSharedChatNameColor(&players[playernum]);
+			if (color)
+			{
+				prefix = cend = "\x80";
+				namecolor[0] = (char)(0x7f + color);
+				cstart = namecolor;
+			}
+		}
 
 		// Give admins and remote admins their symbols.
 		if (playernum == serverplayer)
@@ -1385,7 +1398,8 @@ boolean HU_ChatHistoryResponder(const event_t *ev)
 					&& point.message == chat_click.message && point.offset == chat_click.offset)
 				{
 					if (point.offset >= message->name_start && point.offset < message->name_end
-						&& !CHAT_MUTE && HU_ChatRecipientAvailable(message->player))
+						&& !CHAT_MUTE && HU_ChatRecipientAvailable(message->player)
+						&& message->player_generation == chat_player_generation[message->player])
 					{
 						chat_recipient = message->player;
 						chat_recipient_left = false;
@@ -1414,8 +1428,8 @@ boolean HU_Responder(event_t *ev)
 		if (ev->type == ev_text || !netgame || OLD_MUTE)
 			return false;
 
-		const boolean talk = c == gamecontrol[GC_TALKKEY][0] || c == gamecontrol[GC_TALKKEY][1];
-		const boolean team = c == gamecontrol[GC_TEAMKEY][0] || c == gamecontrol[GC_TEAMKEY][1];
+		const boolean talk = G_KeyTriggersControl(c, GC_TALKKEY);
+		const boolean team = G_KeyTriggersControl(c, GC_TEAMKEY);
 		if (!talk && !team)
 			return false;
 
@@ -1494,8 +1508,8 @@ boolean HU_Responder(event_t *ev)
 			HU_clearChatChars();
 		}
 		else if (c == KEY_ESCAPE
-			|| ((c == gamecontrol[GC_TALKKEY][0] || c == gamecontrol[GC_TALKKEY][1]
-			|| c == gamecontrol[GC_TEAMKEY][0] || c == gamecontrol[GC_TEAMKEY][1])
+			|| ((G_KeyTriggersControl(c, GC_TALKKEY)
+			|| G_KeyTriggersControl(c, GC_TEAMKEY))
 			&& c >= KEY_MOUSE1))
 			HU_clearChatChars();
 		else if (!OLDCHAT && (c == KEY_UPARROW || c == KEY_DOWNARROW))
@@ -1547,48 +1561,56 @@ boolean HU_Responder(event_t *ev)
 static void HU_drawMiniChat(void)
 {
 	INT32 x = chatx+2, y;
-	INT32 chatheight = 0;
-	INT32 charwidth = 4, charheight = 6;
-	INT32 boxw = cv_chatwidth.value;
+	const INT32 charwidth = 4, charheight = 6;
+	const INT32 wrapwidth = cv_chatwidth.value - charwidth - 2;
 	INT32 dx = 0, dy = 0;
 	boolean prev_linereturn = false;
+	static INT32 layout_width, chatheight;
+	static char wrapped[sizeof chat_mini / sizeof chat_mini[0]][sizeof chat_mini[0]];
 
 	if (!chat_nummsg_min)
 		return; // needless to say it's useless to do anything if we don't have anything to draw.
 
-	for (size_t i = chat_nummsg_min; i > 0; i--)
+	// Reuse the same wrapped lines and height until the chat or its font changes.
+	if (chat_mini_layout_dirty || layout_width != wrapwidth)
 	{
-		char *msg = V_ChatWordWrap(0, boxw-charwidth-2, V_SNAPTOBOTTOM|V_SNAPTOLEFT|V_ALLOWLOWERCASE|V_MONOSPACE, chat_mini[i-1]);
-		for(size_t j = 0; msg[j]; j++) // iterate through msg
+		chatheight = 0;
+		for (size_t i = chat_nummsg_min; i > 0; i--)
 		{
-			if (msg[j] == '\n') // get back down.
+			char *msg = V_ChatWordWrap(0, wrapwidth, V_ALLOWLOWERCASE | V_MONOSPACE, chat_mini[i-1]);
+			strlcpy(wrapped[i-1], msg, sizeof wrapped[i-1]);
+			for(size_t j = 0; msg[j]; j++) // iterate through msg
 			{
-				if (!prev_linereturn)
+				if (msg[j] == '\n') // get back down.
 				{
-					chatheight += charheight;
-					dx = 0;
-				}
-				prev_linereturn = true;
-			}
-			else if (msg[j] >= FONTSTART)
-			{
-				prev_linereturn = false;
-
-				dx += charwidth;
-
-				if (dx >= boxw-charwidth-2)
-				{
-					dx = 0;
-					chatheight += charheight;
+					if (!prev_linereturn)
+					{
+						chatheight += charheight;
+						dx = 0;
+					}
 					prev_linereturn = true;
 				}
-			}
-		}
-		dx = 0;
-		chatheight += charheight;
+				else if (msg[j] >= FONTSTART)
+				{
+					prev_linereturn = false;
 
-		if (msg)
+					dx += charwidth;
+
+					if (dx >= wrapwidth)
+					{
+						dx = 0;
+						chatheight += charheight;
+						prev_linereturn = true;
+					}
+				}
+			}
+			dx = 0;
+			chatheight += charheight;
+
 			Z_Free(msg);
+		}
+		layout_width = wrapwidth;
+		chat_mini_layout_dirty = false;
 	}
 
 	y = chaty - (chatheight + charheight);
@@ -1598,7 +1620,7 @@ static void HU_drawMiniChat(void)
 	{
 		INT32 timer = ((cv_chattime.value*TICRATE)-chat_timers[i]) - cv_chattime.value*TICRATE+9; // see below...
 		INT32 transflag = (timer >= 0 && timer <= 9) ? (timer*V_10TRANS) : 0; // you can make bad jokes out of this one.
-		char *msg = V_ChatWordWrap(0, boxw-charwidth-2, V_SNAPTOBOTTOM|V_SNAPTOLEFT|V_ALLOWLOWERCASE|V_MONOSPACE, chat_mini[i]); // get the current message, and word wrap it.
+		const char *msg = wrapped[i];
 		UINT8 *colormap = NULL;
 
 		for(size_t j = 0; msg[j]; j++) // iterate through msg
@@ -1624,7 +1646,7 @@ static void HU_drawMiniChat(void)
 				V_DrawChatCharacter(x + dx + 2, y+dy, msg[j] |V_SNAPTOBOTTOM|V_SNAPTOLEFT|V_MONOSPACE|transflag, true, colormap);
 				dx += charwidth;
 
-				if (dx >= boxw-charwidth-2)
+				if (dx >= wrapwidth)
 				{
 					dx = 0;
 					dy += charheight;
@@ -1634,9 +1656,6 @@ static void HU_drawMiniChat(void)
 		}
 		dy += charheight;
 		dx = 0;
-
-		if (msg)
-			Z_Free(msg);
 	}
 
 	// decrement addy and make that shit smooth:
@@ -1645,21 +1664,38 @@ static void HU_drawMiniChat(void)
 
 // HU_DrawChatLog
 
+static void HU_AddChatRow(chatrow_t row)
+{
+	if ((size_t)chat_row_count == chat_row_capacity)
+	{
+		chat_row_capacity = chat_row_capacity ? chat_row_capacity * 2 : HU_CHAT_INITIAL_CAPACITY;
+		chat_rows = Z_Realloc(chat_rows, chat_row_capacity * sizeof *chat_rows, PU_STATIC, NULL);
+	}
+	chat_rows[chat_row_count++] = row;
+}
+
 static void HU_LayoutChat(INT32 width)
 {
-	if (!chat_layout_dirty && chat_layout_width == width)
+	const boolean rewrap = chat_layout_width != width;
+	if (!rewrap && chat_laidout_messages == chat_nummsg_log)
 		return;
 
-	const chatposition_t anchor = chat_row_count ? chat_rows[chat_scroll].start : (chatposition_t){0, 0};
+	const chatposition_t anchor = rewrap && chat_row_count
+		? chat_rows[chat_scroll].start : (chatposition_t){0, 0};
 	const INT32 columns = max(1, (width - HU_CHATPAD - HU_CHATBARWIDTH - 2) / HU_CHATCOLWIDTH);
-	chat_layout_width = width;
-	chat_layout_dirty = false;
-	chat_row_count = 0;
 
-	for (UINT32 i = 0; i < chat_nummsg_log; i++)
+	if (rewrap)
 	{
-		char *wrapped = V_ChatWordWrap(0, columns * HU_CHATCOLWIDTH, V_ALLOWLOWERCASE | V_MONOSPACE, chat_log[i].text);
-		chatrow_t row = {{chat_first_message + i, 0}, 0, 0, 0x80};
+		chat_layout_width = width;
+		chat_laidout_messages = 0;
+		chat_row_count = 0;
+	}
+
+	for (; chat_laidout_messages < chat_nummsg_log; chat_laidout_messages++)
+	{
+		char *wrapped = V_ChatWordWrap(0, columns * HU_CHATCOLWIDTH, V_ALLOWLOWERCASE | V_MONOSPACE,
+			chat_log[chat_laidout_messages].text);
+		chatrow_t row = {{chat_laidout_messages + 1, 0}, 0, 0, 0x80};
 		UINT8 color = row.color;
 		UINT16 offset;
 		for (offset = 0; wrapped[offset]; offset++)
@@ -1669,7 +1705,7 @@ static void HU_LayoutChat(INT32 width)
 			if (c == '\n' || (printable && row.columns == columns))
 			{
 				row.end = offset;
-				chat_rows[chat_row_count++] = row;
+				HU_AddChatRow(row);
 				row.start.offset = offset + (c == '\n');
 				row.columns = 0;
 				row.color = color;
@@ -1680,11 +1716,11 @@ static void HU_LayoutChat(INT32 width)
 				row.columns++;
 		}
 		row.end = offset;
-		chat_rows[chat_row_count++] = row;
+		HU_AddChatRow(row);
 		Z_Free(wrapped);
 	}
 
-	if (!chat_follow)
+	if (rewrap && !chat_follow)
 	{
 		chat_scroll = 0;
 		for (INT32 i = 0; i < chat_row_count && !HU_ChatPositionBefore(anchor, chat_rows[i].start); i++)

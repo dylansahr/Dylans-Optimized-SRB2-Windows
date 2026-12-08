@@ -22,6 +22,7 @@
 #include "r_textures.h"
 #include "r_patch.h"
 #include "r_picformats.h"
+#include "v_video.h"
 #include "w_wad.h"
 #include "z_zone.h"
 #include "p_setup.h" // levelflats
@@ -297,6 +298,7 @@ UINT8 *R_GenerateTexture(size_t texnum)
 	I_Assert(texture != NULL);
 	texture->fullytransparent = false;
 	texture->has_holes = false;
+	texture->has_png = false;
 
 	// Just create a composite one
 	if (texture->type == TEXTURETYPE_FLAT)
@@ -448,7 +450,11 @@ UINT8 *R_GenerateTexture(size_t texnum)
 #ifndef NO_PNG_LUMPS
 		size_t lumplength = W_LumpLengthPwad(wadnum, lumpnum);
 		if (Picture_IsLumpPNG(pdata, lumplength))
-			realpatch = (patch_t *)Picture_PNGConvert(pdata, PICFMT_PATCH, NULL, NULL, NULL, NULL, lumplength, NULL, 0);
+		{
+			texture->has_png = true;
+			realpatch = W_CachePatchNumPwad(wadnum, lumpnum, PU_PATCH);
+			free_patch = false;
+		}
 		else
 #endif
 		if (texture->type == TEXTURETYPE_FLAT)
@@ -556,6 +562,7 @@ UINT8 *R_GetFlatForTexture(size_t texnum)
 #ifndef NO_PNG_LUMPS
 		if (Picture_IsLumpPNG(pdata, lumplength))
 		{
+			texture->has_png = true;
 			texture->flat = Picture_PNGConvert(pdata, PICFMT_FLAT, NULL, NULL, NULL, NULL, lumplength, NULL, 0);
 			if (!texture->flat)
 				texture->flat = Z_Calloc((size_t)texture->width * (size_t)texture->height,
@@ -657,6 +664,97 @@ UINT8 *R_GetSolidTextureColumn(INT32 tex, INT32 col)
 			memcpy(unpacked + post->topdelta, source, count);
 	}
 	return unpacked;
+}
+
+#if defined(HWRENDER) && !defined(NO_PNG_LUMPS)
+static void R_GenerateTextureRGBA(texture_t *texture)
+{
+	const size_t pixels = (size_t)texture->width * texture->height;
+	if (pixels > MAX_PNG_PIXELS)
+		return;
+	RGBA_t *colors = Z_Calloc(pixels * sizeof *colors, PU_STATIC, &texture->rgba);
+	for (INT32 i = 0; i < texture->patchcount; i++)
+	{
+		const texpatch_t *source = &texture->patches[i];
+		patch_t *patch = W_CachePatchNumPwad(source->wad, source->lump, PU_PATCH);
+		if (!patch)
+			continue;
+		const INT32 start = max(0, source->originx);
+		const INT32 end = min(texture->width, source->originx + patch->width);
+		for (INT32 x = start; x < end; x++)
+		{
+			const INT32 sx = x - source->originx;
+			const INT32 px = source->flip & 1 ? patch->width - 1 - sx : sx;
+			const column_t *column = &patch->columns[px];
+			const INT32 first_y = max(0, source->originy);
+			const INT32 end_y = min(texture->height, source->originy + patch->height);
+			if (patch->hardware_pixels)
+			{
+				for (INT32 y = first_y; y < end_y; y++)
+				{
+					const INT32 sy = y - source->originy;
+					const INT32 py = source->flip & 2 ? patch->height - 1 - sy : sy;
+					RGBA_t color = patch->hardware_pixels[(size_t)py * patch->width + px];
+					if (!color.s.alpha)
+						continue;
+					RGBA_t *dest = &colors[(size_t)y * texture->width + x];
+					if (source->style == AST_COPY && (color.s.alpha == 255 || !dest->s.alpha))
+						*dest = color;
+					else
+						dest->rgba = ASTBlendPixel(*dest, color, source->style == AST_COPY ? AST_TRANSLUCENT : source->style,
+							(UINT8)((unsigned)color.s.alpha * (source->style == AST_COPY ? 255 : source->alpha) / 255));
+				}
+				continue;
+			}
+
+			for (unsigned post_index = 0; post_index < column->num_posts; post_index++)
+			{
+				const post_t *post = &column->posts[post_index];
+				const UINT8 *indices = column->pixels + post->data_offset;
+				for (unsigned y = 0; y < post->length; y++)
+				{
+					const INT32 sy = (INT32)post->topdelta + (INT32)y;
+					const INT32 py = source->flip & 2 ? patch->height - 1 - sy : sy;
+					const INT32 row = source->originy + py;
+					if (row < first_y || row >= end_y)
+						continue;
+
+					RGBA_t *dest = &colors[(size_t)row * texture->width + x];
+					RGBA_t color = pMasterPalette[indices[y]];
+					color.s.alpha = 255;
+					if (source->style == AST_COPY || !dest->s.alpha)
+						*dest = color;
+					else
+						dest->rgba = ASTBlendPixel(*dest, color, source->style, source->alpha);
+				}
+			}
+		}
+	}
+	Z_ChangeTag(colors, PU_CACHE);
+}
+#endif
+
+const RGBA_t *R_GetTextureRGBA(INT32 tex)
+{
+#if defined(HWRENDER) && !defined(NO_PNG_LUMPS)
+	if (!V_SoftwareWorldTrueColor())
+		return NULL;
+	texture_t *texture = textures[tex];
+	if (!texture->has_png)
+		return NULL;
+	if (!texture->rgba)
+		R_GenerateTextureRGBA(texture);
+	return texture->rgba;
+#else
+	(void)tex;
+	return NULL;
+#endif
+}
+
+const RGBA_t *R_GetTextureColumnRGBA(INT32 tex, INT32 col)
+{
+	const RGBA_t *rgba = R_GetTextureRGBA(tex);
+	return rgba ? rgba + (UINT32)col % (UINT32)texturewidth[tex] : NULL;
 }
 
 INT32 R_GetTextureNumForFlat(levelflat_t *levelflat)
@@ -777,6 +875,7 @@ void R_FlushTextureCache(void)
 		for (i = 0; i < numtextures; i++)
 		{
 			Z_Free(textures[i]->flat);
+			Z_Free(textures[i]->rgba);
 			Z_Free(texturecache[i]);
 		}
 }
@@ -1062,8 +1161,12 @@ static void R_FinishLoadingTextures(INT32 add)
 	numtextures += add;
 
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 		HWR_LoadMapTextures(numtextures);
+#ifdef HAVE_NATIVE_VULKAN
+	else if (gl_maptexturesloaded)
+		HWR_FreeMapTextures();
+#endif
 #endif
 }
 
@@ -1108,9 +1211,9 @@ void R_LoadTexturesPwad(UINT16 wadnum)
 {
 	INT32 newtextures = R_CountTextures(wadnum);
 
-	R_AllocateTextures(newtextures);
 	if (newtextures)
 	{
+		R_AllocateTextures(newtextures);
 		W_BeginLumpHeaderBatch(wadnum);
 		R_DefineTextures(numtextures, wadnum);
 		W_EndLumpHeaderBatch();

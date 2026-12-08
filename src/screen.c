@@ -39,6 +39,9 @@
 #include "hardware/hw_main.h"
 #include "hardware/hw_light.h"
 #include "hardware/hw_model.h"
+#ifdef HAVE_NATIVE_VULKAN
+#include "hardware/hw_glob.h"
+#endif
 #endif
 
 // SRB2Kart
@@ -70,12 +73,24 @@ consvar_t cv_scr_width = CVAR_INIT ("scr_width", "1280", CV_SAVE, CV_Unsigned, N
 consvar_t cv_scr_height = CVAR_INIT ("scr_height", "800", CV_SAVE, CV_Unsigned, NULL);
 consvar_t cv_scr_width_w = CVAR_INIT ("scr_width_w", "640", CV_SAVE, CV_Unsigned, NULL);
 consvar_t cv_scr_height_w = CVAR_INIT ("scr_height_w", "400", CV_SAVE, CV_Unsigned, NULL);
+#ifdef HAVE_NATIVE_VULKAN
+static void SCR_TextureDepthChanged(void)
+{
+	if (rendermode == render_vulkan)
+		HWR_ClearTextureUploads();
+}
+consvar_t cv_scr_depth = CVAR_INIT ("scr_depth", "16 bits", CV_SAVE | CV_CALL, scr_depth_cons_t, SCR_TextureDepthChanged);
+#else
 consvar_t cv_scr_depth = CVAR_INIT ("scr_depth", "16 bits", CV_SAVE, scr_depth_cons_t, NULL);
+#endif
 
 CV_PossibleValue_t cv_renderer_t[] = {
-	{1, "Software"},
+	{render_soft, "Software"},
 #ifdef HWRENDER
-	{2, "OpenGL"},
+	{render_opengl, "OpenGL"},
+#endif
+#ifdef HAVE_NATIVE_VULKAN
+	{render_vulkan, "Vulkan"},
 #endif
 	{0, NULL}
 };
@@ -86,9 +101,20 @@ static void SCR_ChangeFullscreen(void);
 
 consvar_t cv_fullscreen = CVAR_INIT ("fullscreen", "Yes", CV_SAVE|CV_CALL, CV_YesNo, SCR_ChangeFullscreen);
 
-#if defined(HAVE_SDL) && !defined(__ANDROID__)
-static CV_PossibleValue_t fullscreen_scale_cons_t[] = {{0, "Fit"}, {1, "Fill"}, {0, NULL}};
+#ifdef HAVE_SDL
+static CV_PossibleValue_t fullscreen_scale_cons_t[] = {
+#ifdef __ANDROID__
+	{SCREEN_SCALE_FILL, "Stretch"}, {SCREEN_SCALE_FIT, "Fit"}, {0, NULL}
+#else
+	{SCREEN_SCALE_FIT, "Fit"}, {SCREEN_SCALE_FILL, "Fill"},
+	{SCREEN_SCALE_INTEGER, "Integer"}, {0, NULL}
+#endif
+};
+#ifdef __ANDROID__
+consvar_t cv_fullscreenscale = CVAR_INIT ("fullscreenscale", "Stretch", CV_SAVE, fullscreen_scale_cons_t, NULL);
+#else
 consvar_t cv_fullscreenscale = CVAR_INIT ("fullscreenscale", "Fill", CV_SAVE, fullscreen_scale_cons_t, NULL);
+#endif
 #endif
 
 // =========================================================================
@@ -167,8 +193,9 @@ void SCR_SetDrawFuncs(void)
 void SCR_SetMode(void)
 {
 	const rendermode_t requested_renderer = (rendermode_t)setrenderneeded;
+	const rendermode_t old_renderer = rendermode;
 	const boolean changing_level_renderer = setrenderneeded
-		&& requested_renderer != rendermode;
+		&& requested_renderer != old_renderer;
 #if defined(_WIN32) && !defined(DEDICATED)
 	precise_t mode_started;
 	boolean renderer_transition_marked = false;
@@ -222,17 +249,16 @@ void SCR_SetMode(void)
 
 	if (changing_level_renderer && rendermode == requested_renderer && precache
 	&& (rendermode == render_soft
-		|| (rendermode == render_opengl
-			&& vid.glstate == VID_GL_LIBRARY_LOADED))
-	&& !(rendermode == render_opengl
+		|| VID_IsHardwareRenderer(rendermode))
+	&& !(requested_renderer == render_opengl && old_renderer != render_vulkan
 		&& cv_glretaintextures.value && gl_maploaded)
 	&& (gamestate == GS_LEVEL
 		|| (gamestate == GS_TITLESCREEN && titlemapinaction)))
-		R_PrecacheLevel();
+		R_PrecacheLevel(false);
 #else
 	if (changing_level_renderer && rendermode == requested_renderer
 	&& rendermode == render_soft && precache && gamestate == GS_LEVEL)
-		R_PrecacheLevel();
+		R_PrecacheLevel(true);
 #endif
 
 	// set the apprpriate drawer for the sky (tall or INT16)
@@ -304,7 +330,7 @@ void SCR_Recalc(void)
 
 #ifdef HWRENDER
 	// Shoot! The screen texture was flushed!
-	if ((rendermode == render_opengl) && (gamestate == GS_INTERMISSION))
+	if (VID_IsHardwareRenderer(rendermode) && gamestate == GS_INTERMISSION)
 		usebuffer = false;
 #endif
 }
@@ -339,7 +365,9 @@ void SCR_CheckDefaultMode(void)
 	else
 	{
 		CONS_Printf(M_GetText("Default resolution: %d x %d\n"), cv_scr_width.value, cv_scr_height.value);
+#ifndef __ANDROID__
 		CONS_Printf(M_GetText("Windowed resolution: %d x %d\n"), cv_scr_width_w.value, cv_scr_height_w.value);
+#endif
 		CONS_Printf(M_GetText("Default bit depth: %d bits\n"), cv_scr_depth.value);
 		if (cv_fullscreen.value)
 			setmodeneeded = VID_GetModeForSize(cv_scr_width.value, cv_scr_height.value) + 1; // see note above
@@ -358,6 +386,14 @@ void SCR_CheckDefaultMode(void)
 
 	if (cv_renderer.value != (signed)rendermode)
 	{
+#ifdef HAVE_NATIVE_VULKAN
+		if (chosenrendermode == render_vulkan)
+		{
+			CV_StealthSetValue(&cv_renderer, render_vulkan);
+			setrenderneeded = render_vulkan;
+		}
+		else
+#endif
 		if (chosenrendermode == render_none) // nothing set at command line
 			SCR_ChangeRenderer();
 		else
@@ -378,7 +414,10 @@ void SCR_SetDefaultMode(void)
 // Change fullscreen on/off according to cv_fullscreen
 void SCR_ChangeFullscreen(void)
 {
-#ifdef DIRECTFULLSCREEN
+#ifdef __ANDROID__
+	if (!cv_fullscreen.value)
+		CV_StealthSetValue(&cv_fullscreen, 1);
+#elif defined(DIRECTFULLSCREEN)
 	// allow_fullscreen is set by VID_PrepareModeList
 	// it is used to prevent switching to fullscreen during startup
 	if (!allow_fullscreen)
@@ -404,9 +443,16 @@ void SCR_ChangeFullscreen(void)
 
 void SCR_ChangeRenderer(void)
 {
-	if (chosenrendermode != render_none
-	|| (signed)rendermode == cv_renderer.value)
+	if (chosenrendermode != render_none)
+	{
+		CV_StealthSetValue(&cv_renderer, chosenrendermode);
 		return;
+	}
+	if ((signed)rendermode == cv_renderer.value)
+	{
+		setrenderneeded = 0;
+		return;
+	}
 
 #ifdef HWRENDER
 	// Check if OpenGL loaded successfully (or wasn't disabled) before switching to it.
@@ -417,6 +463,8 @@ void SCR_ChangeRenderer(void)
 			CONS_Alert(CONS_ERROR, "OpenGL rendering was disabled!\n");
 		else
 			CONS_Alert(CONS_ERROR, "OpenGL never loaded\n");
+		CV_StealthSetValue(&cv_renderer, rendermode);
+		setrenderneeded = 0;
 		return;
 	}
 
@@ -426,7 +474,7 @@ void SCR_ChangeRenderer(void)
 
 
 	if (rendermode == render_opengl && (vid.glstate == VID_GL_LIBRARY_LOADED)
-	&& !cv_glretaintextures.value)
+	&& cv_renderer.value != render_vulkan && !cv_glretaintextures.value)
 		HWR_ClearAllTextures();
 
 #endif

@@ -832,6 +832,7 @@ void D_RegisterClientCommands(void)
 	CV_RegisterVar(&cv_chatbacktint);
 	CV_RegisterVar(&cv_consolechat);
 	CV_RegisterVar(&cv_chatnotifications);
+	CV_RegisterVar(&cv_chatnamecolor);
 	CV_RegisterVar(&cv_crosshair);
 	CV_RegisterVar(&cv_crosshair2);
 	CV_RegisterVar(&cv_alwaysfreelook);
@@ -915,6 +916,8 @@ void D_RegisterClientCommands(void)
 	CV_RegisterVar(&cv_directionchar[1]);
 	CV_RegisterVar(&cv_autobrake);
 	CV_RegisterVar(&cv_autobrake2);
+	CV_RegisterVar(&cv_autojump);
+	CV_RegisterVar(&cv_autojump2);
 
 	// hi here's some new controls
 	CV_RegisterVar(&cv_cam_shiftfacing[0]);
@@ -935,16 +938,14 @@ void D_RegisterClientCommands(void)
 	CV_RegisterVar(&cv_cam_lockonboss[1]);
 
 	// s_sound.c
-	CV_RegisterVar(&cv_soundvolume);
+	S_RegisterVolumeControls();
 	CV_RegisterVar(&cv_closedcaptioning);
 	CV_RegisterVar(&cv_captionscale);
-	CV_RegisterVar(&cv_digmusicvolume);
-	CV_RegisterVar(&cv_midimusicvolume);
 	CV_RegisterVar(&cv_numChannels);
 
 	// screen.c
 	CV_RegisterVar(&cv_fullscreen);
-#if defined(HAVE_SDL) && !defined(__ANDROID__)
+#ifdef HAVE_SDL
 	CV_RegisterVar(&cv_fullscreenscale);
 #endif
 	CV_RegisterVar(&cv_renderer);

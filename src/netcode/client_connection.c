@@ -580,6 +580,56 @@ static void AbortConnection(void)
 	cl_mode = CL_ABORTED;
 }
 
+static boolean CL_ValidReconnectAddress(const char *address)
+{
+	return address && *address && strlen(address) < SERVER_ADDRESS_SIZE
+		&& address[strspn(address, "0123456789abcdefABCDEF.:%[]")] == '\0';
+}
+
+static void LastServer_OnChange(void);
+
+static consvar_t cv_lastserver = CVAR_INIT ("lastserver", "", CV_SAVE|CV_CALL,
+	NULL, LastServer_OnChange);
+
+static void LastServer_OnChange(void)
+{
+	if (*cv_lastserver.string && !CL_ValidReconnectAddress(cv_lastserver.string))
+		CV_StealthSet(&cv_lastserver, "");
+}
+
+void CL_RegisterReconnect(void)
+{
+	CV_RegisterVar(&cv_lastserver);
+}
+
+const char *CL_LastServer(void)
+{
+	return CL_ValidReconnectAddress(cv_lastserver.string) ? cv_lastserver.string : NULL;
+}
+
+void CL_CopyServerAddress(char address[SERVER_ADDRESS_SIZE])
+{
+	const char *current = client && netgame && servernode > 0 && servernode < MAXNETNODES
+		&& I_GetNodeAddress ? I_GetNodeAddress(servernode) : NULL;
+	strlcpy(address, CL_ValidReconnectAddress(current) ? current : "", SERVER_ADDRESS_SIZE);
+}
+
+boolean CL_QueueReconnect(const char *address)
+{
+	if (!CL_ValidReconnectAddress(address))
+		return false;
+	COM_BufAddText(va("connect \"%s\"\n", address));
+	return true;
+}
+
+static void CL_JoinTimedOut(const char *message)
+{
+	char address[SERVER_ADDRESS_SIZE];
+	CL_CopyServerAddress(address);
+	AbortConnection();
+	M_ServerRetryMessage(message, address);
+}
+
 static void BeginDownload(boolean direct)
 {
 	filedownload.current = 0;
@@ -1063,8 +1113,7 @@ static boolean CL_ServerConnectionTicker(const char *tmpsave, tic_t *oldtic, tic
 			if ((tic_t)(now - firstconnectattempttime) >= JOIN_QUERY_TIMEOUT)
 			{
 				CONS_Alert(CONS_WARNING, M_GetText("Server join timed out waiting for server information.\n"));
-				AbortConnection();
-				M_StartMessage(M_GetText("The server did not answer.\nIt may be offline, unreachable, or\nusing a different game version.\n\nPlease check the address and try again.\n"), NULL, MM_NOTHING);
+				CL_JoinTimedOut(M_GetText("The server did not answer.\nIt may be offline, unreachable, or\nusing a different game version."));
 				return false;
 			}
 			if (!CL_ServerConnectionSearchTicker(asksent))
@@ -1077,8 +1126,7 @@ static boolean CL_ServerConnectionTicker(const char *tmpsave, tic_t *oldtic, tic
 			else if ((tic_t)(now - cl_filelist_progress) >= JOIN_QUERY_TIMEOUT)
 			{
 				CONS_Alert(CONS_WARNING, M_GetText("Server join timed out receiving the add-on list after %d entries.\n"), fileneedednum);
-				AbortConnection();
-				M_StartMessage(M_GetText("The server stopped sending its add-on list.\n\nPlease try connecting again.\n"), NULL, MM_NOTHING);
+				CL_JoinTimedOut(M_GetText("The server stopped sending its add-on list."));
 				return false;
 			}
 			else if (fileneedednum != cl_lastcheckedfilecount || now >= *asksent)
@@ -1354,7 +1402,13 @@ void CL_ConnectToServer(void)
 	while (!(cl_mode == CL_CONNECTED && (client || (server && nodewaited <= pnumnodes))));
 
 	if (netgame)
+	{
+		char address[SERVER_ADDRESS_SIZE];
+		CL_CopyServerAddress(address);
+		if (*address)
+			CV_Set(&cv_lastserver, address);
 		F_StartWaitingPlayers();
+	}
 
 	DEBFILE(va("Synchronisation Finished\n"));
 

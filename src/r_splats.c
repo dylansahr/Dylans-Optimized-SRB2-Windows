@@ -11,6 +11,7 @@
 /// \brief Floor splats
 
 #include "r_draw.h"
+#include "v_video.h"
 #include "r_fps.h"
 #include "r_main.h"
 #include "r_splats.h"
@@ -20,121 +21,40 @@
 #include "w_wad.h"
 #include "z_zone.h"
 
-struct rastery_s *prastertab; // for ASM code
-
-static struct rastery_s rastertab[MAXVIDHEIGHT];
-static void prepare_rastertab(void);
-
-// ==========================================================================
-//                                                               FLOOR SPLATS
-// ==========================================================================
-
-static void R_RasterizeFloorSplat(floorsplat_t *pSplat, vector2_t *verts, vissprite_t *vis);
-
-static void rasterize_segment_tex(INT32 x1, INT32 y1, INT32 x2, INT32 y2, INT32 tv1, INT32 tv2, INT32 tc, INT32 dir)
+typedef struct
 {
+	INT32 first, last;
+} splatrow_t;
+
+static splatrow_t rastertab[MAXVIDHEIGHT];
+
+static void R_RasterizeFloorSplat(floorsplat_t *splat, const dvector3_t *verts,
+	INT32 count, vissprite_t *vis, UINT8 flips);
+
+static INT32 R_ClipFloorSplat(dvector3_t clipped[6], const dvector3_t verts[4])
+{
+	INT32 count = 0;
+	for (INT32 i = 0; i < 4; i++)
 	{
-		fixed_t xs, xe, count;
-		fixed_t dx0, dx1;
-
-		if (y1 == y2)
-			return;
-
-		if (y2 > y1)
+		const dvector3_t a = verts[i], b = verts[(i + 1) & 3];
+		const boolean a_visible = a.y >= 1.0, b_visible = b.y >= 1.0;
+		if (a_visible)
+			clipped[count++] = a;
+		if (a_visible != b_visible)
 		{
-			count = (y2-y1)+1;
-
-			dx0 = FixedDiv((x2-x1)<<FRACBITS, count<<FRACBITS);
-			dx1 = FixedDiv((tv2-tv1)<<FRACBITS, count<<FRACBITS);
-
-			xs = x1 << FRACBITS;
-			xe = tv1 << FRACBITS;
-			tc <<= FRACBITS;
-
-			if (dir == 0)
-			{
-				for (;;)
-				{
-					rastertab[y1].maxx = xs;
-					rastertab[y1].tx2 = xe;
-					rastertab[y1].ty2 = tc;
-
-					xs += dx0;
-					xe += dx1;
-					y1++;
-
-					if (count-- < 1) break;
-				}
-			}
-			else
-			{
-				for (;;)
-				{
-					rastertab[y1].maxx = xs;
-					rastertab[y1].tx2 = tc;
-					rastertab[y1].ty2 = xe;
-
-					xs += dx0;
-					xe += dx1;
-					y1++;
-
-					if (count-- < 1) break;
-				}
-			}
-		}
-		else
-		{
-			count = (y1-y2)+1;
-
-			dx0 = FixedDiv((x1-x2)<<FRACBITS, count<<FRACBITS);
-			dx1 = FixedDiv((tv1-tv2)<<FRACBITS, count<<FRACBITS);
-
-			xs = x2 << FRACBITS;
-			xe = tv2 << FRACBITS;
-			tc <<= FRACBITS;
-
-			if (dir == 0)
-			{
-				for (;;)
-				{
-					rastertab[y2].minx = xs;
-					rastertab[y2].tx1 = xe;
-					rastertab[y2].ty1 = tc;
-
-					xs += dx0;
-					xe += dx1;
-					y2++;
-
-					if (count-- < 1) break;
-				}
-			}
-			else
-			{
-				for (;;)
-				{
-					rastertab[y2].minx = xs;
-					rastertab[y2].tx1 = tc;
-					rastertab[y2].ty1 = xe;
-
-					xs += dx0;
-					xe += dx1;
-					y2++;
-
-					if (count-- < 1) break;
-				}
-			}
+			const double t = (1.0 - a.y) / (b.y - a.y);
+			clipped[count++] = (dvector3_t){a.x + t * (b.x - a.x), 1.0, a.z + t * (b.z - a.z)};
 		}
 	}
+	return count;
 }
 
 void R_DrawFloorSplat(vissprite_t *spr)
 {
 	floorsplat_t splat;
 	mobj_t *mobj = spr->mobj;
-	fixed_t tr_x, tr_y, rot_x, rot_y, rot_z;
-
-	vector3_t *v3d;
-	vector2_t v2d[4];
+	fixed_t tr_x, tr_y, rot_z;
+	dvector3_t camera[4], screen[6];
 	vector2_t rotated[4];
 
 	fixed_t x, y;
@@ -174,7 +94,7 @@ void R_DrawFloorSplat(vissprite_t *spr)
 		splat.scale = FixedMul(splat.scale, ((skin_t *)mobj->skin)->highresscale);
 
 	if (spr->rotateflags & SRF_3D || renderflags & RF_NOSPLATBILLBOARD)
-		splatangle = mobj->angle;
+		splatangle = spr->centerangle;
 	else
 		splatangle = spr->viewpoint.angle;
 
@@ -198,8 +118,8 @@ void R_DrawFloorSplat(vissprite_t *spr)
 	xoffset = FixedMul(leftoffset, splat.xscale);
 	yoffset = FixedMul(topoffset, splat.yscale);
 
-	x = mobj->x;
-	y = mobj->y;
+	x = spr->gx;
+	y = spr->gy;
 	w = (splat.width * splat.xscale);
 	h = (splat.height * splat.yscale);
 
@@ -252,8 +172,8 @@ void R_DrawFloorSplat(vissprite_t *spr)
 	// Translate
 	for (i = 0; i < 4; i++)
 	{
-		tr_x = rotated[i].x + mobj->x;
-		tr_y = rotated[i].y + mobj->y;
+		tr_x = rotated[i].x + x;
+		tr_y = rotated[i].y + y;
 
 		if (splat.slope)
 		{
@@ -271,99 +191,66 @@ void R_DrawFloorSplat(vissprite_t *spr)
 	ca = FINECOSINE(angle);
 	sa = FINESINE(angle);
 
-	// Project
+	// Floor effects can extend in front of the camera even when an edge is behind it.
 	for (i = 0; i < 4; i++)
 	{
-		v3d = &splat.verts[i];
-
-		// transform the origin point
-		tr_x = v3d->x - spr->viewpoint.x;
-		tr_y = v3d->y - spr->viewpoint.y;
-
-		// rotation around vertical y axis
-		rot_x = FixedMul(tr_x - (mobj->x - x), sa) - FixedMul(tr_y - (mobj->y - y), ca);
-		rot_y = FixedMul(tr_x - (mobj->x - x), ca) + FixedMul(tr_y - (mobj->y - y), sa);
-		rot_z = v3d->z - spr->viewpoint.z;
-
-		if (rot_y < FRACUNIT)
-			return;
-
-		// note: y from view above of map, is distance far away
-		xscale = FixedDiv(projection, rot_y);
-		yscale = -FixedDiv(projectiony, rot_y);
-
-		// projection
-		v2d[i].x = (centerxfrac + FixedMul(rot_x, xscale))>>FRACBITS;
-		v2d[i].y = (centeryfrac + FixedMul(rot_z, yscale))>>FRACBITS;
+		const double dx = ((double)splat.verts[i].x - spr->viewpoint.x) / FRACUNIT;
+		const double dy = ((double)splat.verts[i].y - spr->viewpoint.y) / FRACUNIT;
+		camera[i].x = (dx * sa - dy * ca) / FRACUNIT;
+		camera[i].y = (dx * ca + dy * sa) / FRACUNIT;
+		camera[i].z = ((double)splat.verts[i].z - spr->viewpoint.z) / FRACUNIT;
 	}
+	const INT32 count = R_ClipFloorSplat(screen, camera);
+	if (count < 3)
+		return;
 
-	R_RasterizeFloorSplat(&splat, v2d, spr);
+	for (i = 0; i < count; i++)
+	{
+		screen[i].x = ((double)centerxfrac + projection * screen[i].x / screen[i].y) / FRACUNIT;
+		screen[i].y = ((double)centeryfrac - projectiony * screen[i].z / screen[i].y) / FRACUNIT;
+	}
+	R_RasterizeFloorSplat(&splat, screen, count, spr, flipflags);
 }
 
-// --------------------------------------------------------------------------
-// Rasterize the four edges of a floor splat polygon,
-// fill the polygon with linear interpolation, call span drawer for each
-// scan line
-// --------------------------------------------------------------------------
-static void R_RasterizeFloorSplat(floorsplat_t *pSplat, vector2_t *verts, vissprite_t *vis)
+// The edges give each scanline its coverage. The existing span drawers map textures in world space.
+static void R_RasterizeFloorSplat(floorsplat_t *pSplat, const dvector3_t *verts,
+	INT32 count, vissprite_t *vis, UINT8 flips)
 {
-	// rasterizing
-	INT32 miny = viewheight + 1, maxy = 0;
-	INT32 y, x1, ry1, x2, y2, i;
-	fixed_t offsetx = 0, offsety = 0;
-	fixed_t planeheight = 0;
-	fixed_t step;
+	INT32 miny = viewheight, maxy = -1;
+	fixed_t offsetx = 0, offsety = 0, planeheight = 0;
+	for (INT32 i = 0; i < count; i++)
+	{
+		miny = min(miny, (INT32)max(0, min(viewheight, ceil(verts[i].y - 0.5))));
+		maxy = max(maxy, (INT32)min(viewheight - 1, max(-1, ceil(verts[i].y - 0.5) - 1)));
+	}
+	if (miny > maxy)
+		return;
+	for (INT32 y = miny; y <= maxy; y++)
+		rastertab[y] = (splatrow_t){viewwidth, -1};
 
+	for (INT32 i = 0; i < count; i++)
+	{
+		dvector3_t a = verts[i], b = verts[(i + 1) % count];
+		if (a.y > b.y)
+		{
+			const dvector3_t temp = a;
+			a = b;
+			b = temp;
+		}
+		if (a.y == b.y)
+			continue;
+		const INT32 start = (INT32)max(miny, min(viewheight, ceil(a.y - 0.5)));
+		const INT32 stop = (INT32)min(maxy + 1, max(0, ceil(b.y - 0.5)));
+		const double step = (b.x - a.x) / (b.y - a.y);
+		double x = a.x + (start + 0.5 - a.y) * step;
+		for (INT32 y = start; y < stop; y++, x += step)
+		{
+			const INT32 edge = (INT32)max(0, min(viewwidth, ceil(x - 0.5)));
+			rastertab[y].first = min(rastertab[y].first, edge);
+			rastertab[y].last = max(rastertab[y].last, edge - 1);
+		}
+	}
 	int spanfunctype;
-
-#define RASTERPARAMS(vnum1, vnum2, tv1, tv2, tc, dir) \
-    x1 = verts[vnum1].x; \
-    ry1 = verts[vnum1].y; \
-    x2 = verts[vnum2].x; \
-    y2 = verts[vnum2].y; \
-    if (y2 > ry1) \
-        step = FixedDiv(x2-x1, y2-ry1+1); \
-    else if (y2 == ry1) \
-        step = 0; \
-    else \
-        step = FixedDiv(x2-x1, ry1-y2+1); \
-    if (ry1 < 0) { \
-        if (step) { \
-            x1 <<= FRACBITS; \
-            x1 += (-ry1)*step; \
-            x1 >>= FRACBITS; \
-        } \
-        ry1 = 0; \
-    } \
-    if (ry1 >= vid.height) { \
-        if (step) { \
-            x1 <<= FRACBITS; \
-            x1 -= (vid.height-1-ry1)*step; \
-            x1 >>= FRACBITS; \
-        } \
-        ry1 = vid.height - 1; \
-    } \
-    if (y2 < 0) { \
-        if (step) { \
-            x2 <<= FRACBITS; \
-            x2 -= (-y2)*step; \
-            x2 >>= FRACBITS; \
-        } \
-        y2 = 0; \
-    } \
-    if (y2 >= vid.height) { \
-        if (step) { \
-            x2 <<= FRACBITS; \
-            x2 += (vid.height-1-y2)*step; \
-            x2 >>= FRACBITS; \
-        } \
-        y2 = vid.height - 1; \
-    } \
-    rasterize_segment_tex(x1, ry1, x2, y2, tv1, tv2, tc, dir); \
-    if (ry1 < miny) \
-        miny = ry1; \
-    if (ry1 > maxy) \
-        maxy = ry1;
 
 	ds_source = (UINT8 *)pSplat->pic;
 	ds_flatwidth = pSplat->width;
@@ -469,69 +356,20 @@ static void R_RasterizeFloorSplat(floorsplat_t *pSplat, vector2_t *verts, visspr
 	else
 		spanfunc = spanfuncs_npo2[spanfunctype];
 
-	prepare_rastertab();
+	const RGBA_t *rgba = NULL;
+#ifdef HWRENDER
+	if (V_SoftwareWorldTrueColor())
+		rgba = vis->patch->hardware_pixels;
+#endif
 
-	// do segment a -> top of texture
-	RASTERPARAMS(3,2,0,pSplat->width-1,0,0);
-	// do segment b -> right side of texture
-	RASTERPARAMS(2,1,0,pSplat->width-1,pSplat->height-1,0);
-	// do segment c -> bottom of texture
-	RASTERPARAMS(1,0,pSplat->width-1,0,pSplat->height-1,0);
-	// do segment d -> left side of texture
-	RASTERPARAMS(0,3,pSplat->width-1,0,0,1);
-
-	if (maxy >= vid.height)
-		maxy = vid.height-1;
-
-	for (y = miny; y <= maxy; y++)
+	for (INT32 y = miny; y <= maxy; y++)
 	{
-		boolean cliptab[MAXVIDWIDTH+1];
-
-		x1 = rastertab[y].minx>>FRACBITS;
-		x2 = rastertab[y].maxx>>FRACBITS;
-
-		if (x1 > x2)
-		{
-			INT32 swap = x1;
-			x1 = x2;
-			x2 = swap;
-		}
-
-		if (x1 == INT16_MIN || x2 == INT16_MAX)
-			continue;
-
-		if (x1 < 0)
-			x1 = 0;
-		if (x2 >= viewwidth)
-			x2 = viewwidth - 1;
-
-		if (x1 >= viewwidth || x2 < 0)
-			continue;
-
-		for (i = x1; i <= x2; i++)
-			cliptab[i] = (y >= mfloorclip[i] || y <= mceilingclip[i]);
-
-		// clip left
-		while (cliptab[x1])
-		{
+		INT32 x1 = rastertab[y].first, x2 = rastertab[y].last;
+		while (x1 <= x2 && (y >= mfloorclip[x1] || y <= mceilingclip[x1]))
 			x1++;
-			if (x1 >= viewwidth)
-				break;
-		}
-
-		// clip right
-		i = x2;
-
-		while (i > x1)
-		{
-			if (cliptab[i])
-				x2 = i-1;
-			i--;
-			if (i < 0)
-				break;
-		}
-
-		if (x2 < x1)
+		while (x2 >= x1 && (y >= mfloorclip[x2] || y <= mceilingclip[x2]))
+			x2--;
+		if (x1 > x2)
 			continue;
 
 		if (!ds_solidcolor && !pSplat->slope)
@@ -566,20 +404,8 @@ static void R_RasterizeFloorSplat(floorsplat_t *pSplat, vector2_t *verts, visspr
 		ds_y = y;
 		ds_x1 = x1;
 		ds_x2 = x2;
-		spanfunc();
+		if (!R_DrawWorldPlane(rgba, spanfunctype, pSplat->slope != NULL, true, flips))
+			spanfunc();
 
-		rastertab[y].minx = INT32_MAX;
-		rastertab[y].maxx = INT32_MIN;
-	}
-}
-
-static void prepare_rastertab(void)
-{
-	INT32 i;
-	prastertab = rastertab;
-	for (i = 0; i < vid.height; i++)
-	{
-		rastertab[i].minx = INT32_MAX;
-		rastertab[i].maxx = INT32_MIN;
 	}
 }

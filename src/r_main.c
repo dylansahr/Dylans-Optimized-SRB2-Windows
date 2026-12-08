@@ -92,6 +92,8 @@ INT32 viewangletox[FINEANGLES/2];
 // from clipangle to -clipangle.
 angle_t xtoviewangle[MAXVIDWIDTH+1];
 angle_t textureviewangle[MAXVIDWIDTH+1];
+angle_t skycolumnangle[MAXVIDWIDTH];
+INT64 skycolumnstep[MAXVIDWIDTH];
 
 lighttable_t *scalelight[LIGHTLEVELS][MAXLIGHTSCALE];
 lighttable_t *scalelightfixed[MAXLIGHTSCALE];
@@ -139,9 +141,11 @@ static CV_PossibleValue_t maxportals_cons_t[] = {
 static CV_PossibleValue_t homremoval_cons_t[] = {{0, "No"}, {1, "Yes"}, {2, "Flash"}, {0, NULL}};
 static void MSAA_OnChange(void);
 
-static void R_SetFov(fixed_t playerfov);
+static fixed_t R_GetFovTangent(fixed_t playerfov);
+static void R_SetViewProjection(fixed_t tangent, boolean shearing);
 
 static void Fov_OnChange(void);
+static void R_SoftwareLightingChanged(void);
 static void ScreenShake_OnChange(void);
 static void ChaseCam_OnChange(void);
 static void ChaseCam2_OnChange(void);
@@ -164,6 +168,25 @@ consvar_t cv_showhud = CVAR_INIT ("showhud", "Yes", CV_CALL|CV_ALLOWLUA,  CV_Yes
 consvar_t cv_translucenthud = CVAR_INIT ("translucenthud", "10", CV_SAVE, translucenthud_cons_t, NULL);
 
 consvar_t cv_translucency = CVAR_INIT ("translucency", "On", CV_SAVE, CV_OnOff, NULL);
+consvar_t cv_swshearing = CVAR_INIT ("sw_shearing", "On", CV_SAVE, CV_OnOff, NULL);
+#ifdef HWRENDER
+consvar_t cv_swmodels = CVAR_INIT ("sw_models", "Off", CV_SAVE, CV_OnOff, NULL);
+#endif
+consvar_t cv_swwatereffects = CVAR_INIT ("swwatereffects", "On", CV_SAVE, CV_OnOff, NULL);
+consvar_t cv_titlewaterreflections = CVAR_INIT ("titlewaterreflections", "On", CV_SAVE, CV_OnOff, NULL);
+static CV_PossibleValue_t software_filter_cons_t[] = {
+	{SW_FILTER_CRISP, "Crisp"}, {SW_FILTER_SHARP, "Sharp"}, {SW_FILTER_SMOOTH, "Smooth"}, {0, NULL}};
+static CV_PossibleValue_t software_anisotropic_cons_t[] = {
+	{0, "Off"}, {2, "2x"}, {4, "4x"}, {0, NULL}};
+consvar_t cv_swtexturefilter = CVAR_INIT ("swtexturefilter", "Crisp", CV_SAVE, software_filter_cons_t, NULL);
+consvar_t cv_swspritefilter = CVAR_INIT ("swspritefilter", "Crisp", CV_SAVE, software_filter_cons_t, NULL);
+consvar_t cv_swanisotropic = CVAR_INIT ("swanisotropic", "Off", CV_SAVE, software_anisotropic_cons_t, NULL);
+consvar_t cv_swsmoothfades = CVAR_INIT ("sw_smoothfades", "On", CV_SAVE, CV_OnOff, NULL);
+consvar_t cv_swantialiasing = CVAR_INIT ("sw_antialiasing", "Off", CV_SAVE, CV_OnOff, NULL);
+consvar_t cv_swmaplighting = CVAR_INIT ("swmaplighting", "On", CV_SAVE|CV_CALL|CV_NOINIT, CV_OnOff, R_SoftwareLightingChanged);
+static CV_PossibleValue_t software_look_cons_t[] = {{0, "Classic"}, {1, "OpenGL-style"}, {0, NULL}};
+consvar_t cv_swlook = CVAR_INIT ("swlook", "Classic", CV_SAVE|CV_CALL|CV_NOINIT,
+	software_look_cons_t, R_SoftwareLightingChanged);
 consvar_t cv_drawdist = CVAR_INIT ("drawdist", "Infinite", CV_SAVE, drawdist_cons_t, NULL);
 consvar_t cv_drawdist_nights = CVAR_INIT ("drawdist_nights", "2048", CV_SAVE, drawdist_cons_t, NULL);
 consvar_t cv_drawdist_precip = CVAR_INIT ("drawdist_precip", "1024", CV_SAVE, drawdist_precip_cons_t, NULL);
@@ -194,7 +217,7 @@ angle_t R_GetViewRollAngle(const player_t *player)
 static void MSAA_OnChange(void)
 {
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 		HWR_SetMultisample(cv_glmsaa.value != 0);
 #endif
 }
@@ -540,6 +563,7 @@ static void R_InitTextureMapping(void)
 		FINETANGENT(FINEANGLES/4+FIELDOFVIEW/2));
 
 	focallengthf = FIXED_TO_FLOAT(focallength);
+	const double skyscale32 = (BASEVIDWIDTH / 2.0) * FRACUNIT / projectiony * 4294967296.0;
 
 	for (i = 0; i < FINEANGLES/2; i++)
 	{
@@ -564,17 +588,24 @@ static void R_InitTextureMapping(void)
 
 
 
-	for (x = 0; x <= viewwidth;x++)
+	i = 0;
+	for (x = viewwidth; x >= 0; x--)
 	{
-		i = 0;
 		while (viewangletox[i] > x)
 			i++;
 		xtoviewangle[x] = (i<<ANGLETOFINESHIFT) - ANGLE_90;
 
 
 
-		textureviewangle[x] = (angle_t)(INT64)(atan(((double)centerx-x)
-			/ focallengthf) * ((double)ANGLE_180/M_PI));
+		const double ray = ((double)centerx - x) / focallengthf;
+		textureviewangle[x] = (angle_t)(INT64)(atan(ray) * ((double)ANGLE_180 / M_PI));
+
+		if (x < viewwidth)
+		{
+			const double sky_ray = ((double)centerx - (x + 0.5)) / focallengthf;
+			skycolumnangle[x] = (angle_t)(INT64)(atan(sky_ray) * ((double)ANGLE_180 / M_PI));
+			skycolumnstep[x] = 1 + (INT64)(skyscale32 / sqrt(1.0 + sky_ray * sky_ray));
+		}
 	}
 
 	// Take out the fencepost cases from viewangletox.
@@ -599,36 +630,52 @@ static void R_InitTextureMapping(void)
 //
 #define DISTMAP 2
 
+static INT32 R_SectorShadeLevel(INT32 light)
+{
+	// Map each sector's light level onto the palette without distance falloff.
+	return (LIGHTLEVELS - 1 - light) * (NUMCOLORMAPS - 1) / (LIGHTLEVELS - 1);
+}
+
+static INT32 R_SoftwareLightRow(INT32 light, INT32 distance_offset)
+{
+	const INT32 sector_shade = R_SectorShadeLevel(light);
+	if (!cv_swmaplighting.value)
+		return sector_shade;
+
+	const INT32 base = cv_swlook.value ? sector_shade
+		: ((LIGHTLEVELS - 1 - light) * 2) * NUMCOLORMAPS / LIGHTLEVELS;
+	return min(NUMCOLORMAPS - 1, max(0, base - distance_offset));
+}
+
 static inline void R_InitLightTables(void)
 {
 	INT32 i;
 	INT32 j;
 	INT32 level;
-	INT32 startmapl;
 	INT32 scale;
 
 	// Calculate the light levels to use
 	//  for each level / distance combination.
 	for (i = 0; i < LIGHTLEVELS; i++)
 	{
-		startmapl = ((LIGHTLEVELS-1-i)*2)*NUMCOLORMAPS/LIGHTLEVELS;
 		for (j = 0; j < MAXLIGHTZ; j++)
 		{
 			//added : 02-02-98 : use BASEVIDWIDTH, vid.width is not set already,
 			// and it seems it needs to be calculated only once.
 			scale = FixedDiv((BASEVIDWIDTH/2*FRACUNIT), (j+1)<<LIGHTZSHIFT);
 			scale >>= LIGHTSCALESHIFT;
-			level = startmapl - scale/DISTMAP;
-
-			if (level < 0)
-				level = 0;
-
-			if (level >= NUMCOLORMAPS)
-				level = NUMCOLORMAPS-1;
+			level = R_SoftwareLightRow(i, scale/DISTMAP);
 
 			zlight[i][j] = colormaps + level*256;
 		}
 	}
+}
+
+static void R_SoftwareLightingChanged(void)
+{
+	if (colormaps)
+		R_InitLightTables();
+	R_SetViewSize();
 }
 
 //#define WOUGHMP_WOUGHMP // I got a fish-eye lens - I'll make a rap video with a couple of friends
@@ -663,6 +710,32 @@ static struct {
 
 	false
 };
+
+static struct
+{
+	UINT8 *pixels;
+	size_t capacity;
+	double output_focal, cosine, sine;
+	boolean active;
+} software_perspective;
+
+static boolean software_shear_tables;
+static fixed_t software_view_slopes[MAXVIDHEIGHT + 1];
+
+static RGBA_t *R_SoftwareWarpColors(size_t pixels)
+{
+	static RGBA_t *buffer;
+	static size_t capacity;
+	if (pixels > capacity)
+	{
+		RGBA_t *expanded = realloc(buffer, pixels * sizeof *expanded);
+		if (!expanded)
+			return NULL;
+		buffer = expanded;
+		capacity = pixels;
+	}
+	return buffer;
+}
 
 void R_CheckViewMorph(void)
 {
@@ -716,10 +789,15 @@ void R_CheckViewMorph(void)
 
 	if (viewmorph.scrmapsize != vid.width*vid.height)
 	{
-		if (viewmorph.scrmap)
-			free(viewmorph.scrmap);
-		viewmorph.scrmap = malloc(vid.width*vid.height * sizeof(INT32));
-		viewmorph.scrmapsize = vid.width*vid.height;
+		const size_t count = (size_t)vid.width * vid.height;
+		INT32 *map = realloc(viewmorph.scrmap, count * sizeof *map);
+		if (!map)
+		{
+			viewmorph.use = false;
+			return;
+		}
+		viewmorph.scrmap = map;
+		viewmorph.scrmapsize = count;
 	}
 
 	temp = FINECOSINE(rollangle);
@@ -793,8 +871,8 @@ void R_CheckViewMorph(void)
 	for (vx = 0; vx < vid.width; vx++)
 	{
 		INT16 xa, ya, xb, yb;
-		xa = x2+halfwidth;
-		ya = y2+halfheight-1;
+		xa = max(0, min(vid.width - 1, (INT32)(x2 + halfwidth)));
+		ya = max(0, min(vid.height - 1, (INT32)(y2 + halfheight - 1)));
 		xb = vid.width-1-xa;
 		yb = vid.height-1-ya;
 
@@ -810,8 +888,8 @@ void R_CheckViewMorph(void)
 	for (vy = 0; vy < vid.height; vy++)
 	{
 		INT16 xa, ya, xb, yb;
-		xa = x2+halfwidth;
-		ya = y2+halfheight;
+		xa = max(0, min(vid.width - 1, (INT32)(x2 + halfwidth)));
+		ya = max(0, min(vid.height - 1, (INT32)(y2 + halfheight)));
 		xb = vid.width-1-xa;
 		yb = vid.height-1-ya;
 
@@ -857,7 +935,7 @@ void R_CheckViewMorph(void)
 	x1 += halfwidth;
 	y1 += halfheight;
 
-	for (vy = 0; vy < halfheight; vy++)
+	for (vy = 0; vy < (vid.height + 1) / 2; vy++)
 	{
 		x2 = x1;
 		y2 = y1;
@@ -866,8 +944,8 @@ void R_CheckViewMorph(void)
 
 		for (vx = 0; vx < vid.width; vx++)
 		{
-			usedx = x2;
-			usedy = y2;
+			usedx = max(0, min(vid.width - 1, (INT32)x2));
+			usedy = max(0, min(vid.height - 1, (INT32)y2));
 
 			usedpos = usedx + usedy*vid.width;
 
@@ -921,8 +999,28 @@ void R_ApplyViewMorph(void)
 		}
 	}
 	else
-		for (p = 0; p < end; p++)
-			tmpscr[p] = srcscr[viewmorph.scrmap[p]];
+	{
+		RGBA_t *colors = V_SoftwareColorsAt(srcscr, false);
+		RGBA_t *warped = colors ? R_SoftwareWarpColors((size_t)end) : NULL;
+		if (warped)
+		{
+			// The software RGB layer and paletted coverage share the same camera.
+			for (p = 0; p < end; p++)
+			{
+				const INT32 from = viewmorph.scrmap[p];
+				tmpscr[p] = srcscr[from];
+				warped[p] = colors[from];
+			}
+			memcpy(colors, warped, (size_t)end * sizeof *colors);
+		}
+		else
+		{
+			for (p = 0; p < end; p++)
+				tmpscr[p] = srcscr[viewmorph.scrmap[p]];
+			if (colors)
+				V_ExchangeSoftwareColors(NULL);
+		}
+	}
 
 	VID_BlitLinearScreen(tmpscr, screens[0],
 			vid.width*vid.bpp, vid.height, vid.width*vid.bpp, vid.width);
@@ -950,8 +1048,6 @@ void R_ExecuteSetViewSize(void)
 	INT32 i;
 	INT32 j;
 	INT32 level;
-	INT32 startmapl;
-
 	setsizeneeded = false;
 
 	if (rendermode == render_none)
@@ -973,7 +1069,7 @@ void R_ExecuteSetViewSize(void)
 	centerxfrac = centerx<<FRACBITS;
 	centeryfrac = centery<<FRACBITS;
 
-	R_SetFov(cv_fov.value);
+	R_SetViewProjection(R_GetFovTangent(cv_fov.value), true);
 
 	R_InitViewBuffer(scaledviewwidth, viewheight);
 
@@ -986,16 +1082,9 @@ void R_ExecuteSetViewSize(void)
 	// Calculate the light levels to use for each level/scale combination.
 	for (i = 0; i< LIGHTLEVELS; i++)
 	{
-		startmapl = ((LIGHTLEVELS - 1 - i)*2)*NUMCOLORMAPS/LIGHTLEVELS;
 		for (j = 0; j < MAXLIGHTSCALE; j++)
 		{
-			level = startmapl - j*vid.width/(viewwidth)/DISTMAP;
-
-			if (level < 0)
-				level = 0;
-
-			if (level >= NUMCOLORMAPS)
-				level = NUMCOLORMAPS - 1;
+			level = R_SoftwareLightRow(i, j*vid.width/viewwidth/DISTMAP);
 
 			scalelight[i][j] = colormaps + level*256;
 		}
@@ -1016,28 +1105,160 @@ fixed_t R_GetPlayerFov(player_t *player)
 	return max(MINFOV*FRACUNIT, min(fov, MAXFOV*FRACUNIT));
 }
 
-static void R_SetFov(fixed_t playerfov)
+static fixed_t R_GetFovTangent(fixed_t playerfov)
 {
-	angle_t fov = FixedAngle(playerfov/2) + ANGLE_90;
-	fovtan = FixedMul(FINETANGENT(fov >> ANGLETOFINESHIFT), viewmorph.zoomneeded);
-	if (splitscreen == 1) // Splitscreen FOV should be adjusted to maintain expected vertical view
-		fovtan = 17*fovtan/10;
+	const angle_t fov = FixedAngle(playerfov/2) + ANGLE_90;
+	const fixed_t tangent = FixedMul(FINETANGENT(fov >> ANGLETOFINESHIFT), viewmorph.zoomneeded);
+	// Split-screen uses a wider field of view to account for the shorter viewport.
+	return splitscreen == 1 ? 17*tangent/10 : tangent;
+}
 
-	// this is only used for planes rendering in software mode
-	INT32 j = viewheight*16;
-	for (INT32 i = 0; i < j; i++)
+static void R_SetViewProjectionAxes(fixed_t tangent, fixed_t vertical, boolean shearing)
+{
+	fovtan = tangent;
+	software_shear_tables = shearing;
+	if (shearing)
 	{
-		fixed_t dy = (i - viewheight*8)<<FRACBITS;
-		dy = FixedMul(abs(dy), fovtan);
-		yslopetab[i] = FixedDiv(centerx*FRACUNIT, dy);
+		for (INT32 i = 0; i < viewheight*16; i++)
+		{
+			const fixed_t dy = FixedMul(abs(i - viewheight*8) * FRACUNIT, fovtan);
+			yslopetab[i] = FixedDiv(centerxfrac, dy);
+		}
+	}
+	projection = FixedDiv(centerxfrac, fovtan);
+	projectiony = vertical ? vertical : projection;
+	R_InitTextureMapping();
+	R_SetSkyScale();
+}
+
+static void R_SetViewProjection(fixed_t tangent, boolean shearing)
+{
+	R_SetViewProjectionAxes(tangent, 0, shearing);
+}
+
+// Leave a margin before any source ray points behind the column renderer.
+static const double software_perspective_limit = 0.70;
+
+static boolean R_PrepareSoftwarePerspective(fixed_t tangent, fixed_t pitch)
+{
+	const double focal = (double)centerxfrac / tangent;
+	const double top = (viewheight / 2) / focal;
+	const double bottom = (viewheight / 2 - viewheight) / focal;
+	// The column renderer can only draw rays in front of its horizontal view.
+	// Limit the whole camera pitch so every ray is covered at a usable scale.
+	const double limit = software_perspective_limit / max(top, -bottom);
+	const double slope = max(-limit, min((double)pitch / FRACUNIT, limit));
+	const double cosine = 1.0 / sqrt(1.0 + slope * slope);
+	const double sine = cosine * slope;
+	const double top_depth = cosine - sine * top;
+	const double bottom_depth = cosine - sine * bottom;
+	const double high = (sine + cosine * top) / top_depth;
+	const double low = (sine + cosine * bottom) / bottom_depth;
+
+	// Fit the rotated view inside the source buffer in both dimensions.
+	const double source_focal = min(focal * min(top_depth, bottom_depth), viewheight / (high - low));
+	const double tangent_required = ceil(centerxfrac / source_focal);
+	if (tangent_required < 1 || tangent_required > INT32_MAX)
+		return false;
+	// Keep tiny changes in pitch from rebuilding the projection and resampling
+	// the whole scene at a slightly different scale each frame.
+	const INT64 quantum = max(1, tangent / 256);
+	const INT64 rounded = ((INT64)tangent_required + quantum - 1) / quantum * quantum;
+	const fixed_t source_tangent = (fixed_t)min(rounded, INT32_MAX);
+	const size_t pixels = (size_t)viewwidth * viewheight;
+
+	if (software_perspective.capacity < pixels)
+	{
+		UINT8 *buffer = realloc(software_perspective.pixels, pixels);
+		if (!buffer)
+			return false;
+		software_perspective.pixels = buffer;
+		software_perspective.capacity = pixels;
 	}
 
-	projection = projectiony = FixedDiv(centerxfrac, fovtan);
+	if (fovtan != source_tangent || software_shear_tables)
+		R_SetViewProjection(source_tangent, false);
 
-	R_InitTextureMapping();
+	centeryfrac = (fixed_t)lround(viewheight * (FRACUNIT / 2.0) + projectiony * (low + high) * 0.5);
+	software_perspective.output_focal = focal;
+	software_perspective.cosine = cosine;
+	software_perspective.sine = sine;
+	return true;
+}
 
-	// setup sky scaling
-	R_SetSkyScale();
+void R_SetupSoftwareView(player_t *player, fixed_t pitch)
+{
+	const fixed_t tangent = R_GetFovTangent(player ? R_GetPlayerFov(player) : cv_fov.value);
+	software_perspective.active = !cv_swshearing.value && aimingangle != 0
+		&& R_PrepareSoftwarePerspective(tangent, pitch);
+	if (!software_perspective.active)
+	{
+		if (fovtan != tangent || !software_shear_tables)
+			R_SetViewProjection(tangent, true);
+		centeryfrac += FixedMul(FixedDiv(pitch * (BASEVIDWIDTH / 2), fovtan),
+			FixedDiv(viewwidth << FRACBITS, BASEVIDWIDTH << FRACBITS));
+	}
+
+	centery = FixedInt(FixedRound(centeryfrac));
+	const INT32 offset = viewheight * 8 - centery;
+	if (!software_perspective.active && !(centeryfrac & (FRACUNIT - 1))
+		&& offset >= 0 && offset <= viewheight * 15)
+		yslope = &yslopetab[offset];
+	else
+	{
+		for (INT32 y = 0; y <= viewheight; ++y)
+			software_view_slopes[y] = FixedDiv(projectiony, abs(centeryfrac - y * FRACUNIT));
+		yslope = software_view_slopes;
+	}
+}
+
+static void R_ApplySoftwarePerspective(void)
+{
+	if (!software_perspective.active)
+		return;
+
+	const double focal = software_perspective.output_focal;
+	const double cosine = software_perspective.cosine;
+	const double sine = software_perspective.sine;
+	const double source_y = (double)centeryfrac / FRACUNIT;
+	const double source_focal = (double)projection / FRACUNIT;
+	UINT8 *pixels = software_perspective.pixels;
+	RGBA_t *colors = V_SoftwareColorsAt(topleft, false);
+	RGBA_t *perspective_rgba = colors ? R_SoftwareWarpColors((size_t)viewwidth * viewheight) : NULL;
+
+	// Perspective changes the scale across rows. A row itself is sampled at a constant step.
+	for (INT32 y = 0; y < viewheight; ++y)
+	{
+		const double ray = (viewheight / 2 - (y + 0.5)) / focal;
+		const double depth = cosine - sine * ray;
+		const double height = (sine + cosine * ray) / depth;
+		const INT32 sy = max(0, min(viewheight - 1, (INT32)(source_y - source_focal * height)));
+		const double scale = min(1.0, source_focal / (focal * depth));
+		const fixed_t step = (fixed_t)(scale * FRACUNIT);
+		fixed_t x = (fixed_t)((centerx + (0.5 - centerx) * scale) * FRACUNIT);
+		const UINT8 *row = topleft + (size_t)sy * vid.width;
+		UINT8 *dest = pixels + (size_t)y * viewwidth;
+		if (perspective_rgba)
+		{
+			const RGBA_t *src = colors + (size_t)sy * vid.width;
+			RGBA_t *out = perspective_rgba + (size_t)y * viewwidth;
+			for (INT32 column = 0; column < viewwidth; ++column, x += step)
+			{
+				dest[column] = row[x >> FRACBITS];
+				out[column] = src[x >> FRACBITS];
+			}
+		}
+		else
+			for (INT32 column = 0; column < viewwidth; ++column, x += step)
+				dest[column] = row[x >> FRACBITS];
+	}
+	VID_BlitLinearScreen(pixels, topleft, viewwidth, viewheight, viewwidth, vid.width);
+	if (colors)
+		for (INT32 y = 0; y < viewheight; y++)
+			if (perspective_rgba)
+				memcpy(colors + (size_t)y * vid.width, perspective_rgba + (size_t)y * viewwidth, viewwidth * sizeof *colors);
+			else
+				memset(colors + (size_t)y * vid.width, 0, viewwidth * sizeof *colors);
 }
 
 //
@@ -1473,8 +1694,7 @@ static void R_PortalFrame(portal_t *portal)
 	viewz = portal->viewz;
 
 	viewangle = portal->viewangle;
-	viewsin = FINESINE(viewangle>>ANGLETOFINESHIFT);
-	viewcos = FINECOSINE(viewangle>>ANGLETOFINESHIFT);
+	R_SetViewTrig();
 
 	if (!P_MobjWasRemoved(portal->viewmobj))
 		r_viewmobj = portal->viewmobj;
@@ -1522,8 +1742,12 @@ static void Mask_Post (maskcount_t* m)
 // I mean, there is a win16lock() or something that lasts all the rendering,
 // so maybe we should release screen lock before each netupdate below..?
 
-static fixed_t viewfov[2];
 static boolean clear_cutout_background;
+
+static void R_RenderSoftwareScene(boolean update_network, boolean apply_morph);
+
+#include <float.h>
+#include "r_swfullpitch.inc"
 
 void R_MarkViewCutout(void)
 {
@@ -1532,9 +1756,6 @@ void R_MarkViewCutout(void)
 
 void R_RenderPlayerView(player_t *player)
 {
-	INT32			nummasks	= 1;
-	maskcount_t*	masks		= malloc(sizeof(maskcount_t));
-
 	if (player == &players[displayplayer])
 	{
 		if (cv_homremoval.value > 1)
@@ -1546,26 +1767,28 @@ void R_RenderPlayerView(player_t *player)
 		clear_cutout_background = false;
 	}
 
-	fixed_t fov = R_GetPlayerFov(player);
-
-	if (player == &players[displayplayer] && viewfov[0] != fov)
-	{
-		viewfov[0] = fov;
-		R_SetFov(fov);
-	}
-	else if (player == &players[secondarydisplayplayer] && viewfov[1] != fov)
-	{
-		viewfov[1] = fov;
-		R_SetFov(fov);
-	}
-
 	R_SetupFrame(player);
+	if (!R_RenderFullSoftwareLook())
+	{
+		// A gap in the source scene must not sample the previous warped frame again.
+		if (software_perspective.active && !cv_homremoval.value)
+			for (INT32 y = 0; y < viewheight; ++y)
+				memset(topleft + (size_t)y * vid.rowbytes, 31, viewwidth);
+		R_RenderSoftwareScene(true, !software_perspective.active);
+		R_ApplySoftwarePerspective();
+	}
+}
+
+static void R_RenderSoftwareScene(boolean update_network, boolean apply_morph)
+{
+	INT32 nummasks = 1;
+	maskcount_t *masks = malloc(sizeof *masks);
 	framecount++;
 	validcount++;
 
 	// Clear buffers.
 	R_ClearPlanes();
-	if (viewmorph.use)
+	if (viewmorph.use && !splitscreen && apply_morph)
 	{
 		portalclipstart = viewmorph.x1;
 		portalclipend = viewwidth-viewmorph.x1-1;
@@ -1585,7 +1808,8 @@ void R_RenderPlayerView(player_t *player)
 	Portal_InitList();
 
 	// check for new console commands.
-	NetUpdate();
+	if (update_network)
+		NetUpdate();
 
 	// The head node is the last node output.
 
@@ -1691,6 +1915,19 @@ void R_RegisterEngineStuff(void)
 
 	CV_RegisterVar(&cv_homremoval);
 	CV_RegisterVar(&cv_translucency);
+	CV_RegisterVar(&cv_swshearing);
+#ifdef HWRENDER
+	CV_RegisterVar(&cv_swmodels);
+#endif
+	CV_RegisterVar(&cv_swwatereffects);
+	CV_RegisterVar(&cv_titlewaterreflections);
+	CV_RegisterVar(&cv_swsmoothfades);
+	CV_RegisterVar(&cv_swantialiasing);
+	CV_RegisterVar(&cv_swmaplighting);
+	CV_RegisterVar(&cv_swlook);
+	CV_RegisterVar(&cv_swtexturefilter);
+	CV_RegisterVar(&cv_swspritefilter);
+	CV_RegisterVar(&cv_swanisotropic);
 	CV_RegisterVar(&cv_drawdist);
 	CV_RegisterVar(&cv_drawdist_nights);
 	CV_RegisterVar(&cv_drawdist_precip);

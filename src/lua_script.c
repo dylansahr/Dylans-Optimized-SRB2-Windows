@@ -596,6 +596,30 @@ static void LUA_ClearState(void)
 	gL = L;
 }
 
+INT32 LUA_GetSharedChatNameColor(const player_t *player)
+{
+	INT32 color = 0;
+	int top;
+
+	if (!gL || !lua_checkstack(gL, 3))
+		return 0;
+
+	top = lua_gettop(gL);
+	lua_getfield(gL, LUA_REGISTRYINDEX, LREG_EXTVARS);
+	lua_pushlightuserdata(gL, (void *)player);
+	lua_rawget(gL, -2);
+	if (lua_istable(gL, -1))
+	{
+		lua_pushliteral(gL, "sharedchatnamecolor");
+		lua_rawget(gL, -2);
+		if (lua_type(gL, -1) == LUA_TNUMBER)
+			color = lua_tointeger(gL, -1);
+	}
+	lua_settop(gL, top);
+
+	return color >= 1 && color <= 16 ? color : 0;
+}
+
 #ifdef _DEBUG
 void LUA_ClearExtVars(void)
 {

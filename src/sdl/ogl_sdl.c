@@ -25,7 +25,7 @@
 #ifdef HAVE_SDL
 #define _MATH_DEFINES_DEFINED
 
-#include "SDL.h"
+#include "SDL3/SDL.h"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -77,6 +77,31 @@ PFNglGetString pglGetString;
 */
 INT32 oglflags = 0;
 SDL_GLContext sdlglcontext = 0;
+
+void GL_DeleteModelBuffers(model_t *model);
+
+void OglSdlDeleteModelBuffers(model_t *model)
+{
+	if (!window || !sdlglcontext)
+		return;
+
+	SDL_GLContext previous = SDL_GL_GetCurrentContext();
+	SDL_Window *previous_window = SDL_GL_GetCurrentWindow();
+	if (previous != sdlglcontext && !SDL_GL_MakeCurrent(window, sdlglcontext))
+		return;
+
+	GL_DeleteModelBuffers(model);
+	if (previous != sdlglcontext)
+		SDL_GL_MakeCurrent(previous_window ? previous_window : window, previous);
+}
+
+int OglSdlGetSwapInterval(void)
+{
+	int interval = 0;
+	SDL_GL_GetSwapInterval(&interval);
+	return interval;
+}
+
 
 #if defined(_WIN32)
 typedef HRESULT (WINAPI *dwm_flush_fn)(void);
@@ -139,7 +164,7 @@ void OglSdlSetVSync(INT32 mode, boolean report)
 
 	SDL_GL_SetSwapInterval(requested);
 
-	actual = SDL_GL_GetSwapInterval();
+	actual = OglSdlGetSwapInterval();
 	compositorpacing = compositorpacing && actual == 0;
 #if defined(_WIN32)
 
@@ -176,7 +201,7 @@ boolean LoadGL(void)
 	if (M_CheckParm("-OGLlib") && M_IsNextParm())
 		OGLLibname = M_GetNextParm();
 
-	if (SDL_GL_LoadLibrary(OGLLibname) != 0)
+	if (!SDL_GL_LoadLibrary(OGLLibname))
 	{
 		CONS_Alert(CONS_ERROR, "Could not load OpenGL Library: %s\n"
 					"Falling back to Software mode.\n", SDL_GetError());
@@ -204,7 +229,10 @@ static boolean renderTargetCanBlit;
 
 static boolean OglSdlLoadFramebufferFunctions(void)
 {
-	if (gl_version[0] < '3' && !isExtAvailable("GL_ARB_framebuffer_object", gl_extensions))
+	int major = 0;
+	// The render target uses desktop OpenGL framebuffer entry points and formats.
+	if (sscanf((const char *)gl_version, "%d", &major) != 1
+		|| (major < 3 && !isExtAvailable("GL_ARB_framebuffer_object", gl_extensions)))
 		return false;
 
 	genFramebuffers = (PFNGLGENFRAMEBUFFERSPROC)GetGLFunc("glGenFramebuffers");
@@ -220,6 +248,11 @@ static boolean OglSdlLoadFramebufferFunctions(void)
 	return genFramebuffers && deleteFramebuffers && bindFramebuffer && checkFramebuffer
 		&& genRenderbuffers && deleteRenderbuffers && bindRenderbuffer
 		&& renderbufferStorage && framebufferRenderbuffer;
+}
+
+void OglSdlParkTextureCache(boolean parked)
+{
+	GL_ParkTextureCache(parked);
 }
 
 void OglSdlReleaseRenderTarget(void)
@@ -239,7 +272,7 @@ static boolean OglSdlPrepareRenderTarget(INT32 width, INT32 height)
 {
 	int drawablewidth, drawableheight;
 	GLint sampleBuffers = 0;
-	SDL_GL_GetDrawableSize(window, &drawablewidth, &drawableheight);
+	SDL_GetWindowSizeInPixels(window, &drawablewidth, &drawableheight);
 	OglSdlReleaseRenderTarget();
 	const boolean requiresTarget = width > drawablewidth || height > drawableheight;
 	if (!OglSdlLoadFramebufferFunctions())
@@ -296,6 +329,8 @@ boolean OglSdlSurface(INT32 w, INT32 h)
 	{
 		gl_version = pglGetString(GL_VERSION);
 		gl_renderer = pglGetString(GL_RENDERER);
+		if (getenv("SRB2_SHIPPROFILE_FILE"))
+			CONS_Printf("SHIPPROFILE DEVICE OpenGL %s, version %s\n", gl_renderer, gl_version);
 		gl_extensions = pglGetString(GL_EXTENSIONS);
 
 		GL_DBG_Printf("OpenGL %s\n", gl_version);
@@ -329,6 +364,7 @@ boolean OglSdlSurface(INT32 w, INT32 h)
 	else
 		supportMipMap = false;
 
+	supportNPOT = majorGL >= 2 || isExtAvailable("GL_ARB_texture_non_power_of_two", gl_extensions);
 	SetupGLFunc4();
 
 
@@ -374,7 +410,7 @@ void OglSdlFinishUpdate(INT32 waitvbl)
 		OglSdlSetVSync(waitvbl, true);
 	}
 
-	SDL_GL_GetDrawableSize(window, &sdlw, &sdlh);
+	SDL_GetWindowSizeInPixels(window, &sdlw, &sdlh);
 	if (sdlw <= 0 || sdlh <= 0)
 		return;
 	I_GetGameViewport(sdlw, sdlh, &viewport);
@@ -393,7 +429,7 @@ void OglSdlFinishUpdate(INT32 waitvbl)
 		}
 		blitFramebuffer(0, 0, realwidth, realheight,
 			viewport.x, bottom, viewport.x + viewport.w, bottom + viewport.h,
-			GL_COLOR_BUFFER_BIT, (viewport.w < realwidth || viewport.h < realheight)
+			GL_COLOR_BUFFER_BIT, VID_IsFractionalScale(realwidth, realheight, viewport.w, viewport.h)
 			? GL_LINEAR : GL_NEAREST);
 	}
 	else
@@ -403,7 +439,12 @@ void OglSdlFinishUpdate(INT32 waitvbl)
 			bindFramebuffer(GL_FRAMEBUFFER, 0);
 		HWR_DrawScreenFinalTexture(viewport.x, bottom, viewport.w, viewport.h);
 	}
-	SDL_GL_SwapWindow(window);
+	static boolean reported_bad_swap;
+	if (!SDL_GL_SwapWindow(window) && !reported_bad_swap)
+	{
+		reported_bad_swap = true;
+		I_OutputMsg("OpenGL presentation failed: %s\n", SDL_GetError());
+	}
 	if (renderTarget)
 		bindFramebuffer(GL_FRAMEBUFFER, renderTarget);
 #if defined(_WIN32)
@@ -465,11 +506,16 @@ void OglSdlPresentSoftware(const void *pixels, INT32 width, INT32 height, INT32 
 		OglSdlSetVSync(waitvbl, true);
 	oldwaitvbl = waitvbl;
 
-	SDL_GL_GetDrawableSize(window, &drawablewidth, &drawableheight);
+	SDL_GetWindowSizeInPixels(window, &drawablewidth, &drawableheight);
 	I_GetGameViewport(drawablewidth, drawableheight, &viewport);
 	OglRenderSoftwareFrame(pixels, width, height, rgba,
 		viewport.x, drawableheight - viewport.y - viewport.h, viewport.w, viewport.h);
-	SDL_GL_SwapWindow(window);
+	static boolean reported_bad_swap;
+	if (!SDL_GL_SwapWindow(window) && !reported_bad_swap)
+	{
+		reported_bad_swap = true;
+		I_OutputMsg("OpenGL presentation failed: %s\n", SDL_GetError());
+	}
 }
 
 void OglSdlDestroySoftwarePresenter(void)

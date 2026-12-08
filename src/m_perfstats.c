@@ -381,7 +381,7 @@ void PS_FormatHitchContext(char *buffer, size_t buffer_size)
 	PS_CHECK_PHASE(ps_uitime, "ui");
 	PS_CHECK_PHASE(ps_swaptime, "present");
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		PS_CHECK_PHASE(ps_hw_skyboxtime, "skybox");
 		PS_CHECK_PHASE(ps_hw_portaltime, "visuportals");
@@ -532,17 +532,17 @@ void PS_PerformanceReport_f(void)
 		PS_ADD_CAUSE("- The scene contains %d visible sprites; %d safe opaque sprite submissions were state-batched across all render passes. Remaining models, shadows, particles, and transparent sprites still require ordered work.\r\n",
 			ps_numsprites.value.i, ps_hw_batchedsprites.value.i);
 #ifdef HWRENDER
-	if (rendermode == render_opengl && PS_Milliseconds(ps_hw_skyboxtime.value.p) >= 8.0)
+	if (VID_IsHardwareRenderer(rendermode) && PS_Milliseconds(ps_hw_skyboxtime.value.p) >= 8.0)
 		PS_ADD_CAUSE("- OpenGL skybox rendering is expensive (%.2f ms). A complex 3D skybox is the likely cause.\r\n", PS_Milliseconds(ps_hw_skyboxtime.value.p));
-	if (rendermode == render_opengl && PS_Milliseconds(ps_hw_portaltime.value.p) >= 8.0)
+	if (VID_IsHardwareRenderer(rendermode) && PS_Milliseconds(ps_hw_portaltime.value.p) >= 8.0)
 		PS_ADD_CAUSE("- OpenGL visuportals cost %.2f ms across %d visible entrances. Portal depth and destination scene complexity are the likely causes.\r\n",
 			PS_Milliseconds(ps_hw_portaltime.value.p), ps_hw_numportals.value.i);
-	if (rendermode == render_opengl && ps_hw_textureuploads.value.i)
+	if (VID_IsHardwareRenderer(rendermode) && ps_hw_textureuploads.value.i)
 		PS_ADD_CAUSE("- OpenGL uploaded %d texture%s this frame, costing %.2f ms on the render thread. This explains a first-look hitch; subsequent views should reuse the GPU cache.\r\n",
 			ps_hw_textureuploads.value.i,
 			ps_hw_textureuploads.value.i == 1 ? "" : "s",
 			PS_Milliseconds(ps_hw_textureuploadtime.value.p));
-	if (rendermode == render_opengl && ps_hw_numcalls.value.i >= 2000)
+	if (VID_IsHardwareRenderer(rendermode) && ps_hw_numcalls.value.i >= 2000)
 		PS_ADD_CAUSE("- OpenGL submitted %d draw calls. Texture/state changes and many separate objects are limiting performance.\r\n", ps_hw_numcalls.value.i);
 #endif
 	if (rendermode == render_soft && PS_Milliseconds(ps_sw_maskedtime.value.p) >= 8.0)
@@ -564,7 +564,7 @@ void PS_PerformanceReport_f(void)
 		"renderer=%s resolution=%dx%d fullscreen=%d fps_cap=%u vsync=%s pacing=%s\r\n"
 		"players=%d nodes=%d receive_bps=%d send_bps=%d packet_loss=%.2f%% game_loss=%.2f%%\r\n"
 		"worst_reliable_node=%d reliable_backlog=%u reliable_max_retries=%u\r\n"
-		"frame_ms=%.3f render_ms=%.3f logic_ms=%.3f lua_frame_hooks_ms=%.3f\r\n"
+		"frame_ms=%.3f render_ms=%.3f logic_ms=%.3f lua_frame_hooks_ms=%.3f ui_ms=%.3f\r\n"
 		"visible_sprites=%d batched_sprite_submissions=%d polyobjects=%d visible_visuportals=%d visuportal_ms=%.3f texture_uploads=%d texture_upload_ms=%.3f adaptive_effects=%u\r\n"
 		"capture=%s\r\n"
 		"\r\nLikely causes / next actions:\r\n%s"
@@ -576,13 +576,13 @@ void PS_PerformanceReport_f(void)
 		when ? when->tm_mday : 0, when ? when->tm_hour : 0,
 		when ? when->tm_min : 0, when ? when->tm_sec : 0,
 		gamemap, (unsigned)gametic, (unsigned)leveltime,
-		rendermode == render_opengl ? "OpenGL" : "Software", vid.width, vid.height,
+		VID_RendererName(rendermode), vid.width, vid.height,
 		cv_fullscreen.value, R_GetFramerateCap(), cv_vidwait.string,
 		I_CompositorProvidesPacing() ? "windows-compositor" :
 			(I_VSyncProvidesPacing() ? "swap" : (cv_vidwait.value ? "engine" : "off")),
 		D_NumPlayers(), D_NumNodes(false), getbps, sendbps,
 		lostpercent, gamelostpercent, congested_node, reliable_backlog,
-		reliable_retries, frame_ms, render_ms, logic_ms, lua_ms,
+		reliable_retries, frame_ms, render_ms, logic_ms, lua_ms, PS_Milliseconds(ps_uitime.value.p),
 		ps_numsprites.value.i, ps_hw_batchedsprites.value.i, ps_numpolyobjects.value.i,
 		ps_hw_numportals.value.i, PS_Milliseconds(ps_hw_portaltime.value.p),
 		ps_hw_textureuploads.value.i, PS_Milliseconds(ps_hw_textureuploadtime.value.p),
@@ -606,6 +606,8 @@ void PS_PerformanceReport_f(void)
 	CONS_Printf("Snapshot: %.2f ms frame, %.2f ms render, %.2f ms logic, "
 		"%d sprites, %.2f%% packet loss.\n",
 		frame_ms, render_ms, logic_ms, ps_numsprites.value.i, lostpercent);
+	CONS_Printf("HUD, menus, and console rendering: %.2f ms. Presentation: %.2f ms.\n",
+		PS_Milliseconds(ps_uitime.value.p), PS_Milliseconds(ps_swaptime.value.p));
 	CONS_Printf("Likely causes:\n%s", causes);
 	CONS_Printf("Full details are in performance-report.txt. Deep profiling is active for 5 seconds.\n");
 	memset(ps_lua_totals, 0, sizeof ps_lua_totals);
@@ -852,7 +854,7 @@ static boolean PS_IsRowValid(perfstatrow_t *row)
 {
 	return !((row->flags & PS_LEVEL && !PS_IsLevelActive())
 		|| (row->flags & PS_SW && rendermode != render_soft)
-		|| (row->flags & PS_HW && rendermode != render_opengl)
+		|| (row->flags & PS_HW && !VID_IsHardwareRenderer(rendermode))
 #ifdef HWRENDER
 		|| (row->flags & PS_BATCHING && !cv_glbatching.value)
 #endif
@@ -1063,7 +1065,7 @@ void PS_UpdateFrameStats(void)
 		attributedrendertime = ps_bsptime.value.p;
 
 #ifdef HWRENDER
-		if (rendermode == render_opengl)
+		if (VID_IsHardwareRenderer(rendermode))
 		{
 			attributedrendertime +=
 				ps_hw_skyboxtime.value.p +
@@ -1107,7 +1109,7 @@ void PS_UpdateFrameStats(void)
 			PS_UpdateRowHistories(interpolation_rows, true);
 
 #ifdef HWRENDER
-		if (rendermode == render_opengl && cv_glbatching.value)
+		if (VID_IsHardwareRenderer(rendermode) && cv_glbatching.value)
 		{
 			PS_UpdateRowHistories(batchcount_rows, true);
 			PS_UpdateRowHistories(batchcalls_rows, true);
@@ -1300,7 +1302,7 @@ static void PS_DrawRenderStats(void)
 		cy = PS_DrawPerfRows(x, 10, V_BLUEMAP, commoncounter_rows) + half_row;
 
 #ifdef HWRENDER
-		if (rendermode == render_opengl && cv_glbatching.value)
+		if (VID_IsHardwareRenderer(rendermode) && cv_glbatching.value)
 		{
 			x = hires ? 200 : 155;
 			y = PS_DrawPerfRows(x, 10, V_PURPLEMAP, batchcount_rows);

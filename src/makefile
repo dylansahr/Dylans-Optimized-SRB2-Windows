@@ -50,11 +50,10 @@
 # NOCURL=1 - Disable libcurl--HTTP capability.
 # NOGME=1 - Disable game music emu, retro VGM support.
 # NOOPENMPT=1 - Disable module (tracker) music support.
-# NOMIXER=1 - Disable SDL Mixer (audio playback).
-# NOMIXERX=1 - Forgo SDL Mixer X--revert to standard SDL
+# SDL3_MIDI=1 - Enable MIDI settings with a MIDI-enabled SDL3_mixer.
+# SDL_CFLAGS= / SDL_LDFLAGS= - Override SDL3 and SDL3_mixer flags.
 #              Mixer. Mixer X is the default for Windows
 #              builds.
-# HAVE_MIXERX=1 - Enable SDL Mixer X. Outside of Windows
 #                 builds, SDL Mixer X is not the default.
 # NOTHREADS=1 - Disable multithreading.
 #
@@ -91,8 +90,6 @@
 # ERRORMODE=1 - Treat most compiler warnings as errors.
 # NOCASTALIGNWARN=1 - ?
 # NOLDWARNING=1 - ?
-# NOSDLMAIN=1 - ?
-# SDLMAIN=1 - ?
 #
 # Library configuration flags:
 # Everything here is an override.

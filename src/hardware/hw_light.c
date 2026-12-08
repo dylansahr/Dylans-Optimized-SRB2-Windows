@@ -15,6 +15,7 @@
 
 #ifdef HWRENDER
 #include "hw_light.h"
+#include "hw_glob.h"
 #include "hw_drv.h"
 #include "../i_video.h"
 #include "../z_zone.h"
@@ -1234,7 +1235,7 @@ void HWR_InitLight(void)
 	for (i = 0;i < NUMLIGHTS;i++)
 		lspr[i].dynamic_sqrradius = lspr[i].dynamic_radius*lspr[i].dynamic_radius;
 
-	lightmappatch.mipmap->downloaded = false;
+	HWR_DeleteTextureCopies(lightmappatch.mipmap);
 	coronalumpnum = W_CheckNumForName("CORONA");
 }
 
@@ -1245,7 +1246,7 @@ static void HWR_SetLight(void)
 {
 	int    i, j;
 
-	if (!lightmappatch.mipmap->downloaded && !lightmappatch.mipmap->data)
+	if (!HWR_TextureHandle(lightmappatch.mipmap) && !lightmappatch.mipmap->data)
 	{
 
 		UINT16 *Data = Z_Malloc(129*128*sizeof (UINT16), PU_HWRCACHE, &lightmappatch.mipmap->data);

@@ -53,6 +53,7 @@ const char *COM_CompleteCommand(const char *partial, INT32 skips);
 const char *COM_CompleteAlias(const char *partial, INT32 skips);
 
 // insert at queu (at end of other command)
+#define COM_BUF_SIZE (32 << 10)
 #define COM_BufAddText(s) COM_BufAddTextEx(s, 0)
 void COM_BufAddTextEx(const char *btext, com_flags_t flags);
 
@@ -191,6 +192,7 @@ extern CV_PossibleValue_t CV_TrueFalse[];
 extern consvar_t cv_execversion;
 
 extern boolean com_sudo;
+boolean COM_InMultiplayer(void);
 
 void CV_InitFilterVar(void);
 void CV_ToggleExecVersion(boolean enable);

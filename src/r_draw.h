@@ -30,6 +30,20 @@ extern INT32 dc_x, dc_yl, dc_yh;
 extern fixed_t dc_iscale, dc_texturemid;
 
 extern UINT8 *dc_source; // first pixel in a column
+extern const RGBA_t *dc_rgba_column;
+extern INT32 dc_rgba_stride;
+static inline void R_SetWorldColorColumn(const RGBA_t *pixels, INT32 stride)
+{
+	dc_rgba_column = pixels;
+	dc_rgba_stride = stride;
+}
+typedef struct
+{
+	UINT8 opacity;
+	INT32 style;
+} softwareblend_t;
+softwareblend_t R_GetSoftwareBlend(const UINT8 *blend);
+boolean R_DrawWorldPlane(const RGBA_t *rgba, INT32 span_type, boolean tilted, boolean sprite, UINT8 flips);
 
 // translucency stuff here
 extern UINT8 *dc_transmap;
@@ -133,6 +147,36 @@ extern UINT8 *transtables; // translucency tables, should be (*transtables)[5][2
 
 enum
 {
+	SW_FILTER_CRISP,
+	SW_FILTER_SHARP,
+	SW_FILTER_SMOOTH
+};
+
+// Use the existing palette blend tables for subtexel weights.
+static inline UINT32 R_SoftwareFilterWeight(INT64 coordinate, INT32 mode)
+{
+	INT32 fraction = (UINT32)coordinate & (FRACUNIT - 1);
+	if (mode == SW_FILTER_SHARP)
+		fraction = max(0, min(FRACUNIT, 2 * fraction - FRACUNIT / 2));
+	return (10 * fraction + FRACUNIT / 2) >> FRACBITS;
+}
+
+extern UINT8 software_filter_blends[11][256][256];
+
+static inline UINT8 R_SoftwareFilterMix(UINT8 a, UINT8 b, UINT32 weight)
+{
+	return software_filter_blends[weight][a][b];
+}
+
+static inline UINT8 R_SoftwareFilterQuad(UINT8 a, UINT8 b, UINT8 c, UINT8 d,
+	UINT32 horizontal, UINT32 vertical)
+{
+	return R_SoftwareFilterMix(R_SoftwareFilterMix(a, b, horizontal),
+		R_SoftwareFilterMix(c, d, horizontal), vertical);
+}
+
+enum
+{
 	blendtab_add,
 	blendtab_subtract,
 	blendtab_reversesubtract,
@@ -147,6 +191,7 @@ void R_GenerateBlendTables(void);
 
 UINT8 *R_GetTranslucencyTable(INT32 alphalevel);
 UINT8 *R_GetBlendTable(int style, INT32 alphalevel);
+boolean R_GetSoftwareFOFBlend(INT32 style, INT32 alpha, UINT8 **table);
 
 boolean R_BlendLevelVisible(INT32 blendmode, INT32 alphalevel);
 
@@ -176,6 +221,9 @@ void R_DrawColumnShadowed_8(void);
 void R_DrawMaskedWallColumnShadowed_8(void);
 
 void R_DrawSpan_8(void);
+void R_DrawFilteredFlatSpan_8(INT64 projected_u, INT64 projected_v);
+void R_DrawFilteredSlopeSpan_8(void);
+void R_DrawFilteredWall_8(INT32 texture, fixed_t coordinate, boolean flipped);
 void R_DrawTranslucentSpan_8(void);
 void R_DrawTiltedSpan_8(void);
 void R_DrawTiltedTranslucentSpan_8(void);

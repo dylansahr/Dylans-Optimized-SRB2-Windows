@@ -42,37 +42,8 @@
 #include "../z_zone.h"
 #include "../byteptr.h"
 
-#ifdef _MSC_VER
-#pragma warning(disable : 4214 4244)
-#endif
-#include "SDL.h"
-#ifdef _MSC_VER
-#pragma warning(default : 4214 4244)
-#endif
-
-#ifdef HAVE_MIXERX
-#include "SDL_mixer_ext.h"
-#else
-#include "SDL_mixer.h"
-#endif
-
-/* This is the version number macro for the current SDL_mixer version: */
-#ifndef SDL_MIXER_COMPILEDVERSION
-#define SDL_MIXER_COMPILEDVERSION \
-	SDL_VERSIONNUM(MIX_MAJOR_VERSION, MIX_MINOR_VERSION, MIX_PATCHLEVEL)
-#endif
-
-/* This macro will evaluate to true if compiled with SDL_mixer at least X.Y.Z */
-#ifndef SDL_MIXER_VERSION_ATLEAST
-#define SDL_MIXER_VERSION_ATLEAST(X, Y, Z) \
-	(SDL_MIXER_COMPILEDVERSION >= SDL_VERSIONNUM(X, Y, Z))
-#endif
-
-// thanks alam for making the buildbots happy!
-#if SDL_MIXER_VERSION_ATLEAST(2,0,2)
-#define MUS_MP3_MAD MUS_MP3_MAD_UNUSED
-#define MUS_MODPLUG MUS_MODPLUG_UNUSED
-#endif
+#include <SDL3/SDL.h>
+#include <SDL3_mixer/SDL_mixer.h>
 
 #ifdef HAVE_GME
 #include <gme/gme.h>
@@ -80,8 +51,16 @@
 #define GME_BASS 1.0f
 #endif // HAVE_GME
 
-static UINT16 BUFFERSIZE = 2048;
-static UINT16 SAMPLERATE = 44100;
+#define SAMPLERATE 44100
+#define SFX_MIX_CHANNELS 256
+static const SDL_AudioSpec game_audio_format = {SDL_AUDIO_S16, 2, SAMPLERATE};
+static MIX_Mixer *game_mixer;
+static MIX_Track *music_track;
+static MIX_Track *sfx_tracks[SFX_MIX_CHANNELS];
+static SDL_AudioStream *music_stream;
+static boolean mixer_initialized;
+
+#include "mixer_pcm.inc"
 
 static FILE *movie_audio_file;
 static UINT32 movie_audio_bytes;
@@ -91,24 +70,32 @@ static UINT8 movie_audio_drain[MOVIE_AUDIO_BUFFER_SIZE];
 static size_t movie_audio_pending_bytes;
 static UINT64 movie_audio_dropped_bytes;
 
-static void I_MovieAudioPostMix(void *userdata, UINT8 *stream, INT32 len)
+static void I_MixMusicLayers(float *samples, int sample_count);
+
+static void SDLCALL I_MixerPostMix(void *userdata, MIX_Mixer *mixer,
+	const SDL_AudioSpec *spec, float *samples, int sample_count)
 {
 	(void)userdata;
-	if (!movie_audio_file || !stream || len <= 0)
+	(void)mixer;
+	if (spec->channels != 2 || spec->freq != SAMPLERATE)
 		return;
 
+	I_MixMusicLayers(samples, sample_count);
+	if (!movie_audio_file)
+		return;
 
-	if ((size_t)len > MOVIE_AUDIO_BUFFER_SIZE - movie_audio_pending_bytes)
+	const size_t remaining = (MOVIE_AUDIO_BUFFER_SIZE - movie_audio_pending_bytes) / 2;
+	const size_t copied = min((size_t)sample_count, remaining);
+	movie_audio_dropped_bytes += ((size_t)sample_count - copied) * 2;
+	UINT8 *bytes = movie_audio_pending + movie_audio_pending_bytes;
+	for (size_t i = 0; i < copied; ++i)
 	{
-		movie_audio_dropped_bytes += (size_t)len
-			- (MOVIE_AUDIO_BUFFER_SIZE - movie_audio_pending_bytes);
-		len = (INT32)(MOVIE_AUDIO_BUFFER_SIZE - movie_audio_pending_bytes);
+		const float value = max(-32768.0f, min(32767.0f, samples[i] * 32768.0f));
+		const UINT16 pcm = (UINT16)(Sint16)roundf(value);
+		*bytes++ = (UINT8)pcm;
+		*bytes++ = (UINT8)(pcm >> 8);
 	}
-	if (len > 0)
-	{
-		memcpy(movie_audio_pending + movie_audio_pending_bytes, stream, (size_t)len);
-		movie_audio_pending_bytes += (size_t)len;
-	}
+	movie_audio_pending_bytes += copied * 2;
 }
 
 static void I_WriteWav16(FILE *file, UINT16 value)
@@ -128,26 +115,28 @@ boolean I_StartMovieAudioCapture(const char *filename)
 {
 	if (!sound_started || !filename || movie_audio_file)
 		return false;
-	movie_audio_file = fopen(filename, "wb+");
-	if (!movie_audio_file)
+	FILE *file = fopen(filename, "wb+");
+	if (!file)
 		return false;
-	setvbuf(movie_audio_file, NULL, _IOFBF, 1024*1024);
-	fwrite("RIFF", 1, 4, movie_audio_file);
-	I_WriteWav32(movie_audio_file, 0);
-	fwrite("WAVEfmt ", 1, 8, movie_audio_file);
-	I_WriteWav32(movie_audio_file, 16);
-	I_WriteWav16(movie_audio_file, 1);
-	I_WriteWav16(movie_audio_file, 2);
-	I_WriteWav32(movie_audio_file, SAMPLERATE);
-	I_WriteWav32(movie_audio_file, (UINT32)SAMPLERATE * 4);
-	I_WriteWav16(movie_audio_file, 4);
-	I_WriteWav16(movie_audio_file, 16);
-	fwrite("data", 1, 4, movie_audio_file);
-	I_WriteWav32(movie_audio_file, 0);
+	setvbuf(file, NULL, _IOFBF, 1024*1024);
+	fwrite("RIFF", 1, 4, file);
+	I_WriteWav32(file, 0);
+	fwrite("WAVEfmt ", 1, 8, file);
+	I_WriteWav32(file, 16);
+	I_WriteWav16(file, 1);
+	I_WriteWav16(file, 2);
+	I_WriteWav32(file, SAMPLERATE);
+	I_WriteWav32(file, (UINT32)SAMPLERATE * 4);
+	I_WriteWav16(file, 4);
+	I_WriteWav16(file, 16);
+	fwrite("data", 1, 4, file);
+	I_WriteWav32(file, 0);
+	MIX_LockMixer(game_mixer);
 	movie_audio_bytes = 0;
 	movie_audio_pending_bytes = 0;
 	movie_audio_dropped_bytes = 0;
-	Mix_SetPostMix(I_MovieAudioPostMix, NULL);
+	movie_audio_file = file;
+	MIX_UnlockMixer(game_mixer);
 	return true;
 }
 
@@ -156,14 +145,14 @@ void I_UpdateMovieAudioCapture(void)
 	size_t bytes;
 	if (!movie_audio_file)
 		return;
-	SDL_LockAudio();
+	MIX_LockMixer(game_mixer);
 	bytes = movie_audio_pending_bytes;
 	if (bytes)
 	{
 		memcpy(movie_audio_drain, movie_audio_pending, bytes);
 		movie_audio_pending_bytes = 0;
 	}
-	SDL_UnlockAudio();
+	MIX_UnlockMixer(game_mixer);
 	if (bytes && fwrite(movie_audio_drain, 1, bytes, movie_audio_file) == bytes)
 		movie_audio_bytes += (UINT32)bytes;
 }
@@ -172,18 +161,20 @@ void I_StopMovieAudioCapture(void)
 {
 	if (!movie_audio_file)
 		return;
-	Mix_SetPostMix(NULL, NULL);
+	MIX_LockMixer(game_mixer);
 	I_UpdateMovieAudioCapture();
+	FILE *file = movie_audio_file;
+	movie_audio_file = NULL;
+	MIX_UnlockMixer(game_mixer);
 	if (movie_audio_dropped_bytes)
 		CONS_Alert(CONS_WARNING,
 			"Movie audio buffer overflowed; %llu bytes were dropped. The video may contain a brief silent gap.\n",
 			(unsigned long long)movie_audio_dropped_bytes);
-	fseek(movie_audio_file, 4, SEEK_SET);
-	I_WriteWav32(movie_audio_file, 36 + movie_audio_bytes);
-	fseek(movie_audio_file, 40, SEEK_SET);
-	I_WriteWav32(movie_audio_file, movie_audio_bytes);
-	fclose(movie_audio_file);
-	movie_audio_file = NULL;
+	fseek(file, 4, SEEK_SET);
+	I_WriteWav32(file, 36 + movie_audio_bytes);
+	fseek(file, 40, SEEK_SET);
+	I_WriteWav32(file, movie_audio_bytes);
+	fclose(file);
 	movie_audio_bytes = 0;
 	movie_audio_pending_bytes = 0;
 	movie_audio_dropped_bytes = 0;
@@ -199,12 +190,12 @@ void I_StopMovieAudioCapture(void)
 
 UINT8 sound_started = false;
 
-static Mix_Music *music;
+static MIX_Audio *music;
+static musictype_t music_type;
 static UINT8 music_volume, sfx_volume, internal_volume;
 static float loop_point;
 static float song_length; // length in seconds
 static boolean songpaused;
-static UINT32 music_bytes;
 static boolean is_looping;
 
 // fading
@@ -213,7 +204,7 @@ static UINT8 fading_source;
 static UINT8 fading_target;
 static UINT32 fading_timer;
 static UINT32 fading_duration;
-static INT32 fading_id;
+static UINT64 fading_update;
 static void (*fading_callback)(void);
 static boolean fading_do_callback;
 static boolean fading_nocleanup;
@@ -232,92 +223,54 @@ static int result;
 #endif
 
 #include "mixer_headroom.inc"
+#include "music_layers.inc"
 
-#ifdef HAVE_MIXERX
-static void Midiplayer_Onchange(void)
+#ifdef HAVE_SDL3_MIDI
+enum { MIDI_FLUIDSYNTH, MIDI_TIMIDITY };
+static CV_PossibleValue_t midi_players[] = {
+	{MIDI_FLUIDSYNTH, "Fluidsynth"}, {MIDI_TIMIDITY, "Timidity"}, {0, NULL}
+};
+
+static void I_MidiSettingChanged(void)
 {
-	boolean restart = false;
-
-	if (I_SongType() != MU_NONE && I_SongType() != MU_MID_EX && I_SongType() != MU_MID)
-		return;
-
-	if (Mix_GetMidiPlayer() != cv_midiplayer.value)
-	{
-		if (Mix_SetMidiPlayer(cv_midiplayer.value)) // <> 0 means error
-			CONS_Alert(CONS_ERROR, "Midi player error: %s", Mix_GetError());
-		else
-			restart = true;
-	}
-
-	if (!Mix_GetSoundFonts() || stricmp(Mix_GetSoundFonts(), cv_midisoundfontpath.string))
-	{
-		if (!Mix_SetSoundFonts(cv_midisoundfontpath.string)) // == 0 means error
-			CONS_Alert(CONS_ERROR, "Sound font error: %s", Mix_GetError());
-		else
-			restart = true;
-	}
-#if SDL_MIXER_VERSION_ATLEAST(2,5,0)
-	Mix_SetTimidityCfg(cv_miditimiditypath.string);
-#else
-	Mix_Timidity_addToPathList(cv_miditimiditypath.string);
-#endif
-
-	if (restart)
+	if (sound_started && music && music_type == MU_MID_EX)
 		S_StartEx(true);
 }
 
-static void MidiSoundfontPath_Onchange(void)
+consvar_t cv_midiplayer = CVAR_INIT("midiplayer", "Fluidsynth",
+	CV_SAVE|CV_CALL|CV_NOINIT, midi_players, I_MidiSettingChanged);
+consvar_t cv_midisoundfontpath = CVAR_INIT("midisoundfont", "sf2/8bitsf.SF2",
+	CV_SAVE|CV_CALL|CV_NOINIT, NULL, I_MidiSettingChanged);
+consvar_t cv_miditimiditypath = CVAR_INIT("midisoundbank", "./timidity", CV_SAVE, NULL, NULL);
+
+static MIX_Audio *I_LoadMidiAudio(const void *data, size_t length)
 {
-	if (Mix_GetMidiPlayer() != MIDI_Fluidsynth || (I_SongType() != MU_NONE && I_SongType() != MU_MID_EX))
-		return;
-
-	if (!Mix_GetSoundFonts() || stricmp(Mix_GetSoundFonts(), cv_midisoundfontpath.string))
+	SDL_PropertiesID properties = SDL_CreateProperties();
+	if (!properties)
+		return NULL;
+	SDL_IOStream *source = SDL_IOFromConstMem(data, length);
+	if (!source)
 	{
-		char *miditoken;
-		char *source = strdup(cv_midisoundfontpath.string);
-		boolean proceed = true;
-		// check if file exists; menu calls this method at every keystroke
-
-		// get first token
-		miditoken = strtok(source, ";");
-
-		while (miditoken != NULL)
-		{
-			SDL_RWops *rw = SDL_RWFromFile(miditoken, "r");
-			if (rw != NULL)
-				SDL_RWclose(rw);
-			else
-			{
-				proceed = false;
-				break;
-			}
-			miditoken = strtok(NULL, ";");
-		}
-
-		free(source);
-
-		if (proceed)
-		{
-			if (!Mix_SetSoundFonts(cv_midisoundfontpath.string))
-				CONS_Alert(CONS_ERROR, "Sound font error: %s", Mix_GetError());
-			else
-				S_StartEx(true);
-		}
+		SDL_DestroyProperties(properties);
+		return NULL;
 	}
+	SDL_SetPointerProperty(properties, MIX_PROP_AUDIO_LOAD_IOSTREAM_POINTER, source);
+	SDL_SetBooleanProperty(properties, MIX_PROP_AUDIO_LOAD_CLOSEIO_BOOLEAN, true);
+	SDL_SetStringProperty(properties, MIX_PROP_AUDIO_DECODER_STRING,
+		cv_midiplayer.value == MIDI_TIMIDITY ? "TIMIDITY" : "FLUIDSYNTH");
+	if (cv_midiplayer.value == MIDI_FLUIDSYNTH)
+		SDL_SetStringProperty(properties, "SDL_mixer.decoder.fluidsynth.soundfont_path",
+			cv_midisoundfontpath.string);
+	MIX_Audio *audio = MIX_LoadAudioWithProperties(properties);
+	SDL_DestroyProperties(properties);
+	return audio;
 }
-
-// make sure that s_sound.c does not already verify these
-// which happens when: defined(HAVE_MIXERX) && !defined(HAVE_MIXER)
-static CV_PossibleValue_t midiplayer_cons_t[] = {{MIDI_OPNMIDI, "OPNMIDI"}, {MIDI_Fluidsynth, "Fluidsynth"}, {MIDI_Timidity, "Timidity"}, {MIDI_Native, "Native"}, {0, NULL}};
-consvar_t cv_midiplayer = CVAR_INIT ("midiplayer", "OPNMIDI" /*MIDI_OPNMIDI*/, CV_CALL|CV_NOINIT|CV_SAVE, midiplayer_cons_t, Midiplayer_Onchange);
-consvar_t cv_midisoundfontpath = CVAR_INIT ("midisoundfont", "sf2/8bitsf.SF2", CV_CALL|CV_NOINIT|CV_SAVE, NULL, MidiSoundfontPath_Onchange);
-consvar_t cv_miditimiditypath = CVAR_INIT ("midisoundbank", "./timidity", CV_SAVE, NULL, NULL);
 #endif
 
 static void var_cleanup(void)
 {
 	song_length = loop_point = 0.0f;
-	music_bytes = fading_source = fading_target =\
+	fading_source = fading_target =\
 	 fading_timer = fading_duration = 0;
 
 	songpaused = is_looping =\
@@ -363,60 +316,151 @@ static const char* get_zlib_error(int zErr)
 /// Audio System
 /// ------------------------
 
+static boolean I_InitAudioDriver(void)
+{
+	if (SDL_WasInit(SDL_INIT_AUDIO) || SDL_InitSubSystem(SDL_INIT_AUDIO))
+		return true;
+	CONS_Alert(CONS_ERROR, "Error initializing SDL audio: %s\n", SDL_GetError());
+	return false;
+}
+
+#ifdef HAVE_AUDIO_OUTPUT_PICKER
+static char active_audio_output[AUDIO_OUTPUT_KEY_SIZE];
+
+static void I_AudioOutputKey(const char *name, char key[AUDIO_OUTPUT_KEY_SIZE])
+{
+	// Keep the same key when device indices change and keep raw device names out of the config.
+	UINT64 hash = 14695981039346656037ULL;
+	for (; *name; name++)
+		hash = (hash ^ (UINT8)*name) * 1099511628211ULL;
+	snprintf(key, AUDIO_OUTPUT_KEY_SIZE, "%016llx", (unsigned long long)hash);
+}
+
+INT32 I_ListAudioOutputs(audio_output_t **outputs)
+{
+	const boolean temporary = !SDL_WasInit(SDL_INIT_AUDIO);
+	const boolean ready = I_InitAudioDriver();
+	int count = 0;
+	SDL_AudioDeviceID *devices = ready ? SDL_GetAudioPlaybackDevices(&count) : NULL;
+	if (!devices)
+		count = 0;
+	audio_output_t *list = Z_Calloc(((size_t)count + 1) * sizeof *list, PU_STATIC, NULL);
+	INT32 used = 1;
+
+	strcpy(list[0].key, AUDIO_OUTPUT_DEFAULT);
+	strcpy(list[0].name, "System Default");
+	for (INT32 i = 0; i < count; i++)
+	{
+		const char *name = SDL_GetAudioDeviceName(devices[i]);
+		INT32 j;
+		if (!name || !*name)
+			continue;
+		I_AudioOutputKey(name, list[used].key);
+		for (j = 1; j < used && strcmp(list[j].key, list[used].key); j++)
+			;
+		if (j != used)
+			continue;
+		strlcpy(list[used].name, name, sizeof list[used].name);
+		used++;
+	}
+
+	if (temporary && ready)
+		SDL_QuitSubSystem(SDL_INIT_AUDIO);
+	SDL_free(devices);
+	*outputs = list;
+	return used;
+}
+
+const char *I_ActiveAudioOutput(void)
+{
+	return active_audio_output;
+}
+
+UINT8 I_GetInternalMusicVolume(void)
+{
+	return internal_volume;
+}
+
+static SDL_AudioDeviceID I_FindAudioOutput(void)
+{
+	if (!stricmp(cv_audiooutput.string, AUDIO_OUTPUT_DEFAULT))
+		return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+
+	int count = 0;
+	SDL_AudioDeviceID *devices = SDL_GetAudioPlaybackDevices(&count);
+	SDL_AudioDeviceID selected = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+	for (int i = 0; devices && i < count; i++)
+	{
+		const char *name = SDL_GetAudioDeviceName(devices[i]);
+		char key[AUDIO_OUTPUT_KEY_SIZE];
+		if (!name || !*name)
+			continue;
+		I_AudioOutputKey(name, key);
+		if (!stricmp(key, cv_audiooutput.string))
+		{
+			selected = devices[i];
+			break;
+		}
+	}
+	SDL_free(devices);
+	if (selected == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)
+		CONS_Alert(CONS_NOTICE, "The preferred audio output is unavailable. Trying System Default.\n");
+	return selected;
+}
+#endif
+
 void I_StartupSound(void)
 {
-	//I_Assert(!sound_started);
-	if (sound_started)
+	if (sound_started || !I_InitAudioDriver())
 		return;
-
-#ifdef _WIN32
-
-	// SDL 2.0.6+ defaults to the latter and it screws up our sound effects
-
-
-	SDL_setenv("SDL_AUDIODRIVER", "directsound", 0);
-#endif
-
-	// EE inits audio first so we're following along.
-	if (SDL_WasInit(SDL_INIT_AUDIO) == SDL_INIT_AUDIO)
-	{
-		CONS_Debug(DBG_DETAILED, "SDL Audio already started\n");
-		return;
-	}
-	else if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0)
-	{
-		CONS_Alert(CONS_ERROR, "Error initializing SDL Audio: %s\n", SDL_GetError());
-		// call to start audio failed -- we do not have it
-		return;
-	}
 
 	CONS_Printf("Audio driver: %s\n", SDL_GetCurrentAudioDriver());
-	fading_nocleanup = false;
-
-	var_cleanup();
-
-	music = NULL;
-	music_volume = sfx_volume = 0;
-
-#ifdef HAVE_MIXERX
-	Mix_SetMidiPlayer(cv_midiplayer.value);
-	Mix_SetSoundFonts(cv_midisoundfontpath.string);
-#if SDL_MIXER_VERSION_ATLEAST(2,5,0)
-	Mix_SetTimidityCfg(cv_miditimiditypath.string);
-#else
-	Mix_Timidity_addToPathList(cv_miditimiditypath.string);
-#endif
-#endif
-#if SDL_MIXER_VERSION_ATLEAST(1,2,11)
-	Mix_Init(MIX_INIT_FLAC|MIX_INIT_MP3|MIX_INIT_OGG|MIX_INIT_MOD);
-#endif
-
-	if (Mix_OpenAudio(SAMPLERATE, AUDIO_S16SYS, 2, BUFFERSIZE) < 0)
+	if (!mixer_initialized)
 	{
-		CONS_Alert(CONS_ERROR, "Error starting SDL_Mixer: %s\n", Mix_GetError());
-		// call to start audio failed -- we do not have it
+#ifdef HAVE_SDL3_MIDI
+		if (!SDL_getenv("TIMIDITY_CFG"))
+			SDL_setenv_unsafe("TIMIDITY_CFG", va("%s/timidity.cfg", cv_miditimiditypath.string), 0);
+#endif
+		if (!MIX_Init())
+		{
+			CONS_Alert(CONS_ERROR, "Error initializing SDL3_mixer: %s\n", SDL_GetError());
+			return;
+		}
+		mixer_initialized = true;
+	}
+
+	SDL_AudioDeviceID device = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+#ifdef HAVE_AUDIO_OUTPUT_PICKER
+	device = I_FindAudioOutput();
+#endif
+	game_mixer = MIX_CreateMixerDevice(device, &game_audio_format);
+	if (!game_mixer && device != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)
+	{
+		CONS_Alert(CONS_WARNING, "Could not open the selected output. Trying System Default.\n");
+		device = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+		game_mixer = MIX_CreateMixerDevice(device, &game_audio_format);
+	}
+	SDL_AudioSpec actual;
+	if (game_mixer && (!MIX_GetMixerFormat(game_mixer, &actual)
+		|| actual.freq != SAMPLERATE || actual.channels != 2))
+		SDL_SetError("SDL3_mixer did not create a 44100 Hz stereo mixer");
+	else if (game_mixer)
+		music_track = MIX_CreateTrack(game_mixer);
+	if (!music_track || !MIX_SetPostMixCallback(game_mixer, I_MixerPostMix, NULL))
+	{
+		CONS_Alert(CONS_ERROR, "Error starting SDL3_mixer: %s\n", SDL_GetError());
+		if (game_mixer)
+		MIX_DestroyMixer(game_mixer);
+		game_mixer = NULL;
+		music_track = NULL;
 		return;
 	}
+#ifdef HAVE_AUDIO_OUTPUT_PICKER
+	strcpy(active_audio_output, device == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK ? AUDIO_OUTPUT_DEFAULT : cv_audiooutput.string);
+#endif
+	CONS_Printf("Audio output: %s\n", device == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK ? "System Default" : SDL_GetAudioDeviceName(device));
+	var_cleanup();
+	music_volume = sfx_volume = 0;
 
 #ifdef HAVE_OPENMPT
 	CONS_Printf("libopenmpt version: %s\n", openmpt_get_string("library_version"));
@@ -425,39 +469,55 @@ void I_StartupSound(void)
 
 	sound_started = true;
 	songpaused = false;
-	Mix_AllocateChannels(SFX_MIX_CHANNELS);
+	memset(sfx_tracks, 0, sizeof sfx_tracks);
 	memset(mix_voices,0,sizeof mix_voices);
 	memset(mix_peaks,0,sizeof mix_peaks);
 	mix_headroom_gain=AUDIO_GAIN_ONE;
 	mix_voice_limit=0; mix_headroom_tic=0; mix_music_applied=-1;
+	if (music_layer_count)
+		I_StartMusicLayers();
+}
+
+static void I_CloseSound(boolean restarting)
+{
+	I_StopMovieAudioCapture();
+	I_StopMusicLayers(restarting);
+	I_UnloadSong();
+	sound_started = false;
+#ifdef HAVE_AUDIO_OUTPUT_PICKER
+	active_audio_output[0] = '\0';
+#endif
+	if (game_mixer)
+		MIX_DestroyMixer(game_mixer);
+	game_mixer = NULL;
+	music_track = NULL;
+	memset(sfx_tracks, 0, sizeof sfx_tracks);
+
+	if (!restarting && mixer_initialized)
+	{
+		MIX_Quit();
+		mixer_initialized = false;
+	}
+	if (SDL_WasInit(SDL_INIT_AUDIO))
+		SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 void I_ShutdownSound(void)
 {
-	I_StopMovieAudioCapture();
-	if (!sound_started)
-		return; // not an error condition
-	sound_started = false;
-
-	Mix_CloseAudio();
-#if SDL_MIXER_VERSION_ATLEAST(1,2,11)
-	Mix_Quit();
-#endif
-
-	SDL_QuitSubSystem(SDL_INIT_AUDIO);
-
-#ifdef HAVE_GME
-	if (gme)
-		gme_delete(gme);
-#endif
-#ifdef HAVE_OPENMPT
-	if (openmpt_mhandle)
-		openmpt_module_destroy(openmpt_mhandle);
-#endif
+	I_CloseSound(false);
 }
+
+void I_RestartSound(void)
+{
+	I_CloseSound(true);
+	I_StartupSound();
+}
+
+static void I_UpdateMusicFade(void);
 
 void I_UpdateSound(void)
 {
+	I_UpdateMusicFade();
 	if (fading_do_callback)
 	{
 		if (fading_callback)
@@ -466,6 +526,7 @@ void I_UpdateSound(void)
 		fading_do_callback = false;
 	}
 	I_RebalanceSfx(-1,true);
+	I_UpdateMusicLayers();
 }
 
 /// ------------------------
@@ -474,10 +535,10 @@ void I_UpdateSound(void)
 
 // this is as fast as I can possibly make it.
 // sorry. more asm needed.
-static Mix_Chunk *ds2chunk(void *stream)
+static sound_chunk_t *ds2chunk(void *stream, size_t length, sfxloadfailure_t *failure)
 {
 	UINT16 ver,freq;
-	UINT32 samples, i, newsamples;
+	UINT32 samples, i;
 	UINT8 *sound;
 
 	SINT8 *s;
@@ -485,42 +546,36 @@ static Mix_Chunk *ds2chunk(void *stream)
 	INT16 o;
 	fixed_t step, frac;
 
+	if (length < 8)
+		return NULL;
+
 	// lump header
 	ver = READUINT16(stream); // sound version format?
 	if (ver != 3) // It should be 3 if it's a doomsound...
 		return NULL; // onos! it's not a doomsound!
 	freq = READUINT16(stream);
 	samples = READUINT32(stream);
+	if (!freq || samples > length - 8)
+		return NULL;
 
-	// convert from signed 8bit ???hz to signed 16bit 44100hz.
-	switch(freq)
+	if (!samples)
 	{
-	case 44100:
-		if (samples >= UINT32_MAX>>2)
-			return NULL; // would wrap, can't store.
-		newsamples = samples;
-		break;
-	case 22050:
-		if (samples >= UINT32_MAX>>3)
-			return NULL; // would wrap, can't store.
-		newsamples = samples<<1;
-		break;
-	case 11025:
-		if (samples >= UINT32_MAX>>4)
-			return NULL; // would wrap, can't store.
-		newsamples = samples<<2;
-		break;
-	default:
-		frac = (44100 << FRACBITS) / (UINT32)freq;
-		if (!(frac & 0xFFFF)) // other solid multiples (change if FRACBITS != 16)
-			newsamples = samples * (frac >> FRACBITS);
-		else // strange and unusual fractional frequency steps, plus anything higher than 44100hz.
-			newsamples = FixedMul(FixedDiv(samples, freq), 44100) + 1; // add 1 to counter truncation.
-		if (newsamples >= UINT32_MAX>>2)
-			return NULL; // would and/or did wrap, can't store.
-		break;
+		*failure = SFX_LOAD_EMPTY;
+		return NULL;
 	}
-	sound = Z_Malloc(newsamples<<2, PU_SOUND, NULL); // samples * frequency shift * bytes per sample * channels
+	// Each output sample is 16-bit stereo. Round up before allocating the resampled buffer.
+	const UINT64 newsamples = ((UINT64)samples * SAMPLERATE + freq - 1) / freq;
+	if (newsamples > UINT32_MAX / 4)
+	{
+		*failure = SFX_LOAD_TOO_LARGE;
+		return NULL;
+	}
+	sound = malloc((size_t)newsamples * 4);
+	if (!sound)
+	{
+		*failure = SFX_LOAD_NO_MEMORY;
+		return NULL;
+	}
 
 	s = (SINT8 *)stream;
 	d = (INT16 *)sound;
@@ -581,35 +636,29 @@ static Mix_Chunk *ds2chunk(void *stream)
 	}
 
 	// return Mixer Chunk.
-	return Mix_QuickLoad_RAW(sound, (Uint32)((UINT8*)d-sound));
+	return I_MakePCMChunk(sound, (Uint32)((UINT8*)d-sound), false);
 }
 
-void *I_GetSfx(sfxinfo_t *sfx)
+void *I_GetSfx(sfxinfo_t *sfx, sfxloadfailure_t *failure)
 {
 	void *lump;
-	Mix_Chunk *chunk;
-	SDL_RWops *rw;
+	sound_chunk_t *chunk;
+	SDL_IOStream *rw;
 #ifdef HAVE_GME
 	Music_Emu *emu;
 	gme_info_t *info;
 #endif
 
-	if (sfx->lumpnum == LUMPERROR)
-		sfx->lumpnum = S_GetSfxLumpNum(sfx);
-	sfx->length = W_LumpLength(sfx->lumpnum);
-
 	lump = W_TryCacheLumpNum(sfx->lumpnum, PU_SOUND);
 	if (!lump)
 	{
-		CONS_Alert(CONS_WARNING,
-			"Skipping unreadable sound %.6s; the containing add-on may have changed while SRB2 was running.\n",
-			sfx->name);
+		*failure = SFX_LOAD_UNREADABLE;
 		return NULL;
 	}
 
 	// convert from standard DoomSound format.
-	chunk = ds2chunk(lump);
-	if (chunk)
+	chunk = ds2chunk(lump, sfx->length, failure);
+	if (chunk || *failure != SFX_LOAD_BAD_FORMAT)
 	{
 		Z_Free(lump);
 		return chunk;
@@ -618,7 +667,7 @@ void *I_GetSfx(sfxinfo_t *sfx)
 	// Not a doom sound? Try something else.
 #ifdef HAVE_GME
 	// VGZ format
-	if (((UINT8 *)lump)[0] == 0x1F
+	if (sfx->length >= 18 && ((UINT8 *)lump)[0] == 0x1F
 		&& ((UINT8 *)lump)[1] == 0x8B)
 	{
 #ifdef HAVE_ZLIB
@@ -661,7 +710,7 @@ void *I_GetSfx(sfxinfo_t *sfx)
 					gme_free_info(info);
 					gme_delete(emu);
 
-					return Mix_QuickLoad_RAW((Uint8 *)mem, len);
+					return I_MakePCMChunk((Uint8 *)mem, len, true);
 				}
 			}
 			else
@@ -694,245 +743,205 @@ void *I_GetSfx(sfxinfo_t *sfx)
 		gme_free_info(info);
 		gme_delete(emu);
 
-		return Mix_QuickLoad_RAW((Uint8 *)mem, len);
+		return I_MakePCMChunk((Uint8 *)mem, len, true);
 	}
 #endif
 
-	// Try to load it as a WAVE or OGG using Mixer.
-	rw = SDL_RWFromMem(lump, sfx->length);
-	if (rw != NULL)
-	{
-		chunk = Mix_LoadWAV_RW(rw, 1);
-		return chunk;
-	}
-
-	return NULL; // haven't been able to get anything
+	// Decode WAV, Vorbis and other supported formats to the game's PCM format.
+	rw = SDL_IOFromConstMem(lump, sfx->length);
+	chunk = rw ? I_DecodePCMChunk(rw, failure) : NULL;
+	Z_Free(lump);
+	return chunk;
 }
 
 void I_FreeSfx(sfxinfo_t *sfx)
 {
-	mix_peaks[sfx-S_sfx].chunk=NULL;
-	if (sfx->data)
+	mix_peaks[sfx - S_sfx].chunk = NULL;
+	sound_chunk_t *chunk = sfx->data;
+	if (chunk)
 	{
-		Mix_Chunk *chunk = (Mix_Chunk*)sfx->data;
-		UINT8 *abufdata = NULL;
-		if (chunk->allocated == 0)
-		{
-			// We allocated the data in this chunk, so get the abuf from mixer, then let it free the chunk, THEN we free the data
-			// I believe this should ensure the sound is not playing when we free it
-			abufdata = chunk->abuf;
-		}
 		for (INT32 i = 0; i < mix_voice_limit; i++)
-			if (mix_voices[i].chunk == chunk) mix_voices[i].active = false;
-		Mix_FreeChunk(sfx->data);
-		if (abufdata)
-		{
-			// I'm going to assume we used Z_Malloc to allocate this data.
-			Z_Free(abufdata);
-		}
+			if (mix_voices[i].chunk == chunk)
+			{
+				I_StopSound(i);
+				if (sfx_tracks[i])
+					MIX_SetTrackAudio(sfx_tracks[i], NULL);
+				mix_voices[i].chunk = NULL;
+			}
+		I_FreePCMChunk(chunk);
 	}
 	sfx->data = NULL;
 	sfx->lumpnum = LUMPERROR;
 }
 
-INT32 I_StartSound(sfxenum_t id, UINT8 vol, UINT8 sep, UINT8 pitch, UINT8 priority, INT32 channel)
+INT32 I_StartSound(sfxenum_t id, UINT8 vol, UINT8 sep, UINT8 pitch, UINT8 priority, INT32 channel, fixed_t distance_gain)
 {
- Mix_Chunk *chunk=S_sfx[id].data;
- INT32 handle;
- if (!chunk) return -1;
- if (channel < 0) channel=Mix_GroupAvailable(-1);
- if (channel < 0 || channel >= SFX_MIX_CHANNELS) return -1;
- Mix_HaltChannel(channel);
- mix_voices[channel].chunk=chunk;
- mix_voices[channel].peak=I_SfxPeak(id,chunk);
- mix_voices[channel].volume=vol;
- mix_voices[channel].pan=sep;
- mix_voices[channel].active=true;
- mix_voices[channel].applied=-1;
- mix_voice_limit=max(mix_voice_limit,channel+1);
-
-
- I_RebalanceSfx(channel,false);
- Mix_SetPanning(channel,min((UINT16)(255-sep)<<1,255),min((UINT16)sep<<1,255));
- handle=Mix_PlayChannel(channel,chunk,0);
- if (handle < 0) mix_voices[channel].active=false;
- (void)pitch; (void)priority;
- return handle;
+	sound_chunk_t *chunk = S_sfx[id].data;
+	if (!game_mixer || !chunk)
+		return -1;
+	if (channel < 0)
+		for (INT32 i = 0; i < SFX_MIX_CHANNELS; ++i)
+			if (!sfx_tracks[i] || !MIX_TrackPlaying(sfx_tracks[i]))
+			{
+				channel = i;
+				break;
+			}
+	if (channel < 0 || channel >= SFX_MIX_CHANNELS)
+		return -1;
+	mix_voice_t *voice = &mix_voices[channel];
+	MIX_Track *track = sfx_tracks[channel];
+	if (!track)
+	{
+		track = MIX_CreateTrack(game_mixer);
+		if (!track)
+			return -1;
+		if (!MIX_SetTrackCookedCallback(track, I_MixSfxDistance, voice))
+		{
+			MIX_DestroyTrack(track);
+			return -1;
+		}
+		sfx_tracks[channel] = track;
+	}
+	MIX_StopTrack(track, 0);
+	voice->active = false;
+	voice->distance = distance_gain;
+	SDL_SetAtomicInt(&voice->distance_target, distance_gain);
+	voice->distance_gain = distance_gain / (float)FRACUNIT;
+	voice->ramp_target = distance_gain;
+	voice->ramp_frames = 0;
+	if (!MIX_SetTrackAudio(track, chunk->audio))
+		return -1;
+	voice->chunk = chunk;
+	voice->pan_applied = false;
+	voice->peak = I_SfxPeak(id, chunk);
+	voice->volume = vol;
+	voice->active = true;
+	voice->applied = -1;
+	mix_voice_limit = max(mix_voice_limit, channel + 1);
+	I_SetSfxPanning(channel, sep);
+	I_RebalanceSfx(channel, false);
+	if (!MIX_PlayTrack(track, 0))
+		voice->active = false;
+	(void)pitch;
+	(void)priority;
+	return voice->active ? channel : -1;
 }
 
 void I_StopSound(INT32 handle)
 {
- if (handle < 0 || handle >= SFX_MIX_CHANNELS) return;
- Mix_HaltChannel(handle);
- mix_voices[handle].active=false;
+	if (handle < 0 || handle >= SFX_MIX_CHANNELS)
+		return;
+	if (sfx_tracks[handle])
+		MIX_StopTrack(sfx_tracks[handle], 0);
+	mix_voices[handle].active = false;
 }
 
 boolean I_SoundIsPlaying(INT32 handle)
 {
- if (handle < 0 || handle >= SFX_MIX_CHANNELS) return false;
- return Mix_Playing(handle);
+	return handle >= 0 && handle < SFX_MIX_CHANNELS && sfx_tracks[handle]
+		&& MIX_TrackPlaying(sfx_tracks[handle]);
 }
 
-void I_UpdateSoundParams(INT32 handle, UINT8 vol, UINT8 sep, UINT8 pitch)
+void I_UpdateSoundParams(INT32 handle, UINT8 vol, UINT8 sep, UINT8 pitch, fixed_t distance_gain)
 {
- if (handle < 0 || handle >= SFX_MIX_CHANNELS) return;
- mix_voices[handle].volume=vol;
- mix_voices[handle].pan=sep;
- Mix_SetPanning(handle,min((UINT16)(255-sep)<<1,255),min((UINT16)sep<<1,255));
- (void)pitch;
+	if (handle < 0 || handle >= SFX_MIX_CHANNELS || !sfx_tracks[handle])
+		return;
+	mix_voice_t *voice = &mix_voices[handle];
+	voice->volume = vol;
+	if (voice->distance != distance_gain)
+	{
+		voice->distance = distance_gain;
+		SDL_SetAtomicInt(&voice->distance_target, distance_gain);
+	}
+	I_SetSfxPanning(handle, sep);
+	(void)pitch;
 }
 
 void I_SetSfxVolume(UINT8 volume)
 {
- sfx_volume=volume;
- I_RebalanceSfx(-1,false);
+	sfx_volume = volume;
+	I_RebalanceSfx(-1, false);
 }
 
 /// ------------------------
 /// Music Utilities
 /// ------------------------
 
-static UINT32 get_real_volume(UINT8 volume)
-{
-#ifdef _WIN32
- if (I_SongType() == MU_MID) return I_NominalMusicVolume(volume);
-#endif
- return (UINT32)((UINT64)I_NominalMusicVolume(volume)*mix_headroom_gain/AUDIO_GAIN_ONE);
-}
-
 static UINT32 get_adjusted_position(UINT32 position)
 {
 	// all in milliseconds
 	UINT32 length = I_GetSongLength();
 	UINT32 looppoint = I_GetSongLoopPoint();
-	if (length)
-		return position >= length ? (position % (length-looppoint)) : position;
-	else
-		return position;
+	if (position >= length && length > looppoint)
+		return looppoint + (position - looppoint) % (length - looppoint);
+	return position;
 }
 
-static void do_fading_callback(void)
+static void I_UpdateMusicFade(void)
 {
-	// TODO: Should I use a mutex here or something?
-	fading_do_callback = true;
-}
-
-/// ------------------------
-/// Music Hooks
-/// ------------------------
-
-static void count_music_bytes(int chan, void *stream, int len, void *udata)
-{
-	(void)chan;
-	(void)stream;
-	(void)udata;
-
-	if (!music || I_SongType() == MU_GME || I_SongType() == MU_MOD || I_SongType() == MU_MID)
+	if (!is_fading)
 		return;
-	music_bytes += len;
-}
 
-static void music_loop(void)
-{
-	if (is_looping)
+	const UINT64 now = SDL_GetTicks();
+	const UINT64 elapsed = now - fading_update;
+	fading_update = now;
+	if (songpaused)
+		return;
+	if (elapsed >= fading_timer)
 	{
-		Mix_PlayMusic(music, 0);
-		Mix_SetMusicPosition(loop_point);
-		music_bytes = (UINT32)(loop_point*44100.0L*4); //assume 44.1khz, 4-byte length (see I_GetSongPosition)
-	}
-	else
-	{
-		// HACK: Let fade timing proceed beyond the end of a
-		// non-looping song. This is a specific case where the timing
-		// should persist after stopping a song, so I don't believe
-		// this should apply every time the user stops a song.
-		// This is auto-unset in var_cleanup, called by I_StopSong
-		fading_nocleanup = true;
-		I_StopSong();
-	}
-}
-
-static UINT32 music_fade(UINT32 interval, void *param)
-{
-	(void)param;
-
-	if (!is_fading ||
-		internal_volume == fading_target ||
-		fading_duration == 0)
-	{
+		I_SetInternalMusicVolume(fading_target);
 		I_StopFadingSong();
-		do_fading_callback();
-		return 0;
+		fading_do_callback = true;
+		return;
 	}
-	else if (songpaused) // don't decrement timer
-		return interval;
-	else if ((fading_timer -= 10) <= 0)
-	{
-		internal_volume = fading_target;
-		Mix_VolumeMusic(get_real_volume(music_volume));
-		I_StopFadingSong();
-		do_fading_callback();
-		return 0;
-	}
-	else
-	{
-		UINT8 delta = abs(fading_target - fading_source);
-		fixed_t factor = FixedDiv(fading_duration - fading_timer, fading_duration);
-		if (fading_target < fading_source)
-			internal_volume = max(min(internal_volume, fading_source - FixedMul(delta, factor)), fading_target);
-		else if (fading_target > fading_source)
-			internal_volume = min(max(internal_volume, fading_source + FixedMul(delta, factor)), fading_target);
-		Mix_VolumeMusic(get_real_volume(music_volume));
-		return interval;
-	}
+
+	fading_timer -= (UINT32)elapsed;
+	const INT64 delta = (INT32)fading_target - (INT32)fading_source;
+	I_SetInternalMusicVolume(fading_source + delta * (fading_duration - fading_timer) / fading_duration);
 }
 
+#if defined(HAVE_GME) || defined(HAVE_OPENMPT)
+static void SDLCALL I_SupplyMusicStream(void *userdata, SDL_AudioStream *stream,
+	int additional_amount, int total_amount)
+{
+	Sint16 pcm[2048];
+	(void)userdata;
+	(void)total_amount;
+	int frames_left = (additional_amount + 3) / 4;
+	while (frames_left > 0)
+	{
+		const int frames = min(frames_left, (int)(SDL_arraysize(pcm) / 2));
+		memset(pcm, 0, frames * 4);
 #ifdef HAVE_GME
-static void mix_gme(void *udata, Uint8 *stream, int len)
-{
-	int i;
-	short *p;
-
-	(void)udata;
-
-	// no gme? no music.
-	if (!gme || gme_track_ended(gme) || songpaused)
-		return;
-
-	// play gme into stream
-	gme_play(gme, len/2, (short *)stream);
-
-	// Limiter to prevent music from being disorted with some formats
-	if (music_volume >= 18)
-		music_volume = 18;
-
-	// apply volume to stream
-	for (i = 0, p = (short *)stream; i < len / 2; i++, p++)
-		*p = (INT32)(((INT64)*p) * music_volume * internal_volume * mix_headroom_gain / (100LL*20*AUDIO_GAIN_ONE));
-}
+		if (gme && !gme_track_ended(gme))
+			gme_play(gme, frames * 2, pcm);
 #endif
-
 #ifdef HAVE_OPENMPT
-static void mix_openmpt(void *udata, Uint8 *stream, int len)
+		if (openmpt_mhandle)
+			openmpt_module_read_interleaved_stereo(openmpt_mhandle, SAMPLERATE, frames, pcm);
+#endif
+		if (!SDL_PutAudioStreamData(stream, pcm, frames * 4))
+			return;
+		frames_left -= frames;
+	}
+}
+
+static boolean I_PlayMusicStream(void)
 {
-	int i;
-	short *p;
-
-	(void)udata;
-
-	if (!openmpt_mhandle || songpaused)
-		return;
-
-	// Play module into stream
-	openmpt_module_read_interleaved_stereo(openmpt_mhandle, SAMPLERATE, BUFFERSIZE, (short *)stream);
-
-	// Limiter to prevent music from being disorted with some formats
-	if (music_volume >= 18)
-		music_volume = 18;
-
-	// apply volume to stream
-	for (i = 0, p = (short *)stream; i < len / 2; i++, p++)
-		*p = (INT32)(((INT64)*p) * music_volume * internal_volume * mix_headroom_gain / (100LL*20*AUDIO_GAIN_ONE));
+	music_stream = SDL_CreateAudioStream(&game_audio_format, &game_audio_format);
+	if (music_stream && SDL_SetAudioStreamGetCallback(music_stream, I_SupplyMusicStream, NULL)
+		&& MIX_SetTrackAudioStream(music_track, music_stream) && MIX_PlayTrack(music_track, 0))
+	{
+		I_SetMusicVolume(music_volume);
+		return true;
+	}
+	if (music_stream)
+	{
+		MIX_SetTrackAudio(music_track, NULL);
+		SDL_DestroyAudioStream(music_stream);
+		music_stream = NULL;
+	}
+	return false;
 }
 #endif
 
@@ -964,36 +973,12 @@ musictype_t I_SongType(void)
 	if (openmpt_mhandle)
 		return MU_MOD_EX;
 #endif
-	if (!music)
-		return MU_NONE;
-	else if (Mix_GetMusicType(music) == MUS_MID)
-	{
-#ifdef HAVE_MIXERX
-		if (Mix_GetMidiPlayer() != MIDI_Native)
-			return MU_MID_EX;
-		else
-#endif
-		return MU_MID;
-	}
-	else if (Mix_GetMusicType(music) == MUS_MOD || Mix_GetMusicType(music) == MUS_MODPLUG)
-		return MU_MOD;
-	else if (Mix_GetMusicType(music) == MUS_MP3 || Mix_GetMusicType(music) == MUS_MP3_MAD)
-		return MU_MP3;
-	else
-		return (musictype_t)Mix_GetMusicType(music);
+	return music ? music_type : MU_NONE;
 }
 
 boolean I_SongPlaying(void)
 {
-	return (
-#ifdef HAVE_GME
-		(I_SongType() == MU_GME && gme) ||
-#endif
-#ifdef HAVE_OPENMPT
-		(I_SongType() == MU_MOD_EX && openmpt_mhandle) ||
-#endif
-		music != NULL
-	);
+	return music_track && (MIX_TrackPlaying(music_track) || MIX_TrackPaused(music_track));
 }
 
 boolean I_SongPaused(void)
@@ -1012,9 +997,9 @@ boolean I_SetSongSpeed(float speed)
 #ifdef HAVE_GME
 	if (gme)
 	{
-		SDL_LockAudio();
+		MIX_LockMixer(game_mixer);
 		gme_set_tempo(gme, speed);
-		SDL_UnlockAudio();
+		MIX_UnlockMixer(game_mixer);
 		return true;
 	}
 	else
@@ -1085,43 +1070,54 @@ UINT32 I_GetSongLength(void)
 		return (UINT32)(openmpt_module_get_duration_seconds(openmpt_mhandle) * 1000.);
 	else
 #endif
-	if (!music || I_SongType() == MU_MOD || I_SongType() == MU_MID)
+	if (!music)
 		return 0;
-	else
-	{
-#ifdef HAVE_MIXERX
-#if SDL_MIXER_VERSION_ATLEAST(2,5,0)
-		double xlength = Mix_MusicDuration(music);
-#else
-		double xlength = Mix_GetMusicTotalTime(music);
-#endif
+	const Sint64 frames = MIX_GetAudioDuration(music);
+	return frames >= 0 ? (UINT32)MIX_AudioFramesToMS(music, frames) : (UINT32)(song_length * 1000);
+}
 
-		if (xlength >= 0)
-			return (UINT32)(xlength*1000);
-#endif
-		// VERY IMPORTANT to set your LENGTHMS= in your song files, folks!
-		// SDL mixer can't read music length itself.
-		length = (UINT32)(song_length*1000);
-		if (!length)
-			CONS_Debug(DBG_DETAILED, "Getting music length: music is missing LENGTHMS= tag. Needed for seeking.\n");
-		return length;
-	}
+static boolean I_PlayDecodedMusic(boolean looping, UINT32 start_ms)
+{
+	SDL_PropertiesID options = SDL_CreateProperties();
+	if (!options)
+		return false;
+	SDL_SetNumberProperty(options, MIX_PROP_PLAY_LOOPS_NUMBER, looping ? -1 : 0);
+	SDL_SetNumberProperty(options, MIX_PROP_PLAY_START_MILLISECOND_NUMBER, start_ms);
+	if (looping && loop_point > 0)
+		SDL_SetNumberProperty(options, MIX_PROP_PLAY_LOOP_START_MILLISECOND_NUMBER, (Sint64)(loop_point * 1000));
+	const bool playing = MIX_PlayTrack(music_track, options);
+	SDL_DestroyProperties(options);
+	return playing;
 }
 
 boolean I_SetSongLoopPoint(UINT32 looppoint)
 {
-	if (!music || I_SongType() == MU_GME || I_SongType() == MU_MOD || I_SongType() == MU_MID || !is_looping)
+	if (!music || !music_track || !is_looping || music_type == MU_MID_EX)
 		return false;
-	else
-	{
-		UINT32 length = I_GetSongLength();
 
-		if (length > 0)
-			looppoint %= length;
-
-		loop_point = max((float)(looppoint / 1000.0L), 0);
+	const UINT32 length = I_GetSongLength();
+	if (length)
+		looppoint %= length;
+	const float updated = looppoint / 1000.0f;
+	if (updated == loop_point)
 		return true;
+
+	MIX_LockMixer(game_mixer);
+	const bool paused_track = MIX_TrackPaused(music_track);
+	const bool active = paused_track || MIX_TrackPlaying(music_track);
+	const UINT32 position = active ? I_GetSongPosition() : 0;
+	const float previous = loop_point;
+	loop_point = updated;
+	bool applied = !active || I_PlayDecodedMusic(true, position);
+	if (!applied)
+	{
+		loop_point = previous;
+		I_PlayDecodedMusic(true, position);
 	}
+	if (paused_track)
+		MIX_PauseTrack(music_track);
+	MIX_UnlockMixer(game_mixer);
+	return applied;
 }
 
 UINT32 I_GetSongLoopPoint(void)
@@ -1154,7 +1150,7 @@ UINT32 I_GetSongLoopPoint(void)
 
 boolean I_SetSongPosition(UINT32 position)
 {
-	UINT32 length;
+
 #ifdef HAVE_GME
 	if (gme)
 	{
@@ -1166,9 +1162,9 @@ boolean I_SetSongPosition(UINT32 position)
 		// if (length)
 		// 	position = get_adjusted_position(position);
 
-		// SDL_LockAudio();
+		// MIX_LockMixer(game_mixer);
 		// gme_err_t gme_e = gme_seek(gme, position);
-		// SDL_UnlockAudio();
+		// MIX_UnlockMixer(game_mixer);
 
 		// if (gme_e != NULL)
 		// {
@@ -1190,30 +1186,9 @@ boolean I_SetSongPosition(UINT32 position)
 	}
 	else
 #endif
-	if (!music || I_SongType() == MU_MID)
+	if (!music || !music_track)
 		return false;
-	else if (I_SongType() == MU_MOD)
-		return Mix_SetMusicPosition(position); // Goes by channels
-	else
-	{
-		// Because SDL mixer can't identify song length, if you have
-		// a position input greater than the real length, then
-		// music_bytes becomes inaccurate.
-
-		length = I_GetSongLength(); // get it in MS
-		if (length)
-			position = get_adjusted_position(position);
-
-		Mix_RewindMusic(); // needed for mp3
-		if(Mix_SetMusicPosition((float)(position/1000.0L)) == 0)
-			music_bytes = (UINT32)(position/1000.0L*44100.0L*4); //assume 44.1khz, 4-byte length (see I_GetSongPosition)
-		else
-			// NOTE: This block fires on incorrect song format,
-			// NOT if position input is greater than song length.
-			music_bytes = 0;
-
-		return true;
-	}
+	return MIX_SetTrackPlaybackPosition(music_track, MIX_AudioMSToFrames(music, get_adjusted_position(position)));
 }
 
 UINT32 I_GetSongPosition(void)
@@ -1255,20 +1230,10 @@ UINT32 I_GetSongPosition(void)
 		//return get_adjusted_position((UINT32)(openmpt_module_get_position_seconds(openmpt_mhandle)*1000.));
 	else
 #endif
-	if (!music || I_SongType() == MU_MID)
+	if (!music || !music_track)
 		return 0;
-	else
-	{
-#ifdef HAVE_MIXERX
-		double xposition = Mix_GetMusicPosition(music);
-		if (xposition >= 0)
-			return (UINT32)(xposition*1000);
-#endif
-		return (UINT32)(music_bytes/44100.0L*1000.0L/4); //assume 44.1khz
-		// 4 = byte length for 16-bit samples (AUDIO_S16SYS), stereo (2-channel)
-		// This is hardcoded in I_StartupSound. Other formats for factor:
-		// 8M: 1 | 8S: 2 | 16M: 2 | 16S: 4
-	}
+	const Sint64 frames = MIX_GetTrackPlaybackPosition(music_track);
+	return frames >= 0 ? (UINT32)MIX_TrackFramesToMS(music_track, frames) : 0;
 }
 
 /// ------------------------
@@ -1284,7 +1249,8 @@ boolean I_LoadSong(char *data, size_t len)
 	const size_t key2len = strlen(key2);
 	const size_t key3len = strlen(key3);
 	char *p = data;
-	SDL_RWops *rw;
+	if (!game_mixer || !data || len < 4)
+		return false;
 
 	if (music
 #ifdef HAVE_GME
@@ -1300,7 +1266,7 @@ boolean I_LoadSong(char *data, size_t len)
 	var_cleanup();
 
 #ifdef HAVE_GME
-	if ((UINT8)data[0] == 0x1F
+	if (len >= 18 && (UINT8)data[0] == 0x1F
 		&& (UINT8)data[1] == 0x8B)
 	{
 #ifdef HAVE_ZLIB
@@ -1389,16 +1355,22 @@ boolean I_LoadSong(char *data, size_t len)
 	}
 #endif
 
-	// Let's see if Mixer is able to load this.
-	rw = SDL_RWFromMem(data, len);
-	{
-		music = Mix_LoadMUS_RW(rw, 1);
-	}
+	#ifdef HAVE_SDL3_MIDI
+	if (!memcmp(data, "MThd", 4))
+		music = I_LoadMidiAudio(data, len);
+	else
+#endif
+		music = MIX_LoadAudioNoCopy(NULL, data, len, false);
 	if (!music)
 	{
-		CONS_Alert(CONS_ERROR, "Mix_LoadMUS_RW: %s\n", Mix_GetError());
+		CONS_Alert(CONS_ERROR, "SDL3 music decode: %s\n", SDL_GetError());
 		return false;
 	}
+	music_type = !memcmp(data, "OggS", 4) ? MU_OGG :
+		!memcmp(data, "fLaC", 4) ? MU_FLAC :
+		!memcmp(data, "MThd", 4) ? MU_MID_EX :
+		!memcmp(data, "ID3", 3) || (((UINT8)data[0] == 0xff) && ((UINT8)data[1] & 0xe0) == 0xe0) ? MU_MP3 :
+		MU_WAV;
 
 	// Find the OGG loop point.
 	loop_point = 0.0f;
@@ -1464,7 +1436,7 @@ void I_UnloadSong(void)
 #endif
 	if (music)
 	{
-		Mix_FreeMusic(music);
+		MIX_DestroyAudio(music);
 		music = NULL;
 	}
 }
@@ -1482,8 +1454,7 @@ boolean I_PlaySong(boolean looping)
 		gme_set_equalizer(gme, &eq);
 		gme_start_track(gme, 0);
 		current_track = 0;
-		Mix_HookMusic(mix_gme, gme);
-		return true;
+		return I_PlayMusicStream();
 	}
 	else
 #endif
@@ -1495,126 +1466,59 @@ boolean I_PlaySong(boolean looping)
 		if (looping)
 			openmpt_module_set_repeat_count(openmpt_mhandle, -1); // Always repeat
 		current_subsong = 0;
-		Mix_HookMusic(mix_openmpt, openmpt_mhandle);
-		return true;
+		return I_PlayMusicStream();
 	}
 	else
 #endif
-	if (!music)
+	if (!music || !music_track)
 		return false;
-
-	if (fpclassify(song_length) == FP_ZERO && (I_SongType() == MU_OGG || I_SongType() == MU_MP3 || I_SongType() == MU_FLAC))
-		CONS_Debug(DBG_DETAILED, "This song is missing a LENGTHMS= tag! Required to make seeking work properly.\n");
-
-	if (I_SongType() != MU_MOD && I_SongType() != MU_MID && Mix_PlayMusic(music, 0) == -1)
+	if (!MIX_SetTrackAudio(music_track, music))
 	{
-		CONS_Alert(CONS_ERROR, "Mix_PlayMusic: %s\n", Mix_GetError());
+		CONS_Alert(CONS_ERROR, "SDL3 music track: %s\n", SDL_GetError());
 		return false;
 	}
-	else if ((I_SongType() == MU_MOD || I_SongType() == MU_MID || I_SongType() == MU_MID_EX) && Mix_PlayMusic(music, looping ? -1 : 0) == -1) // if MOD, loop forever
-	{
-		CONS_Alert(CONS_ERROR, "Mix_PlayMusic: %s\n", Mix_GetError());
-		return false;
-	}
-
-	is_looping = looping;
-
+	const bool playing = I_PlayDecodedMusic(looping, 0);
+	if (!playing)
+		CONS_Alert(CONS_ERROR, "SDL3 music playback: %s\n", SDL_GetError());
+	is_looping = looping && playing;
 	I_SetMusicVolume(music_volume);
-
-	if (I_SongType() != MU_MOD && I_SongType() != MU_MID && I_SongType() != MU_MID_EX)
-		Mix_HookMusicFinished(music_loop); // don't bother counting if MOD
-
-	if(I_SongType() != MU_MOD && I_SongType() != MU_MID && I_SongType() != MU_MID_EX && !Mix_RegisterEffect(MIX_CHANNEL_POST, count_music_bytes, NULL, NULL))
-		CONS_Alert(CONS_WARNING, "Error registering SDL music position counter: %s\n", Mix_GetError());
-
-	return true;
+	return playing;
 }
 
 void I_StopSong(void)
 {
-	// HACK: See music_loop on why we want fade timing to proceed
-	// after end of song
-	if (!fading_nocleanup)
-		I_StopFadingSong();
-
-#ifdef HAVE_GME
-	if (gme)
+	I_StopFadingSong();
+	if (music_track)
 	{
-		Mix_HookMusic(NULL, NULL);
-		current_track = -1;
+		MIX_StopTrack(music_track, 0);
+		MIX_SetTrackAudio(music_track, NULL);
 	}
-#endif
-#ifdef HAVE_OPENMPT
-	if (openmpt_mhandle)
+	if (music_stream)
 	{
-		Mix_HookMusic(NULL, NULL);
-		current_subsong = -1;
+		SDL_DestroyAudioStream(music_stream);
+		music_stream = NULL;
 	}
-#endif
-	if (music)
-	{
-		Mix_UnregisterEffect(MIX_CHANNEL_POST, count_music_bytes);
-		Mix_HookMusicFinished(NULL);
-		Mix_HaltMusic();
-	}
-
 	var_cleanup();
 }
 
 void I_PauseSong(void)
 {
-	if(I_SongType() == MU_MID) // really, SDL Mixer? why can't you pause MIDI???
-		return;
-
-	if(I_SongType() != MU_GME && I_SongType() != MU_MOD && I_SongType() != MU_MID)
-		Mix_UnregisterEffect(MIX_CHANNEL_POST, count_music_bytes);
-
-	Mix_PauseMusic();
-	songpaused = true;
+	if (music_track && MIX_PauseTrack(music_track))
+		songpaused = true;
 }
 
 void I_ResumeSong(void)
 {
-	if (I_SongType() == MU_MID)
-		return;
-
-	if (I_SongType() != MU_GME && I_SongType() != MU_MOD && I_SongType() != MU_MID)
-	{
-		while(Mix_UnregisterEffect(MIX_CHANNEL_POST, count_music_bytes) != 0) { }
-			// HACK: fixes issue of multiple effect callbacks being registered
-
-		if(music && I_SongType() != MU_MOD && I_SongType() != MU_MID && !Mix_RegisterEffect(MIX_CHANNEL_POST, count_music_bytes, NULL, NULL))
-			CONS_Alert(CONS_WARNING, "Error registering SDL music position counter: %s\n", Mix_GetError());
-	}
-
-	Mix_ResumeMusic();
-	songpaused = false;
+	if (music_track && MIX_ResumeTrack(music_track))
+		songpaused = false;
 }
 
 void I_SetMusicVolume(UINT8 volume)
 {
-
 	music_volume = volume;
-	if (!I_SongPlaying())
-	{
-		mix_music_applied = -1;
-		return;
-	}
-
-#ifdef _WIN32
-	if (I_SongType() == MU_MID)
-		// HACK: Until we stop using native MIDI,
-		// disable volume changes
-		music_volume = 31;
-	else
-#endif
-		music_volume = volume;
-
-
-
-
 	mix_music_applied = -1;
-	I_RebalanceSfx(-1,false);
+	if (I_SongPlaying())
+		I_RebalanceSfx(-1, false);
 }
 
 boolean I_SetSongTrack(INT32 track)
@@ -1625,20 +1529,23 @@ boolean I_SetSongTrack(INT32 track)
 	{
 		if (current_track == track)
 			return false;
-		SDL_LockAudio();
+		MIX_LockMixer(game_mixer);
 		if (track >= 0 && track < gme_track_count(gme)-1)
 		{
 			gme_err_t gme_e = gme_start_track(gme, track);
 			if (gme_e != NULL)
 			{
+				MIX_UnlockMixer(game_mixer);
 				CONS_Alert(CONS_ERROR, "GME error: %s\n", gme_e);
 				return false;
 			}
 			current_track = track;
-			SDL_UnlockAudio();
+			if (music_stream)
+				SDL_ClearAudioStream(music_stream);
+			MIX_UnlockMixer(game_mixer);
 			return true;
 		}
-		SDL_UnlockAudio();
+		MIX_UnlockMixer(game_mixer);
 		return false;
 	}
 	else
@@ -1648,21 +1555,19 @@ boolean I_SetSongTrack(INT32 track)
 	{
 		if (current_subsong == track)
 			return false;
-		SDL_LockAudio();
+		MIX_LockMixer(game_mixer);
 		if (track >= 0 && track < openmpt_module_get_num_subsongs(openmpt_mhandle))
 		{
 			openmpt_module_select_subsong(openmpt_mhandle, track);
 			current_subsong = track;
-			SDL_UnlockAudio();
+			MIX_UnlockMixer(game_mixer);
 			return true;
 		}
-		SDL_UnlockAudio();
+		MIX_UnlockMixer(game_mixer);
 
 		return false;
 	}
 #endif
-	if (I_SongType() == MU_MOD)
-		return !Mix_SetMusicPosition(track);
 	(void)track;
 	return false;
 }
@@ -1676,15 +1581,13 @@ void I_SetInternalMusicVolume(UINT8 volume)
 	internal_volume = volume;
 	if (!I_SongPlaying())
 		return;
-	Mix_VolumeMusic(get_real_volume(music_volume));
+	I_ApplyMusicGain();
 }
 
 void I_StopFadingSong(void)
 {
-	if (fading_id)
-		SDL_RemoveTimer(fading_id);
 	is_fading = false;
-	fading_source = fading_target = fading_timer = fading_duration = fading_id = 0;
+	fading_source = fading_target = fading_timer = fading_duration = 0;
 	// don't unset fading_nocleanup here just yet; fading_callback is cleaned up
 	// in var_cleanup()
 }
@@ -1713,29 +1616,13 @@ boolean I_FadeSongFromVolume(UINT8 target_volume, UINT8 source_volume, UINT32 ms
 		return true;
 	}
 
-	// Round MS to nearest 10
-	// If n - lower > higher - n, then round up
-	ms = (ms - ((ms / 10) * 10) > (((ms / 10) * 10) + 10) - ms) ?
-		(((ms / 10) * 10) + 10) // higher
-		: ((ms / 10) * 10); // lower
-
-	if (!ms)
-		I_SetInternalMusicVolume(target_volume);
-	else if (source_volume != target_volume)
-	{
-		fading_id = SDL_AddTimer(10, music_fade, NULL);
-		if (fading_id)
-		{
-			is_fading = true;
-			fading_timer = fading_duration = ms;
-			fading_source = source_volume;
-			fading_target = target_volume;
-			fading_callback = callback;
-
-			if (internal_volume != source_volume)
-				I_SetInternalMusicVolume(source_volume);
-		}
-	}
+	is_fading = true;
+	fading_timer = fading_duration = ms;
+	fading_source = source_volume;
+	fading_target = target_volume;
+	fading_callback = callback;
+	fading_update = SDL_GetTicks();
+	I_SetInternalMusicVolume(source_volume);
 
 	return is_fading;
 }

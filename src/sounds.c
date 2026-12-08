@@ -896,6 +896,7 @@ sfxenum_t S_AddSoundFx(const char *name, boolean singular, INT32 flags, boolean 
 		S_sfx[i].lumpnum = LUMPERROR;
 		S_sfx[i].skinsound = -1;
 		S_sfx[i].usefulness = -1;
+		S_ResetSfxLoadState(i);
 
 		/// \todo if precached load it here
 		S_sfx[i].data = NULL;
@@ -917,5 +918,6 @@ void S_RemoveSoundFx(sfxenum_t id)
 		S_sfx[id].lumpnum = LUMPERROR;
 		I_FreeSfx(&S_sfx[id]);
 		S_sfx[id].priority = 0;
+		S_ResetSfxLoadState(id);
 	}
 }

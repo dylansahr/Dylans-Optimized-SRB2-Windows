@@ -14,7 +14,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "SDL.h"
+#include "SDL3/SDL.h"
 
 #include "command.h"
 #include "console.h"
@@ -334,6 +334,17 @@ static FILE *DRPC_OpenAssetIndex(void)
 {
 	FILE *stream;
 	char path[MAX_WADPATH];
+
+#if defined(_WIN32) && defined(HAVE_SDL)
+	const char *optimized = I_OptimizedInstallDirectory();
+	if (optimized)
+	{
+		snprintf(path, sizeof path, "%s%s", optimized, DRPC_ASSET_INDEX);
+		stream = fopen(path, "rt");
+		if (stream)
+			return stream;
+	}
+#endif
 
 	snprintf(path, sizeof path, "%s%s%s", srb2path, PATHSEP, DRPC_ASSET_INDEX);
 	stream = fopen(path, "rt");

@@ -41,9 +41,11 @@ void D_SRB2Main(void);
 
 // Called by IO functions when input is detected.
 void D_PostEvent(const event_t *ev);
+void D_PostEventWithInputAge(const event_t *ev, UINT64 source_age_ns);
 void D_ProcessEvents(void);
 
 const char *D_Home(void);
+extern UINT16 firstaddonwad;
 
 boolean D_IsPathAllowed(const char *path);
 boolean D_CheckPathAllowed(const char *path, const char *why);

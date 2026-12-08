@@ -22,8 +22,14 @@
 /**	\brief The R_DrawColumn_8 function
 	Experiment to make software go faster. Taken from the Boom source
 */
+#include "r_worldcolumn.inc"
+
 void R_DrawColumn_8(void)
 {
+	if (R_DrawWorldColumn(false, false, false, false, 0))
+		return;
+
+	const INT32 pitch = vid.width;
 	INT32 count;
 	register UINT8 *dest;
 	register fixed_t frac;
@@ -35,12 +41,12 @@ void R_DrawColumn_8(void)
 		return;
 
 #ifdef RANGECHECK
-	if ((unsigned)dc_x >= (unsigned)vid.width || dc_yl < 0 || dc_yh >= vid.height)
+	if ((unsigned)dc_x >= (unsigned)pitch || dc_yl < 0 || dc_yh >= vid.height)
 		return;
 #endif
 
 	// Framebuffer destination address.
-	dest = &topleft[dc_yl*vid.width + dc_x];
+	dest = &topleft[dc_yl*pitch + dc_x];
 
 	count++;
 
@@ -71,7 +77,7 @@ void R_DrawColumn_8(void)
 				//  using a lighting/special effects LUT.
 				// heightmask is the Tutti-Frutti fix
 				*dest = colormap[source[frac>>FRACBITS]];
-				dest += vid.width;
+				dest += pitch;
 
 				// Avoid overflow.
 				if (fracstep > 0x7FFFFFFF - frac)
@@ -88,10 +94,10 @@ void R_DrawColumn_8(void)
 			while ((count -= 2) >= 0) // texture height is a power of 2
 			{
 				*dest = colormap[source[(frac>>FRACBITS) & heightmask]];
-				dest += vid.width;
+				dest += pitch;
 				frac += fracstep;
 				*dest = colormap[source[(frac>>FRACBITS) & heightmask]];
-				dest += vid.width;
+				dest += pitch;
 				frac += fracstep;
 			}
 			if (count & 1)
@@ -109,6 +115,9 @@ void R_DrawColumn_8(void)
 
 void R_DrawSkyColumn_8(INT64 fracstep)
 {
+	if (R_DrawWorldColumn(false, true, false, false, fracstep))
+		return;
+
 	INT32 count = dc_yh - dc_yl;
 	UINT8 *restrict dest;
 	const UINT8 *restrict source = dc_source;
@@ -126,7 +135,7 @@ void R_DrawSkyColumn_8(INT64 fracstep)
 #endif
 
 	dest = &topleft[dc_yl*vid.width + dc_x];
-	frac = (INT64)dc_texturemid * FRACUNIT
+	frac = (INT64)dc_texturemid * FRACUNIT + fracstep/2
 		+ ((INT64)dc_yl - (centeryfrac >> FRACBITS))*fracstep
 		- (((centeryfrac & (FRACUNIT-1)) * fracstep) >> FRACBITS);
 
@@ -162,6 +171,11 @@ void R_DrawSkyColumn_8(INT64 fracstep)
 */
 void R_DrawColumnClamped_8(void)
 {
+	if (R_DrawWorldColumn(true, false, false, false, 0))
+		return;
+
+	const INT32 pitch = vid.width;
+	const INT32 postlength = dc_postlength;
 	INT32 count;
 	UINT8 *dest;
 	fixed_t frac;
@@ -173,12 +187,12 @@ void R_DrawColumnClamped_8(void)
 		return;
 
 #ifdef RANGECHECK
-	if ((unsigned)dc_x >= (unsigned)vid.width || dc_yl < 0 || dc_yh >= vid.height)
+	if ((unsigned)dc_x >= (unsigned)pitch || dc_yl < 0 || dc_yh >= vid.height)
 		return;
 #endif
 
 	// Framebuffer destination address.
-	dest = &topleft[dc_yl*vid.width + dc_x];
+	dest = &topleft[dc_yl*pitch + dc_x];
 
 	count++;
 
@@ -210,9 +224,9 @@ void R_DrawColumnClamped_8(void)
 				//  using a lighting/special effects LUT.
 				// heightmask is the Tutti-Frutti fix
 				idx = frac>>FRACBITS;
-				if (idx >= 0 && idx < dc_postlength)
+				if (idx >= 0 && idx < postlength)
 					*dest = colormap[source[idx]];
-				dest += vid.width;
+				dest += pitch;
 
 				// Avoid overflow.
 				if (fracstep > 0x7FFFFFFF - frac)
@@ -229,20 +243,20 @@ void R_DrawColumnClamped_8(void)
 			while ((count -= 2) >= 0) // texture height is a power of 2
 			{
 				idx = (frac>>FRACBITS) & heightmask;
-				if (idx >= 0 && idx < dc_postlength)
+				if (idx >= 0 && idx < postlength)
 					*dest = colormap[source[idx]];
-				dest += vid.width;
+				dest += pitch;
 				frac += fracstep;
 				idx = (frac>>FRACBITS) & heightmask;
-				if (idx >= 0 && idx < dc_postlength)
+				if (idx >= 0 && idx < postlength)
 					*dest = colormap[source[idx]];
-				dest += vid.width;
+				dest += pitch;
 				frac += fracstep;
 			}
 			if (count & 1)
 			{
 				idx = (frac>>FRACBITS) & heightmask;
-				if (idx >= 0 && idx < dc_postlength)
+				if (idx >= 0 && idx < postlength)
 					*dest = colormap[source[idx]];
 			}
 		}
@@ -251,6 +265,9 @@ void R_DrawColumnClamped_8(void)
 
 void R_Draw2sMultiPatchColumn_8(void)
 {
+	if (R_DrawWorldColumn(false, true, false, false, 0))
+		return;
+
 	INT32 count;
 	register UINT8 *dest;
 	register fixed_t frac;
@@ -342,6 +359,9 @@ void R_Draw2sMultiPatchColumn_8(void)
 
 void R_Draw2sMultiPatchTranslucentColumn_8(void)
 {
+	if (R_DrawWorldColumn(false, true, false, true, 0))
+		return;
+
 	INT32 count;
 	register UINT8 *dest;
 	register fixed_t frac;
@@ -476,6 +496,10 @@ void R_DrawShadeColumn_8(void)
 */
 void R_DrawTranslucentColumn_8(void)
 {
+	if (R_DrawWorldColumn(false, false, false, true, 0))
+		return;
+
+	const INT32 pitch = vid.width;
 	register INT32 count;
 	register UINT8 *dest;
 	register fixed_t frac, fracstep;
@@ -486,11 +510,11 @@ void R_DrawTranslucentColumn_8(void)
 		return;
 
 #ifdef RANGECHECK
-	if ((unsigned)dc_x >= (unsigned)vid.width || dc_yl < 0 || dc_yh >= vid.height)
+	if ((unsigned)dc_x >= (unsigned)pitch || dc_yl < 0 || dc_yh >= vid.height)
 		I_Error("R_DrawTranslucentColumn_8: %d to %d at %d", dc_yl, dc_yh, dc_x);
 #endif
 
-	dest = &topleft[dc_yl*vid.width + dc_x];
+	dest = &topleft[dc_yl*pitch + dc_x];
 
 	// Looks familiar.
 	fracstep = dc_iscale;
@@ -521,7 +545,7 @@ void R_DrawTranslucentColumn_8(void)
 				// using a lighting/special effects LUT.
 				// heightmask is the Tutti-Frutti fix
 				*dest = *(transmap + (colormap[source[frac>>FRACBITS]]<<8) + (*dest));
-				dest += vid.width;
+				dest += pitch;
 				if ((frac += fracstep) >= heightmask)
 					frac -= heightmask;
 			}
@@ -532,10 +556,10 @@ void R_DrawTranslucentColumn_8(void)
 			while ((count -= 2) >= 0) // texture height is a power of 2
 			{
 				*dest = *(transmap + (colormap[source[(frac>>FRACBITS)&heightmask]]<<8) + (*dest));
-				dest += vid.width;
+				dest += pitch;
 				frac += fracstep;
 				*dest = *(transmap + (colormap[source[(frac>>FRACBITS)&heightmask]]<<8) + (*dest));
-				dest += vid.width;
+				dest += pitch;
 				frac += fracstep;
 			}
 			if (count & 1)
@@ -549,6 +573,11 @@ void R_DrawTranslucentColumn_8(void)
 */
 void R_DrawTranslucentColumnClamped_8(void)
 {
+	if (R_DrawWorldColumn(true, false, false, true, 0))
+		return;
+
+	const INT32 pitch = vid.width;
+	const INT32 postlength = dc_postlength;
 	INT32 count;
 	UINT8 *dest;
 	fixed_t frac, fracstep;
@@ -559,11 +588,11 @@ void R_DrawTranslucentColumnClamped_8(void)
 		return;
 
 #ifdef RANGECHECK
-	if ((unsigned)dc_x >= (unsigned)vid.width || dc_yl < 0 || dc_yh >= vid.height)
+	if ((unsigned)dc_x >= (unsigned)pitch || dc_yl < 0 || dc_yh >= vid.height)
 		I_Error("R_DrawTranslucentColumnClamped_8: %d to %d at %d", dc_yl, dc_yh, dc_x);
 #endif
 
-	dest = &topleft[dc_yl*vid.width + dc_x];
+	dest = &topleft[dc_yl*pitch + dc_x];
 
 	// Looks familiar.
 	fracstep = dc_iscale;
@@ -595,9 +624,9 @@ void R_DrawTranslucentColumnClamped_8(void)
 				// using a lighting/special effects LUT.
 				// heightmask is the Tutti-Frutti fix
 				idx = frac>>FRACBITS;
-				if (idx >= 0 && idx < dc_postlength)
+				if (idx >= 0 && idx < postlength)
 					*dest = *(transmap + (colormap[source[idx]]<<8) + (*dest));
-				dest += vid.width;
+				dest += pitch;
 				if ((frac += fracstep) >= heightmask)
 					frac -= heightmask;
 			}
@@ -608,20 +637,20 @@ void R_DrawTranslucentColumnClamped_8(void)
 			while ((count -= 2) >= 0) // texture height is a power of 2
 			{
 				idx = (frac>>FRACBITS)&heightmask;
-				if (idx >= 0 && idx < dc_postlength)
+				if (idx >= 0 && idx < postlength)
 					*dest = *(transmap + (colormap[source[idx]]<<8) + (*dest));
-				dest += vid.width;
+				dest += pitch;
 				frac += fracstep;
 				idx = (frac>>FRACBITS)&heightmask;
-				if (idx >= 0 && idx < dc_postlength)
+				if (idx >= 0 && idx < postlength)
 					*dest = *(transmap + (colormap[source[idx]]<<8) + (*dest));
-				dest += vid.width;
+				dest += pitch;
 				frac += fracstep;
 			}
 			if (count & 1)
 			{
 				idx = (frac>>FRACBITS)&heightmask;
-				if (idx >= 0 && idx < dc_postlength)
+				if (idx >= 0 && idx < postlength)
 					*dest = *(transmap + (colormap[source[idx]]<<8) + (*dest));
 			}
 		}
@@ -667,6 +696,9 @@ void R_DrawDropShadowColumn_8(void)
 */
 void R_DrawTranslatedTranslucentColumn_8(void)
 {
+	if (R_DrawWorldColumn(false, false, true, true, 0))
+		return;
+
 	register INT32 count;
 	register UINT8 *dest;
 	register fixed_t frac, fracstep;
@@ -736,6 +768,9 @@ void R_DrawTranslatedTranslucentColumn_8(void)
 */
 void R_DrawTranslatedColumn_8(void)
 {
+	if (R_DrawWorldColumn(false, false, true, false, 0))
+		return;
+
 	register INT32 count;
 	register UINT8 *dest;
 	register fixed_t frac, fracstep;
@@ -783,6 +818,7 @@ void R_DrawTranslatedColumn_8(void)
 */
 void R_DrawSpan_8 (void)
 {
+	const UINT32 xshift = nflatxshift, yshift = nflatyshift, mask = nflatmask;
 	fixed_t xposition;
 	fixed_t yposition;
 	fixed_t xstep, ystep;
@@ -819,35 +855,35 @@ void R_DrawSpan_8 (void)
 		// SoM: Why didn't I see this earlier? the spot variable is a waste now because we don't
 		// have the uber complicated math to calculate it now, so that was a memory write we didn't
 		// need!
-		dest[0] = colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]];
+		dest[0] = colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]];
 		xposition += xstep;
 		yposition += ystep;
 
-		dest[1] = colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]];
+		dest[1] = colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]];
 		xposition += xstep;
 		yposition += ystep;
 
-		dest[2] = colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]];
+		dest[2] = colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]];
 		xposition += xstep;
 		yposition += ystep;
 
-		dest[3] = colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]];
+		dest[3] = colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]];
 		xposition += xstep;
 		yposition += ystep;
 
-		dest[4] = colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]];
+		dest[4] = colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]];
 		xposition += xstep;
 		yposition += ystep;
 
-		dest[5] = colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]];
+		dest[5] = colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]];
 		xposition += xstep;
 		yposition += ystep;
 
-		dest[6] = colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]];
+		dest[6] = colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]];
 		xposition += xstep;
 		yposition += ystep;
 
-		dest[7] = colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]];
+		dest[7] = colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]];
 		xposition += xstep;
 		yposition += ystep;
 
@@ -856,7 +892,7 @@ void R_DrawSpan_8 (void)
 	}
 	while (count-- && dest <= deststop)
 	{
-		*dest++ = colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]];
+		*dest++ = colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]];
 		xposition += xstep;
 		yposition += ystep;
 	}
@@ -2158,6 +2194,7 @@ void R_DrawTiltedTranslucentFloorSprite_8(void)
 */
 void R_DrawTranslucentSpan_8 (void)
 {
+	const UINT32 xshift = nflatxshift, yshift = nflatyshift, mask = nflatmask;
 	fixed_t xposition;
 	fixed_t yposition;
 	fixed_t xstep, ystep;
@@ -2192,35 +2229,35 @@ void R_DrawTranslucentSpan_8 (void)
 		// SoM: Why didn't I see this earlier? the spot variable is a waste now because we don't
 		// have the uber complicated math to calculate it now, so that was a memory write we didn't
 		// need!
-		dest[0] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]] << 8) + dest[0]);
+		dest[0] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]] << 8) + dest[0]);
 		xposition += xstep;
 		yposition += ystep;
 
-		dest[1] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]] << 8) + dest[1]);
+		dest[1] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]] << 8) + dest[1]);
 		xposition += xstep;
 		yposition += ystep;
 
-		dest[2] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]] << 8) + dest[2]);
+		dest[2] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]] << 8) + dest[2]);
 		xposition += xstep;
 		yposition += ystep;
 
-		dest[3] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]] << 8) + dest[3]);
+		dest[3] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]] << 8) + dest[3]);
 		xposition += xstep;
 		yposition += ystep;
 
-		dest[4] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]] << 8) + dest[4]);
+		dest[4] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]] << 8) + dest[4]);
 		xposition += xstep;
 		yposition += ystep;
 
-		dest[5] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]] << 8) + dest[5]);
+		dest[5] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]] << 8) + dest[5]);
 		xposition += xstep;
 		yposition += ystep;
 
-		dest[6] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]] << 8) + dest[6]);
+		dest[6] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]] << 8) + dest[6]);
 		xposition += xstep;
 		yposition += ystep;
 
-		dest[7] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift)]] << 8) + dest[7]);
+		dest[7] = *(ds_transmap + (colormap[source[(((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift)]] << 8) + dest[7]);
 		xposition += xstep;
 		yposition += ystep;
 
@@ -2229,7 +2266,7 @@ void R_DrawTranslucentSpan_8 (void)
 	}
 	while (count-- && dest <= deststop)
 	{
-		val = (((UINT32)yposition >> nflatyshift) & nflatmask) | ((UINT32)xposition >> nflatxshift);
+		val = (((UINT32)yposition >> yshift) & mask) | ((UINT32)xposition >> xshift);
 		*dest = *(ds_transmap + (colormap[source[val]] << 8) + *dest);
 		dest++;
 		xposition += xstep;

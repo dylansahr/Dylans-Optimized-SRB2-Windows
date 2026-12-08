@@ -34,39 +34,47 @@ static SDL_Joystick *M_GPDevice(boolean secondary)
 
 static void M_GPRefresh(SDL_Joystick *device)
 {
-	INT32 i, j, count, index;
-	SDL_GameController *controller = NULL;
-	static const SDL_GameControllerAxis axes[] = {
-		SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY,
-		SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY,
-		SDL_CONTROLLER_AXIS_TRIGGERLEFT, SDL_CONTROLLER_AXIS_TRIGGERRIGHT
+	INT32 i, j, count;
+	static const SDL_GamepadAxis axes[] = {
+		SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY,
+		SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY,
+		SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER
 	};
-	if (!device || !SDL_JoystickGetAttached(device)) { gp_info.valid = false; return; }
-	if (gp_info.valid && gp_info.id == SDL_JoystickInstanceID(device)) return;
+	if (!device || !SDL_JoystickConnected(device)) { gp_info.valid = false; return; }
+	const SDL_JoystickID id = SDL_GetJoystickID(device);
+	if (gp_info.valid && gp_info.id == id) return;
 	memset(&gp_info, 0, sizeof gp_info);
-	gp_info.id = SDL_JoystickInstanceID(device);
+	gp_info.id = id;
 	gp_info.valid = true;
-	count = min(GP_CAPTURE_AXES, SDL_JoystickNumAxes(device));
-	index = I_GetJoystickDeviceIndex(device);
-	if (index >= 0 && SDL_IsGameController(index)) controller = SDL_GameControllerOpen(index);
+	count = min(GP_CAPTURE_AXES, SDL_GetNumJoystickAxes(device));
+	SDL_Gamepad *controller = SDL_IsGamepad(id) ? SDL_OpenGamepad(id) : NULL;
 	if (controller)
 	{
-		for (i = 0; i < 6; i++)
+		int binding_count = 0;
+		SDL_GamepadBinding **bindings = SDL_GetGamepadBindings(controller, &binding_count);
+		for (int k = 0; bindings && k < binding_count; ++k)
 		{
-			SDL_GameControllerButtonBind bind = SDL_GameControllerGetBindForAxis(controller, axes[i]);
-			if (bind.bindType == SDL_CONTROLLER_BINDTYPE_AXIS && bind.value.axis >= 0 && bind.value.axis < count)
-				gp_info.roles[bind.value.axis] = i + 1;
-		}
-		for (i = 0; i < 15; i++)
-		{
-			SDL_GameControllerButtonBind bind = SDL_GameControllerGetBindForButton(controller, (SDL_GameControllerButton)i);
-			if (bind.bindType == SDL_CONTROLLER_BINDTYPE_BUTTON)
+			const SDL_GamepadBinding *bind = bindings[k];
+			if (bind->input_type == SDL_GAMEPAD_BINDTYPE_AXIS
+				&& bind->output_type == SDL_GAMEPAD_BINDTYPE_AXIS
+				&& bind->input.axis.axis >= 0 && bind->input.axis.axis < count)
 			{
-				INT32 key = I_JoystickButtonKey(bind.value.button, false)-KEY_JOY1;
-				if (key >= 0 && key < JOYBUTTONS) gp_info.button_roles[key] = i+1;
+				for (i = 0; i < (INT32)SDL_arraysize(axes); ++i)
+					if (bind->output.axis.axis == axes[i])
+						gp_info.roles[bind->input.axis.axis] = i + 1;
+			}
+			else if (bind->input_type == SDL_GAMEPAD_BINDTYPE_BUTTON
+				&& bind->output_type == SDL_GAMEPAD_BINDTYPE_BUTTON
+				&& bind->output.button >= SDL_GAMEPAD_BUTTON_SOUTH
+				&& bind->output.button <= SDL_GAMEPAD_BUTTON_DPAD_RIGHT)
+			{
+				INT32 key = I_JoystickButtonKey(bind->input.button, false) - KEY_JOY1;
+				if (key >= 0 && key < JOYBUTTONS)
+					gp_info.button_roles[key] = bind->output.button + 1;
 			}
 		}
-		SDL_GameControllerClose(controller);
+		SDL_free(bindings);
+		SDL_CloseGamepad(controller);
 	}
 #ifdef __ANDROID__
 
@@ -79,7 +87,7 @@ static void M_GPRefresh(SDL_Joystick *device)
 	{
 		Sint16 initial = 0;
 		gp_info.all |= 1u << i;
-		if (!SDL_JoystickGetAxisInitialState(device, i, &initial)) initial = SDL_JoystickGetAxis(device, i);
+		if (!SDL_GetJoystickAxisInitialState(device, i, &initial)) initial = SDL_GetJoystickAxis(device, i);
 		if (gp_info.roles[i] >= GP_LEFT_H && gp_info.roles[i] <= GP_RIGHT_V)
 			gp_info.sticks |= 1u << i;
 		else if (gp_info.roles[i] == GP_UNKNOWN && abs(initial) < 24000)
@@ -271,18 +279,18 @@ static void M_GPCaptureTicker(void)
 	if (!gp_capture.active) return;
 	if (!menuactive || currentMenu != gp_capture.menu) { gp_capture.active = false; return; }
 	device = M_GPDevice(gp_capture.secondary);
-	if (!device || !SDL_JoystickGetAttached(device) || SDL_JoystickInstanceID(device) != gp_capture.device)
+	if (!device || !SDL_JoystickConnected(device) || SDL_GetJoystickID(device) != gp_capture.device)
 	{ M_GPFinish(false, false, "Controller disconnected. Binding kept."); return; }
 	if (I_GetTime() >= gp_capture.deadline)
 	{ M_GPFinish(false, false, "Setup timed out. Previous binding kept."); return; }
 	if (gp_capture.input.phase == GP_RELEASE_START || gp_capture.input.phase == GP_RELEASE_END)
 	{
-		for (i = 0; i < SDL_JoystickNumButtons(device); i++)
-			if (SDL_JoystickGetButton(device, i)) { gp_capture.input.stable = 0; return; }
-		for (i = 0; i < SDL_JoystickNumHats(device); i++)
-			if (SDL_JoystickGetHat(device, i)) { gp_capture.input.stable = 0; return; }
+		for (i = 0; i < SDL_GetNumJoystickButtons(device); i++)
+			if (SDL_GetJoystickButton(device, i)) { gp_capture.input.stable = 0; return; }
+		for (i = 0; i < SDL_GetNumJoystickHats(device); i++)
+			if (SDL_GetJoystickHat(device, i)) { gp_capture.input.stable = 0; return; }
 	}
-	for (i = 0; i < min(GP_CAPTURE_AXES, SDL_JoystickNumAxes(device)); i++) values[i] = SDL_JoystickGetAxis(device, i);
+	for (i = 0; i < min(GP_CAPTURE_AXES, SDL_GetNumJoystickAxes(device)); i++) values[i] = SDL_GetJoystickAxis(device, i);
 	M_GPCaptureSample(&gp_capture.input, values);
 	if (gp_capture.input.phase == GP_CAPTURE_DONE) M_GPFinish(true, false, "Controller input saved.");
 }

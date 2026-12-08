@@ -14,6 +14,6 @@
 #include "../doomtype.h"
 
 // Load the Model
-model_t *MD2_LoadModel(const char *fileName, int ztag, boolean useFloat);
+model_t *MD2_LoadModel(const void *data, size_t size, int ztag);
 
 #endif

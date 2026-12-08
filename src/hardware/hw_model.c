@@ -54,8 +54,14 @@ void VectorRotate(vector_t *rotVec, const vector_t *axisVec, float angle)
 	rotVec->z = axisVec->z*(ux + vy + wz) + (rotVec->z*(axisVec->x*axisVec->x + axisVec->y*axisVec->y) - axisVec->z*(ux + vy))*ca + (-vx + uy)*sa;
 }
 
+#ifdef HAVE_SDL
+#include "SDL3/SDL.h"
+#include "../sdl/ogl_sdl.h"
+#endif
+
 void UnloadModel(model_t *model)
 {
+	DeleteVBOs(model);
 	// Wouldn't it be great if C just had destructors?
 	int i;
 	for (i = 0; i < model->numMeshes; i++)
@@ -78,6 +84,8 @@ void UnloadModel(model_t *model)
 
 				if (mesh->frames[j].colors)
 					Z_Free(mesh->frames[j].colors);
+				if (mesh->frames[j].polyNormals)
+					Z_Free(mesh->frames[j].polyNormals);
 			}
 
 			Z_Free(mesh->frames);
@@ -108,6 +116,8 @@ void UnloadModel(model_t *model)
 		if (mesh->lerpNormals)
 			free(mesh->lerpNormals);
 
+		if (mesh->originaluvs && mesh->originaluvs != mesh->uvs)
+			Z_Free(mesh->originaluvs);
 		if (mesh->uvs)
 			Z_Free(mesh->uvs);
 
@@ -124,7 +134,12 @@ void UnloadModel(model_t *model)
 	if (model->materials)
 		Z_Free(model->materials);
 
-	DeleteVBOs(model);
+	if (model->frameNames)
+		Z_Free(model->frameNames);
+	if (model->spr2frames)
+		Z_Free(model->spr2frames);
+	if (model->superspr2frames)
+		Z_Free(model->superspr2frames);
 	Z_Free(model);
 }
 
@@ -152,51 +167,41 @@ tag_t *GetTagByName(model_t *model, char *name, int frame)
 //
 model_t *LoadModel(const char *filename, int ztag)
 {
-	model_t *model;
+	FILE *file = fopenfile(filename, "rb");
+	if (!file)
+		return NULL;
 
-	// What type of file?
-	const char *extension = NULL;
+	fseek(file, 0, SEEK_END);
+	const long length = ftell(file);
+	if (length <= 0 || (unsigned long)length > MODEL_MAX_FILE_SIZE || fseek(file, 0, SEEK_SET) != 0)
+	{
+		fclose(file);
+		return NULL;
+	}
+
+	void *data = malloc((size_t)length);
+	model_t *model = NULL;
+	if (data && fread(data, 1, (size_t)length, file) == (size_t)length)
+		model = LoadModelFromBuffer(filename, data, (size_t)length, ztag);
+	free(data);
+	fclose(file);
+	return model;
+}
+
+model_t *LoadModelFromBuffer(const char *filename, const void *data, size_t size, int ztag)
+{
+	const char *extension = strrchr(filename, '.');
+	model_t *model = NULL;
 	int i;
-	for (i = (int)strlen(filename)-1; i >= 0; i--)
-	{
-		if (filename[i] != '.')
-			continue;
-
-		extension = &filename[i];
-		break;
-	}
-
-	if (!extension)
-	{
-		CONS_Printf("Model %s is lacking a file extension, unable to determine type!\n", filename);
+	if (size > MODEL_MAX_FILE_SIZE || !extension)
 		return NULL;
-	}
 
-	if (!strcmp(extension, ".md3"))
-	{
-		if (!(model = MD3_LoadModel(filename, ztag, false)))
-			return NULL;
-	}
-	else if (!strcmp(extension, ".md3s")) // MD3 that will be converted in memory to use full floats
-	{
-		if (!(model = MD3_LoadModel(filename, ztag, true)))
-			return NULL;
-	}
-	else if (!strcmp(extension, ".md2"))
-	{
-		if (!(model = MD2_LoadModel(filename, ztag, false)))
-			return NULL;
-	}
-	else if (!strcmp(extension, ".md2s"))
-	{
-		if (!(model = MD2_LoadModel(filename, ztag, true)))
-			return NULL;
-	}
-	else
-	{
-		CONS_Printf("Unknown model format: %s\n", extension);
+	if (!stricmp(extension, ".md3") || !stricmp(extension, ".md3s"))
+		model = MD3_LoadModel(data, size, ztag, !stricmp(extension, ".md3s"));
+	else if (!stricmp(extension, ".md2") || !stricmp(extension, ".md2s"))
+		model = MD2_LoadModel(data, size, ztag);
+	if (!model)
 		return NULL;
-	}
 
 	Optimize(model);
 	GeneratePolygonNormals(model, ztag);
@@ -263,34 +268,13 @@ void LoadModelInterpolationSettings(model_t *model)
 	if (!framename)
 		return;
 
-	#define GET_OFFSET \
-		memcpy(&interpolation_flag, framename + offset, 2); \
-		model->interpolate[i] = (!memcmp(interpolation_flag, MODEL_INTERPOLATION_FLAG, 2));
-
-	for (i = 0; i < numframes; i++)
+	for (i = 0; i < numframes && i < (INT32)(sizeof model->interpolate / sizeof model->interpolate[0]); i++, framename += 16)
 	{
-		int offset = (strlen(framename) - 4);
-		char interpolation_flag[3];
-		memset(&interpolation_flag, 0x00, 3);
-
-		// find the +i on the frame name
-		// ANIM+i00
-		// so the offset is (frame name length - 4)
-		GET_OFFSET;
-
-		// maybe the frame had three digits?
-		// ANIM+i000
-		// so the offset is (frame name length - 5)
-		if (!model->interpolate[i])
-		{
-			offset--;
-			GET_OFFSET;
-		}
-
-		framename += 16;
+		const size_t length = strnlen(framename, 16);
+		model->interpolate[i] = (length >= 4 && !memcmp(framename + length - 4, MODEL_INTERPOLATION_FLAG, 2))
+			|| (length >= 5 && !memcmp(framename + length - 5, MODEL_INTERPOLATION_FLAG, 2));
 	}
 
-	#undef GET_OFFSET
 }
 
 void LoadModelSprite2(model_t *model)
@@ -310,8 +294,8 @@ void LoadModelSprite2(model_t *model)
 		char name[5];
 		char interpolation_flag[3];
 		char framechars[4];
-		UINT8 frame = 0;
-		UINT8 spr2idx;
+		INT32 frame = 0;
+		size_t spr2idx;
 		boolean interpolate = false;
 
 		memset(&prefix, 0x00, 6);
@@ -319,7 +303,7 @@ void LoadModelSprite2(model_t *model)
 		memset(&interpolation_flag, 0x00, 3);
 		memset(&framechars, 0x00, 4);
 
-		if (strlen(framename) >= 9)
+		if (strnlen(framename, 16) >= 9)
 		{
 			boolean super;
 			char *modelframename = framename;
@@ -355,17 +339,11 @@ void LoadModelSprite2(model_t *model)
 							frames = superspr2frames;
 						}
 
-						if (framechars[0])
-						{
-							frame = atoi(framechars);
-							if (frames[spr2idx].numframes < frame+1)
-								frames[spr2idx].numframes = frame+1;
-						}
-						else
-						{
-							frame = frames[spr2idx].numframes;
-							frames[spr2idx].numframes++;
-						}
+						frame = framechars[0] ? atoi(framechars) : frames[spr2idx].numframes;
+						if (frame < 0 || frame >= UINT8_MAX)
+							break;
+						if (frames[spr2idx].numframes <= frame)
+							frames[spr2idx].numframes = frame + 1;
 						frames[spr2idx].frames[frame] = i;
 						frames[spr2idx].interpolate = interpolate;
 						break;
@@ -733,32 +711,9 @@ static void Reload(void)
 
 void DeleteVBOs(model_t *model)
 {
+#ifdef HAVE_SDL
+	OglSdlDeleteModelBuffers(model);
+#else
 	(void)model;
-/*	for (int i = 0; i < model->numMeshes; i++)
-	{
-		mesh_t *mesh = &model->meshes[i];
-
-		if (mesh->frames)
-		{
-			for (int j = 0; j < mesh->numFrames; j++)
-			{
-				mdlframe_t *frame = &mesh->frames[j];
-				if (!frame->vboID)
-					continue;
-				bglDeleteBuffers(1, &frame->vboID);
-				frame->vboID = 0;
-			}
-		}
-		else if (mesh->tinyframes)
-		{
-			for (int j = 0; j < mesh->numFrames; j++)
-			{
-				tinyframe_t *frame = &mesh->tinyframes[j];
-				if (!frame->vboID)
-					continue;
-				bglDeleteBuffers(1, &frame->vboID);
-				frame->vboID = 0;
-			}
-		}
-	}*/
+#endif
 }

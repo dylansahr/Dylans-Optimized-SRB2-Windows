@@ -78,6 +78,8 @@ automatically.
 	X (AddonLoaded),\
 	X (KeyDown),\
 	X (KeyUp),\
+    X (TouchDown),\
+    X (TouchUp),\
 
 #define STRING_HOOK_LIST(X) \
 	X (BotAI),/* B_BuildTailsTiccmd by skin name */\
@@ -136,6 +138,10 @@ boolean LUA_HookMobjAvailable(mobjtype_t type, int hook);
 int  LUA_Hook2Mobj(mobj_t *, mobj_t *, int hook);
 #if defined(_WIN32) && !defined(DEDICATED)
 void LUA_FormatCrashHook(char *buffer, size_t size);
+#endif
+#ifdef __ANDROID__
+int LUA_HookTouchDown(int id, float x, float y);
+int LUA_HookTouchUp(int id, float x, float y);
 #endif
 void LUA_HookInt(INT32 integer, int hook);
 void LUA_HookBool(boolean value, int hook);

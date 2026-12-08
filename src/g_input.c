@@ -605,6 +605,16 @@ static const char *gamecontrolname[NUM_GAMECONTROLS] =
 	"custom3",
 };
 
+#ifdef __ANDROID__
+INT32 G_TouchActionForName(const char *name)
+{
+	for (INT32 action = GC_NULL + 1; action < NUM_GAMECONTROLS; action++)
+		if (!strcmp(gamecontrolname[action], name))
+			return action;
+	return GC_NULL;
+}
+#endif
+
 #define NUMKEYNAMES (sizeof (keynames)/sizeof (keyname_t))
 
 //
@@ -739,6 +749,7 @@ void G_DefineDefaultControls(void)
 		gamecontroldefault[i][GC_SCORES       ][0] = KEY_TAB;
 		gamecontroldefault[i][GC_CONSOLE      ][0] = KEY_CONSOLE;
 		gamecontroldefault[i][GC_PAUSE        ][0] = 'p';
+		gamecontroldefault[i][GC_PAUSE        ][1] = KEY_PAUSE;
 		gamecontroldefault[i][GC_SCREENSHOT   ][0] = KEY_F8;
 		gamecontroldefault[i][GC_RECORDGIF    ][0] = KEY_F9;
 		gamecontroldefault[i][GC_VIEWPOINTNEXT][0] = KEY_F12;
@@ -846,7 +857,7 @@ void G_SaveKeySetting(FILE *f, INT32 (*fromcontrols)[2], INT32 (*fromcontrolsbis
 INT32 G_CheckDoubleUsage(INT32 keynum, boolean modify)
 {
 	INT32 result = GC_NULL;
-	if (cv_controlperkey.value == 1)
+	if (keynum != KEY_NULL && cv_controlperkey.value == 1)
 	{
 		INT32 i;
 		for (i = 0; i < NUM_GAMECONTROLS; i++)
@@ -880,20 +891,6 @@ INT32 G_CheckDoubleUsage(INT32 keynum, boolean modify)
 
 static INT32 G_FilterKeyByVersion(INT32 numctrl, INT32 keyidx, INT32 player, INT32 *keynum1, INT32 *keynum2, boolean *nestedoverride)
 {
-	// Special case: ignore KEY_PAUSE because it's hardcoded
-	if (keyidx == 0 && *keynum1 == KEY_PAUSE)
-	{
-		if (*keynum2 != KEY_PAUSE)
-		{
-			*keynum1 = *keynum2; // shift down keynum2 and continue
-			*keynum2 = 0;
-		}
-		else
-			return -1; // skip setting control
-	}
-	else if (keyidx == 1 && *keynum2 == KEY_PAUSE)
-		return -1; // skip setting control
-
 	if (GETMAJOREXECVERSION(cv_execversion.value) < 27 && ( // v2.1.22
 		numctrl == GC_WEAPONNEXT || numctrl == GC_WEAPONPREV || numctrl == GC_TOSSFLAG ||
 		numctrl == GC_SPIN || numctrl == GC_CAMRESET || numctrl == GC_JUMP ||

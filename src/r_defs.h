@@ -893,6 +893,8 @@ typedef struct
 
 	RGBA_t *hardware_pixels;
 	UINT8 *hardware_palette_pixels;
+	boolean use_sprite_filter;
+	lumpnum_t deferred_hud_lump;
 #endif
 
 	void *hardware; // OpenGL patch, allocated whenever necessary

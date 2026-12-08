@@ -2,9 +2,10 @@
 
 UINT8 sound_started = 0;
 
-void *I_GetSfx(sfxinfo_t *sfx)
+void *I_GetSfx(sfxinfo_t *sfx, sfxloadfailure_t *failure)
 {
         (void)sfx;
+        (void)failure;
         return NULL;
 }
 
@@ -24,8 +25,9 @@ void I_StopMovieAudioCapture(void){}
 //  SFX I/O
 //
 
-INT32 I_StartSound(sfxenum_t id, INT32 vol, INT32 sep, INT32 pitch, INT32 priority, INT32 channel)
+INT32 I_StartSound(sfxenum_t id, INT32 vol, INT32 sep, INT32 pitch, INT32 priority, INT32 channel, fixed_t distance_gain)
 {
+        (void)distance_gain;
         (void)id;
         (void)vol;
         (void)sep;
@@ -46,8 +48,9 @@ INT32 I_SoundIsPlaying(INT32 handle)
         return false;
 }
 
-void I_UpdateSoundParams(INT32 handle, INT32 vol, INT32 sep, INT32 pitch)
+void I_UpdateSoundParams(INT32 handle, INT32 vol, INT32 sep, INT32 pitch, fixed_t distance_gain)
 {
+        (void)distance_gain;
         (void)handle;
         (void)vol;
         (void)sep;

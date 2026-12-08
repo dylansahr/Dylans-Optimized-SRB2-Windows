@@ -40,6 +40,8 @@
 #include "lzf.h"
 #endif
 
+#include <limits.h>
+
 #include "doomdef.h"
 #include "doomstat.h"
 #include "doomtype.h"
@@ -63,6 +65,11 @@
 #include "i_time.h"
 #include "i_system.h"
 #include "i_threads.h"
+
+#if defined(HAVE_SDL) && defined(HAVE_THREADS) && !defined(NOMD5)
+#include <SDL3/SDL_thread.h>
+#define THREADED_ARCHIVE_CHECKSUM
+#endif
 #include "i_video.h" // rendermode
 #include "md5.h"
 #include "lua_script.h"
@@ -132,18 +139,49 @@ wadfile_t **wadfiles; // 0 to numwadfiles-1 are valid
 
 
 
-static UINT8 *lumpheaderbatch;
-static size_t lumpheaderbatchsize;
+#define ARCHIVE_READ_AHEAD_BYTES (256u * 1024u)
+
+typedef struct
+{
+	UINT8 *data;
+	size_t capacity;
+	size_t position;
+	size_t length;
+} archive_read_ahead_t;
+
+static UINT8 *W_ReadAhead(FILE *handle, archive_read_ahead_t *window,
+	size_t position, size_t length)
+{
+	if (!window->data || length > window->capacity || position > LONG_MAX)
+		return NULL;
+
+	if (window->length && position >= window->position)
+	{
+		const size_t offset = position - window->position;
+		if (offset < window->length && length <= window->length - offset)
+			return window->data + offset;
+	}
+
+	if (fseek(handle, (long)position, SEEK_SET) != 0)
+		return NULL;
+
+	window->position = position;
+	window->length = fread(window->data, 1, window->capacity, handle);
+	return window->length >= length ? window->data : NULL;
+}
+
+static archive_read_ahead_t lumpheaderbatch;
 static UINT16 lumpheaderbatchwad = UINT16_MAX;
 static I_mutex wadio_mutex;
 
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+static void W_StopRenderPrecache(void);
+#endif
+
 static void W_EndLumpHeaderBatchUnlocked(void)
 {
-	if (lumpheaderbatch)
-		free(lumpheaderbatch);
-
-	lumpheaderbatch = NULL;
-	lumpheaderbatchsize = 0;
+	free(lumpheaderbatch.data);
+	lumpheaderbatch = (archive_read_ahead_t){0};
 	lumpheaderbatchwad = UINT16_MAX;
 }
 
@@ -156,45 +194,23 @@ void W_EndLumpHeaderBatch(void)
 
 boolean W_BeginLumpHeaderBatch(UINT16 wad)
 {
-	FILE *handle;
-	long oldposition;
-	size_t filesize;
 	boolean success = false;
 
 	I_lock_mutex(&wadio_mutex);
 	W_EndLumpHeaderBatchUnlocked();
 
-	if (wad >= numwadfiles || wadfiles[wad]->type == RET_FOLDER)
-		goto done;
-
-	handle = wadfiles[wad]->handle;
-	filesize = wadfiles[wad]->filesize;
-	if (!handle || !filesize)
-		goto done;
-
-	lumpheaderbatch = malloc(filesize);
-	if (!lumpheaderbatch)
-		goto done;
-
-	oldposition = ftell(handle);
-	if (fseek(handle, 0, SEEK_SET) != 0
-		|| fread(lumpheaderbatch, 1, filesize, handle) != filesize)
+	if (wad < numwadfiles && wadfiles[wad]->type != RET_FOLDER
+	&& wadfiles[wad]->handle && wadfiles[wad]->filesize)
 	{
-		clearerr(handle);
-		W_EndLumpHeaderBatchUnlocked();
-		if (oldposition >= 0)
-			fseek(handle, oldposition, SEEK_SET);
-		goto done;
+		lumpheaderbatch.capacity = min(wadfiles[wad]->filesize, ARCHIVE_READ_AHEAD_BYTES);
+		lumpheaderbatch.data = malloc(lumpheaderbatch.capacity);
+		if (lumpheaderbatch.data)
+		{
+			lumpheaderbatchwad = wad;
+			success = true;
+		}
 	}
 
-	if (oldposition >= 0)
-		fseek(handle, oldposition, SEEK_SET);
-
-	lumpheaderbatchsize = filesize;
-	lumpheaderbatchwad = wad;
-	success = true;
-
-done:
 	I_unlock_mutex(wadio_mutex);
 	return success;
 }
@@ -206,6 +222,9 @@ done:
 // being ejected
 void W_Shutdown(void)
 {
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+	W_StopRenderPrecache();
+#endif
 	W_EndLumpHeaderBatch();
 
 	while (numwadfiles--)
@@ -227,6 +246,7 @@ void W_Shutdown(void)
 		M_AATreeFree(wad->startfolders);
 		M_AATreeFree(wad->endfolders);
 		M_AATreeFree(wad->fullnamelumps);
+		Z_Free(wad->shortname_buckets);
 
 		Z_Free(wad->lumpinfo);
 		Z_Free(wad);
@@ -422,6 +442,37 @@ static INT32 W_MakeFileMD5(const char *filename, void *resblock)
 		return 0;
 	}
 	return 1;
+}
+#endif
+
+#ifdef THREADED_ARCHIVE_CHECKSUM
+typedef struct
+{
+	char filename[MAX_WADPATH];
+	UINT8 *digest;
+	precise_t started;
+	boolean complete;
+} archive_checksum_t;
+
+static int W_ComputeArchiveChecksum(void *userdata)
+{
+	archive_checksum_t *job = userdata;
+	job->complete = D_GetCachedFileMD5(job->filename, job->digest);
+	return 0;
+}
+
+static SDL_Thread *W_StartArchiveChecksum(FILE *file, const char *filename,
+	UINT8 *digest, archive_checksum_t *job)
+{
+	// Small add-ons usually take less time to hash than to start a worker.
+	if (fseek(file, 0, SEEK_END) != 0 || ftell(file) < 64L * 1024 * 1024)
+		return NULL;
+
+	if (STRBUFCPY(job->filename, filename) >= sizeof job->filename)
+		return NULL;
+	job->digest = digest;
+	job->started = I_GetPreciseTime();
+	return SDL_CreateThread(W_ComputeArchiveChecksum, "Archive checksum", job);
 }
 #endif
 
@@ -931,11 +982,34 @@ static UINT16 W_InitFileError (const char *filename, boolean exitworthy)
 static void W_ReadFileShaders(wadfile_t *wadfile)
 {
 #ifdef HWRENDER
-	if (rendermode == render_opengl && (vid.glstate == VID_GL_LIBRARY_LOADED))
+	if (VID_IsHardwareRenderer(rendermode))
 		HWR_LoadCustomShadersFromFile(numwadfiles - 1, W_FileHasFolders(wadfile));
 #else
 	(void)wadfile;
 #endif
+}
+
+static void W_BuildShortNameIndex(wadfile_t *wad)
+{
+	UINT32 buckets = 1;
+	UINT32 entry;
+
+	while (buckets < wad->numlumps)
+		buckets *= 2;
+
+	wad->shortname_buckets = Z_Calloc((buckets + wad->numlumps) * sizeof(UINT16),
+		PU_STATIC, NULL);
+	wad->shortname_next = wad->shortname_buckets + buckets;
+	wad->shortname_mask = buckets - 1;
+
+	// Use one-based links so zero marks the end. Prepend in reverse order
+	// to keep duplicate names in their original directory order.
+	for (entry = wad->numlumps; entry > 0; entry--)
+	{
+		const UINT32 bucket = wad->lumpinfo[entry - 1].hash & wad->shortname_mask;
+		wad->shortname_next[entry - 1] = wad->shortname_buckets[bucket];
+		wad->shortname_buckets[bucket] = (UINT16)entry;
+	}
 }
 
 static void W_LoadTrnslateLumps(UINT16 w)
@@ -970,7 +1044,11 @@ UINT16 W_InitFileVerified(const char *filename, boolean mainfile, boolean startu
 #ifndef NOMD5
 	size_t i;
 #endif
-	UINT8 md5sum[16];
+	UINT8 md5sum[16] = {0};
+#ifdef THREADED_ARCHIVE_CHECKSUM
+	archive_checksum_t checksum = {0};
+	SDL_Thread *checksum_thread = NULL;
+#endif
 	int important;
 	precise_t phase_started;
 
@@ -1001,6 +1079,12 @@ UINT16 W_InitFileVerified(const char *filename, boolean mainfile, boolean startu
 	if ((handle = W_OpenWadFile(&filename, true)) == NULL)
 		return W_InitFileError(filename, startup);
 
+	type = ResourceFileDetect(filename);
+#ifdef THREADED_ARCHIVE_CHECKSUM
+	if (type == RET_PK3 && !mainfile && !knownmd5)
+		checksum_thread = W_StartArchiveChecksum(handle, filename, md5sum, &checksum);
+#endif
+
 	I_SetCrashContext(va("verifying archive contents: %.200s", filename));
 	phase_started = I_GetPreciseTime();
 
@@ -1017,6 +1101,10 @@ UINT16 W_InitFileVerified(const char *filename, boolean mainfile, boolean startu
 
 		if (important == -1)
 		{
+#ifdef THREADED_ARCHIVE_CHECKSUM
+			if (checksum_thread)
+				SDL_WaitThread(checksum_thread, NULL);
+#endif
 			fclose(handle);
 			return INT16_MAX;
 		}
@@ -1026,37 +1114,27 @@ UINT16 W_InitFileVerified(const char *filename, boolean mainfile, boolean startu
 	I_ReportHitch("add-on archive content verification", phase_started, 25);
 
 #ifndef NOMD5
-	I_SetCrashContext(va("checking archive checksum: %.200s", filename));
-	phase_started = I_GetPreciseTime();
-	//
-	// w-waiiiit!
-	// Let's not add a wad file if the MD5 matches
-	// an MD5 of an already added WAD file!
-	//
-	if (knownmd5)
-		M_Memcpy(md5sum, knownmd5, sizeof(md5sum));
-	else if (mainfile || !D_GetCachedFileMD5(filename, md5sum))
-		W_MakeFileMD5(filename, md5sum);
-
-	for (i = 0; i < numwadfiles; i++)
+#ifdef THREADED_ARCHIVE_CHECKSUM
+	if (!checksum_thread)
+#endif
 	{
-		if (wadfiles[i]->type == RET_FOLDER)
-			continue;
-
-		if (!memcmp(wadfiles[i]->md5sum, md5sum, 16))
+		I_SetCrashContext(va("checking archive checksum: %.200s", filename));
+		phase_started = I_GetPreciseTime();
+		if (knownmd5)
+			M_Memcpy(md5sum, knownmd5, sizeof md5sum);
+		else if ((mainfile || !D_GetCachedFileMD5(filename, md5sum))
+			&& W_MakeFileMD5(filename, md5sum))
 		{
-			CONS_Alert(CONS_ERROR, M_GetText("%s is already loaded\n"), filename);
-			if (handle)
-				fclose(handle);
-			return W_InitFileError(filename, false);
+			fclose(handle);
+			return W_InitFileError(filename, startup);
 		}
+		I_ReportHitch("add-on archive checksum", phase_started, 25);
 	}
-	I_ReportHitch("add-on archive checksum", phase_started, 25);
 #endif
 
 	I_SetCrashContext(va("indexing archive: %.200s", filename));
 	phase_started = I_GetPreciseTime();
-	switch(type = ResourceFileDetect(filename))
+	switch(type)
 	{
 	case RET_SOC:
 		lumpinfo = ResGetLumpsStandalone(handle, &numlumps, "OBJCTCFG");
@@ -1075,11 +1153,47 @@ UINT16 W_InitFileVerified(const char *filename, boolean mainfile, boolean startu
 	}
 	I_ReportHitch("add-on archive directory indexing", phase_started, 25);
 
+#ifdef THREADED_ARCHIVE_CHECKSUM
+	if (checksum_thread)
+	{
+		SDL_WaitThread(checksum_thread, NULL);
+		I_ReportHitch("add-on archive validation and checksum", checksum.started, 25);
+		if (lumpinfo && !checksum.complete && W_MakeFileMD5(filename, md5sum))
+		{
+			for (i = 0; i < numlumps; ++i)
+			{
+				Z_Free(lumpinfo[i].longname);
+				Z_Free(lumpinfo[i].fullname);
+			}
+			Z_Free(lumpinfo);
+			lumpinfo = NULL;
+		}
+	}
+#endif
+
 	if (lumpinfo == NULL)
 	{
 		fclose(handle);
 		return W_InitFileError(filename, startup);
 	}
+
+#ifndef NOMD5
+	for (i = 0; i < numwadfiles; i++)
+	{
+		if (wadfiles[i]->type == RET_FOLDER || memcmp(wadfiles[i]->md5sum, md5sum, sizeof md5sum))
+			continue;
+
+		CONS_Alert(CONS_ERROR, M_GetText("%s is already loaded\n"), filename);
+		for (UINT16 lump = 0; lump < numlumps; ++lump)
+		{
+			Z_Free(lumpinfo[lump].longname);
+			Z_Free(lumpinfo[lump].fullname);
+		}
+		Z_Free(lumpinfo);
+		fclose(handle);
+		return W_InitFileError(filename, false);
+	}
+#endif
 
 	if (important && !mainfile)
 	{
@@ -1105,6 +1219,7 @@ UINT16 W_InitFileVerified(const char *filename, boolean mainfile, boolean startu
 	wadfile->startfolders = M_AATreeAlloc(0);
 	wadfile->endfolders = M_AATreeAlloc(0);
 	wadfile->fullnamelumps = M_AATreeAlloc(0);
+	W_BuildShortNameIndex(wadfile);
 
 	// already generated, just copy it over
 	M_Memcpy(&wadfile->md5sum, &md5sum, 16);
@@ -1305,6 +1420,7 @@ UINT16 W_InitFolder(const char *path, boolean mainfile, boolean startup)
 	wadfile->startfolders = M_AATreeAlloc(0);
 	wadfile->endfolders = M_AATreeAlloc(0);
 	wadfile->fullnamelumps = M_AATreeAlloc(0);
+	W_BuildShortNameIndex(wadfile);
 
 	for (i = 0; i < numlumps; i++)
 		wadfile->filesize += lumpinfo[i].disksize;
@@ -1344,15 +1460,34 @@ UINT16 W_InitFolder(const char *path, boolean mainfile, boolean startup)
   */
 void W_InitMultipleFiles(addfilelist_t *list)
 {
-	size_t i = 0;
+#ifdef THREADED_ARCHIVE_CHECKSUM
+	archive_checksum_t checksum = {0};
+	SDL_Thread *checksum_thread = NULL;
+	UINT8 digest[16];
+	const size_t music_index = mainwads;
 
-	for (; i < list->numfiles; i++)
+	// At startup, hash the optional music archive while loading the core archives.
+	if (numwadfiles == 0 && music_index < list->numfiles)
+	{
+		const char *music = list->files[music_index];
+		FILE *handle = fopen(music, "rb");
+		if (handle)
+		{
+			checksum_thread = W_StartArchiveChecksum(handle, music, digest, &checksum);
+			fclose(handle);
+		}
+	}
+#endif
+
+	for (size_t i = 0; i < list->numfiles; i++)
 	{
 		const char *fn = list->files[i];
-		char pathsep = fn[strlen(fn) - 1];
-		boolean mainfile = (numwadfiles < mainwads);
-
-		//CONS_Debug(DBG_SETUP, "Loading %s\n", fn);
+		const char pathsep = fn[strlen(fn) - 1];
+		const boolean mainfile = numwadfiles < mainwads;
+#ifdef THREADED_ARCHIVE_CHECKSUM
+		if (checksum_thread && i == music_index)
+			SDL_WaitThread(checksum_thread, NULL);
+#endif
 
 		if (pathsep == '\\' || pathsep == '/')
 			W_InitFolder(fn, mainfile, true);
@@ -1398,34 +1533,36 @@ const char *W_CheckNameForNum(lumpnum_t lumpnum)
 //
 // 'startlump' is the lump number to start the search
 //
-UINT16 W_CheckNumForNamePwad(const char *name, UINT16 wad, UINT16 startlump)
-{
-	UINT16 i;
-	static char uname[8 + 1];
-	UINT32 hash;
+static boolean W_IsProbablyValidPatch(UINT16 wadnum, UINT16 lumpnum);
 
-	if (!TestValidLump(wad,0))
+static UINT16 W_FindShortNamePwad(const char *name, UINT32 hash, UINT16 wad,
+	UINT16 startlump, boolean patchonly)
+{
+	const wadfile_t *file;
+	UINT16 entry;
+
+	if (!TestValidLump(wad, 0))
 		return INT16_MAX;
 
+	file = wadfiles[wad];
+	for (entry = file->shortname_buckets[hash & file->shortname_mask]; entry;
+	     entry = file->shortname_next[entry - 1])
+	{
+		const UINT16 lump = entry - 1;
+		const lumpinfo_t *info = &file->lumpinfo[lump];
+		if (lump >= startlump && info->hash == hash && !strncmp(info->name, name, 8)
+		&& (!patchonly || W_IsProbablyValidPatch(wad, lump)))
+			return lump;
+	}
+	return INT16_MAX;
+}
+
+UINT16 W_CheckNumForNamePwad(const char *name, UINT16 wad, UINT16 startlump)
+{
+	char uname[9];
 	strlcpy(uname, name, sizeof uname);
 	strupr(uname);
-	hash = quickncasehash(uname, 8);
-
-	//
-	// scan forward
-	// start at 'startlump', useful parameter when there are multiple
-	//                       resources with the same name
-	//
-	if (startlump < wadfiles[wad]->numlumps)
-	{
-		lumpinfo_t *lump_p = wadfiles[wad]->lumpinfo + startlump;
-		for (i = startlump; i < wadfiles[wad]->numlumps; i++, lump_p++)
-			if (lump_p->hash == hash && !strncmp(lump_p->name, uname, sizeof(uname) - 1))
-				return i;
-	}
-
-	// not found.
-	return INT16_MAX;
+	return W_FindShortNamePwad(uname, quickncasehash(uname, 8), wad, startlump, false);
 }
 
 //
@@ -1755,10 +1892,15 @@ lumpnum_t W_CheckNumForName(const char *name)
 	if (cachenum != LUMPERROR)
 		return cachenum;
 
-	// scan wad files backwards so patch lump files take precedence
+	char uname[9];
+	strlcpy(uname, name, sizeof uname);
+	strupr(uname);
+	const UINT32 hash = quickncasehash(uname, 8);
+
+	// Scan archives backwards so later add-ons take precedence.
 	for (i = numwadfiles - 1; i >= 0; i--)
 	{
-		check = W_CheckNumForNamePwad(name,(UINT16)i,0);
+		check = W_FindShortNamePwad(uname, hash, (UINT16)i, 0, false);
 		if (check != INT16_MAX)
 			break; //found it
 	}
@@ -1938,18 +2080,12 @@ static boolean W_IsProbablyValidPatch(UINT16 wadnum, UINT16 lumpnum)
 	if (lumplen < MIN_PATCH_LUMP_SIZE)
 		return false;
 
-	if (lumplen >= PNG_MIN_SIZE)
-	{
-		if (W_ReadLumpHeaderPwad(wadnum, lumpnum, header, PNG_HEADER_SIZE, 0)
-			!= PNG_HEADER_SIZE)
-			return false;
-		if (Picture_IsLumpPNG(header, lumplen))
-			return true;
-	}
-
 	if (W_ReadLumpHeaderPwad(wadnum, lumpnum, header, sizeof(header), 0)
 		!= sizeof(header))
 		return false;
+	if (lumplen >= PNG_MIN_SIZE && Picture_IsLumpPNG(header, lumplen))
+		return true;
+
 	memcpy(&patch, header, sizeof(header));
 
 	width = SHORT(patch.width);
@@ -1967,39 +2103,20 @@ static boolean W_IsProbablyValidPatch(UINT16 wadnum, UINT16 lumpnum)
 	return true;
 }
 
-//
-// Same as W_CheckNumForNamePwad, but handles namespaces.
-//
-static UINT16 W_CheckNumForPatchNamePwad(const char *name, UINT16 wad, boolean longname)
+static UINT16 W_FindLongPatchNamePwad(const char *name, UINT16 wad)
 {
 	UINT16 i;
-	static char uname[8 + 1] = { 0 };
-	UINT32 hash = 0;
-	lumpinfo_t *lump_p;
+	const lumpinfo_t *info;
 
-	if (!TestValidLump(wad,0))
+	if (!TestValidLump(wad, 0))
 		return INT16_MAX;
 
-	if (!longname)
+	info = wadfiles[wad]->lumpinfo;
+	for (i = 0; i < wadfiles[wad]->numlumps; i++, info++)
 	{
-		strlcpy(uname, name, sizeof uname);
-		strupr(uname);
-		hash = quickncasehash(uname, 8);
+		if (!stricmp(info->longname, name) && W_IsProbablyValidPatch(wad, i))
+			return i;
 	}
-
-	lump_p = wadfiles[wad]->lumpinfo;
-
-	for (i = 0; i < wadfiles[wad]->numlumps; i++, lump_p++)
-	{
-		if ((!longname && lump_p->hash == hash && !strncmp(lump_p->name, uname, sizeof(uname) - 1))
-		|| (longname && stricmp(lump_p->longname, name) == 0))
-		{
-			if (W_IsProbablyValidPatch(wad, i))
-				return i;
-		}
-	}
-
-	// not found.
 	return INT16_MAX;
 }
 
@@ -2020,10 +2137,20 @@ static lumpnum_t W_CheckNumForPatchNameInternal(const char *name, boolean longna
 	if (cachenum != LUMPERROR)
 		return cachenum;
 
-	// scan wad files backwards so patch lump files take precedence
+	char uname[9];
+	UINT32 hash = 0;
+	if (!longname)
+	{
+		strlcpy(uname, name, sizeof uname);
+		strupr(uname);
+		hash = quickncasehash(uname, 8);
+	}
+
+	// Scan archives backwards so later add-ons take precedence.
 	for (i = numwadfiles - 1; i >= 0; i--)
 	{
-		check = W_CheckNumForPatchNamePwad(name,(UINT16)i,longname);
+		check = longname ? W_FindLongPatchNamePwad(name, (UINT16)i)
+			: W_FindShortNamePwad(uname, hash, (UINT16)i, 0, true);
 		if (check != INT16_MAX)
 			break; //found it
 	}
@@ -2265,25 +2392,17 @@ void zerr(int ret)
   * \return Number of bytes read (should equal size).
   * \sa W_ReadLump, W_RawReadLumpHeader
   */
-static size_t W_ReadLumpHeaderPwadUnlocked(UINT16 wad, UINT16 lump, void *dest, size_t size, size_t offset)
+static size_t W_ReadArchiveLump(wadfile_t *archive, UINT16 wad, UINT16 lump, void *dest, size_t size, size_t offset)
 {
 	size_t lumpsize, bytesread;
 	lumpinfo_t *l;
 	FILE *handle = NULL;
 	UINT8 *batchsource = NULL;
 
-	if (!TestValidLump(wad, lump))
-		return 0;
-
-	l = wadfiles[wad]->lumpinfo + lump;
-
-	if (lumpheaderbatch && wad == lumpheaderbatchwad
-		&& l->position <= lumpheaderbatchsize
-		&& l->disksize <= lumpheaderbatchsize - l->position)
-		batchsource = lumpheaderbatch + l->position;
+	l = archive->lumpinfo + lump;
 
 	// Open the external file for this lump, if the WAD is a folder.
-	if (wadfiles[wad]->type == RET_FOLDER)
+	if (archive->type == RET_FOLDER)
 	{
 		// pathisdirectory calls stat, so if anything wrong has happened,
 		// this is the time to be aware of it.
@@ -2314,11 +2433,11 @@ static size_t W_ReadLumpHeaderPwadUnlocked(UINT16 wad, UINT16 lump, void *dest, 
 		}
 	}
 
-	lumpsize = wadfiles[wad]->lumpinfo[lump].size;
+	lumpsize = archive->lumpinfo[lump].size;
 	// empty resource (usually markers like S_START, F_END ..)
 	if (!lumpsize || lumpsize<offset)
 	{
-		if (wadfiles[wad]->type == RET_FOLDER)
+		if (archive->type == RET_FOLDER)
 			fclose(handle);
 		return 0;
 	}
@@ -2329,26 +2448,36 @@ static size_t W_ReadLumpHeaderPwadUnlocked(UINT16 wad, UINT16 lump, void *dest, 
 
 	// Let's get the raw lump data.
 	// We setup the desired file handle to read the lump data.
-	if (wadfiles[wad]->type != RET_FOLDER)
-		handle = wadfiles[wad]->handle;
+	if (archive->type != RET_FOLDER)
+		handle = archive->handle;
+
+	if (wad != UINT16_MAX && wad == lumpheaderbatchwad && l->position <= archive->filesize
+	&& l->disksize <= archive->filesize - l->position)
+	{
+		if (l->compression == CM_NOCOMPRESSION && offset <= l->disksize
+		&& size <= l->disksize - offset)
+			batchsource = W_ReadAhead(handle, &lumpheaderbatch, l->position + offset, size);
+		else if (l->compression != CM_NOCOMPRESSION)
+			batchsource = W_ReadAhead(handle, &lumpheaderbatch, l->position, l->disksize);
+	}
 
 	// But let's not copy it yet. We support different compression formats on lumps, so we need to take that into account.
-	switch(wadfiles[wad]->lumpinfo[lump].compression)
+	switch(archive->lumpinfo[lump].compression)
 	{
 	case CM_NOCOMPRESSION:		// If it's uncompressed, we directly write the data into our destination, and return the bytes read.
 		if (batchsource)
 		{
-			M_Memcpy(dest, batchsource + offset, size);
+			M_Memcpy(dest, batchsource, size);
 			return size;
 		}
 		if (fseek(handle, (long)(l->position + offset), SEEK_SET) != 0)
 		{
-			if (wadfiles[wad]->type == RET_FOLDER)
+			if (archive->type == RET_FOLDER)
 				fclose(handle);
 			return 0;
 		}
 		bytesread = fread(dest, 1, size, handle);
-		if (wadfiles[wad]->type == RET_FOLDER)
+		if (archive->type == RET_FOLDER)
 			fclose(handle);
 		return bytesread;
 	case CM_LZF:		// Is it LZF compressed? Used by ZWADs.
@@ -2400,7 +2529,7 @@ static size_t W_ReadLumpHeaderPwadUnlocked(UINT16 wad, UINT16 lump, void *dest, 
 		{
 			UINT8 *rawData = NULL;
 			UINT8 *decData = dest;
-			const UINT8 *source = batchsource;
+			UINT8 *source = batchsource;
 			int zErr = Z_OK;
 			z_stream strm;
 			unsigned long rawSize = l->disksize;
@@ -2416,9 +2545,9 @@ static size_t W_ReadLumpHeaderPwadUnlocked(UINT16 wad, UINT16 lump, void *dest, 
 					CONS_Alert(CONS_ERROR,
 						"Could not read compressed lump %s from %s (wad %u, lump %u).\n",
 						l->fullname ? l->fullname : l->name,
-						wadfiles[wad]->filename, wad, lump);
+						archive->filename, wad, lump);
 					Z_Free(rawData);
-					if (wadfiles[wad]->type == RET_FOLDER)
+					if (archive->type == RET_FOLDER)
 						fclose(handle);
 					return 0;
 				}
@@ -2429,7 +2558,7 @@ static size_t W_ReadLumpHeaderPwadUnlocked(UINT16 wad, UINT16 lump, void *dest, 
 				decData = Z_Malloc(decSize, PU_STATIC, NULL);
 
 			memset(&strm, 0, sizeof strm);
-			strm.next_in = (Bytef *)source;
+			strm.next_in = source;
 			strm.avail_in = rawSize;
 			strm.next_out = decData;
 			strm.avail_out = decSize;
@@ -2454,7 +2583,7 @@ static size_t W_ReadLumpHeaderPwadUnlocked(UINT16 wad, UINT16 lump, void *dest, 
 					CONS_Alert(CONS_ERROR,
 						"Could not decompress lump %s from %s (wad %u, lump %u; zlib %d, %lu/%lu bytes).\n",
 						l->fullname ? l->fullname : l->name,
-						wadfiles[wad]->filename, wad, lump, zErr,
+						archive->filename, wad, lump, zErr,
 						(unsigned long)strm.total_out, decSize);
 					size = 0;
 				}
@@ -2466,7 +2595,7 @@ static size_t W_ReadLumpHeaderPwadUnlocked(UINT16 wad, UINT16 lump, void *dest, 
 				CONS_Alert(CONS_ERROR,
 					"Could not initialize decompression for lump %s from %s (zlib %d).\n",
 					l->fullname ? l->fullname : l->name,
-					wadfiles[wad]->filename, zErr);
+					archive->filename, zErr);
 				size = 0;
 			}
 
@@ -2474,7 +2603,7 @@ static size_t W_ReadLumpHeaderPwadUnlocked(UINT16 wad, UINT16 lump, void *dest, 
 				Z_Free(rawData);
 			if (offset)
 				Z_Free(decData);
-			if (wadfiles[wad]->type == RET_FOLDER)
+			if (archive->type == RET_FOLDER)
 				fclose(handle);
 
 			return size;
@@ -2484,6 +2613,60 @@ static size_t W_ReadLumpHeaderPwadUnlocked(UINT16 wad, UINT16 lump, void *dest, 
 		I_Error("wad %d, lump %d: unsupported compression type!", wad, lump);
 	}
 	return 0;
+}
+
+static size_t W_ReadLumpHeaderPwadUnlocked(UINT16 wad, UINT16 lump, void *dest, size_t size, size_t offset)
+{
+	if (!TestValidLump(wad, lump))
+		return 0;
+	return W_ReadArchiveLump(wadfiles[wad], wad, lump, dest, size, offset);
+}
+
+boolean W_OpenLocalZip(const char *filename, wadfile_t *archive)
+{
+	memset(archive, 0, sizeof *archive);
+	FILE *file = fopenfile(filename, "rb");
+	if (!file)
+		return false;
+
+	fseek(file, 0, SEEK_END);
+	const long length = ftell(file);
+	if (length < 22 || !(archive->lumpinfo = ResGetLumpsZip(file, &archive->numlumps)))
+	{
+		fclose(file);
+		return false;
+	}
+	archive->filesize = (UINT32)length;
+	archive->handle = file;
+	archive->type = RET_PK3;
+	archive->filename = Z_StrDup(filename);
+	return true;
+}
+
+void W_CloseLocalZip(wadfile_t *archive)
+{
+	for (UINT16 i = 0; i < archive->numlumps; i++)
+	{
+		Z_Free(archive->lumpinfo[i].fullname);
+		Z_Free(archive->lumpinfo[i].longname);
+	}
+	Z_Free(archive->lumpinfo);
+	Z_Free(archive->filename);
+	fclose(archive->handle);
+}
+
+size_t W_ReadLocalZipLump(wadfile_t *archive, UINT16 lump, void *dest)
+{
+	if (lump >= archive->numlumps)
+		return 0;
+
+	const lumpinfo_t *entry = &archive->lumpinfo[lump];
+	if (entry->position > archive->filesize || entry->disksize > archive->filesize - entry->position
+		|| (entry->compression == CM_NOCOMPRESSION && entry->disksize != entry->size)
+		|| (entry->compression != CM_NOCOMPRESSION && entry->compression != CM_DEFLATE))
+		return 0;
+
+	return W_ReadArchiveLump(archive, UINT16_MAX, lump, dest, entry->size, 0);
 }
 
 size_t W_ReadLumpHeaderPwad(UINT16 wad, UINT16 lump, void *dest, size_t size, size_t offset)
@@ -2708,6 +2891,10 @@ void *W_CacheLumpName(const char *name, INT32 tag)
 
 
 
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+#include "w_renderprecache.inc"
+#endif
+
 static patch_t *W_CreateInvalidGraphicPlaceholder(void)
 {
 	UINT8 pixel = TRANSPARENTPIXEL;
@@ -2718,6 +2905,63 @@ static patch_t *W_CreateInvalidGraphicPlaceholder(void)
 //
 // Cache a patch into heap memory, convert the patch format as necessary
 //
+#if defined(HWRENDER) && !defined(NO_PNG_LUMPS)
+static patch_t *W_ConvertPNGPatch(const UINT8 *data, size_t size, boolean sprite, decoded_png_t *image)
+{
+	RGBA_t *pixels = NULL;
+	const pictureflags_t flags = sprite ? PICFLAGS_USE_TRANSPARENTPIXEL : 0;
+	patch_t *patch = image
+		? Picture_ConvertDecodedPNG(image, PICFMT_PATCH, NULL, flags, &pixels)
+		: Picture_PNGConvertWithRGBA(data, PICFMT_PATCH, NULL, NULL, NULL, NULL,
+			size, NULL, flags, &pixels);
+	if (!patch)
+		return W_CreateInvalidGraphicPlaceholder();
+	patch->hardware_pixels = pixels;
+	Z_ChangeTag(pixels, PU_PATCH_DATA);
+	return patch;
+}
+#endif
+
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+static void W_CompleteHUDPatch(patch_t *patch)
+{
+	const lumpnum_t lump = patch->deferred_hud_lump;
+	decoded_png_t image;
+	patch_t *decoded;
+	if (W_TakePrecachedPNG(lump, &image))
+		decoded = W_ConvertPNGPatch(NULL, 0, false, &image);
+	else
+	{
+		const size_t size = W_LumpLength(lump);
+		UINT8 *data = Z_Malloc(size, PU_STATIC, NULL);
+		decoded = W_ReadLumpHeader(lump, data, size, 0) == size
+			? W_ConvertPNGPatch(data, size, false, NULL) : W_CreateInvalidGraphicPlaceholder();
+		Z_Free(data);
+	}
+	// Lua may keep the v.cachePatch userdata across frames.
+	if (decoded)
+	{
+		*patch = *decoded;
+		Z_Free(decoded);
+	}
+}
+#endif
+
+boolean W_PatchReady(void *ptr)
+{
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+	patch_t *patch = ptr;
+	if (patch && patch->deferred_hud_lump)
+	{
+		if (W_RenderPNGIsPending(patch->deferred_hud_lump))
+			return false;
+		W_CompleteHUDPatch(patch);
+		return !patch->deferred_hud_lump;
+	}
+#endif
+	return ptr != NULL;
+}
+
 static void *W_GetPatchPwad(UINT16 wad, UINT16 lump, INT32 tag)
 {
 	lumpcache_t *lumpcache;
@@ -2741,6 +2985,19 @@ static void *W_GetPatchPwad(UINT16 wad, UINT16 lump, INT32 tag)
 
 	if (!lumpcache[lump])
 	{
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+		decoded_png_t image;
+		if (W_TakePrecachedPNG(((lumpnum_t)wad << 16) | lump, &image))
+		{
+			patch_t *patch = W_ConvertPNGPatch(NULL, 0, sprite, &image);
+			if (patch)
+			{
+				Z_ChangeTag(patch, tag);
+				Z_SetUser(patch, &lumpcache[lump]);
+			}
+			return patch;
+		}
+#endif
 		size_t len = W_LumpLengthPwad(wad, lump);
 		void *ptr, *dest, *lumpdata = Z_Malloc(len, PU_STATIC, NULL);
 
@@ -2764,37 +3021,15 @@ static void *W_GetPatchPwad(UINT16 wad, UINT16 lump, INT32 tag)
 		{
 #ifndef NO_PNG_LUMPS
 			const size_t pnglen = len;
-			const pictureflags_t flags = sprite ? PICFLAGS_USE_TRANSPARENTPIXEL : 0;
 #ifdef HWRENDER
+			ptr = W_ConvertPNGPatch(lumpdata, pnglen, sprite, NULL);
+			if (!ptr)
 			{
-				RGBA_t *hardware_pixels = NULL;
-				patch_t *pngpatch;
-
-				ptr = Picture_PNGConvertWithRGBA((UINT8 *)lumpdata,
-					PICFMT_PATCH, NULL, NULL, NULL, NULL, pnglen, &len, flags,
-					&hardware_pixels);
-				if (!ptr)
-				{
-					Z_Free(lumpdata);
-					ptr = W_CreateInvalidGraphicPlaceholder();
-					if (!ptr)
-						return NULL;
-					Z_ChangeTag(ptr, tag);
-					Z_SetUser(ptr, &lumpcache[lump]);
-					return lumpcache[lump];
-				}
-				pngpatch = (patch_t *)ptr;
-				pngpatch->hardware_pixels = hardware_pixels;
-				Z_ChangeTag(pngpatch->hardware_pixels, PU_PATCH_DATA);
-
-
-
-
-
-
-				pngpatch->hardware_palette_pixels = NULL;
+				Z_Free(lumpdata);
+				return NULL;
 			}
 #else
+			const pictureflags_t flags = sprite ? PICFLAGS_USE_TRANSPARENTPIXEL : 0;
 			ptr = Picture_PNGConvert((UINT8 *)lumpdata, PICFMT_PATCH,
 				NULL, NULL, NULL, NULL, pnglen, &len, flags);
 			if (!ptr)
@@ -2836,7 +3071,14 @@ static void *W_GetPatchPwad(UINT16 wad, UINT16 lump, INT32 tag)
 		Z_SetUser(dest, &lumpcache[lump]);
 	}
 	else
+	{
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+		patch_t *patch = lumpcache[lump];
+		if (patch->deferred_hud_lump)
+			W_CompleteHUDPatch(patch);
+#endif
 		Z_ChangeTag(lumpcache[lump], tag);
+	}
 
 	return lumpcache[lump];
 }
@@ -2849,8 +3091,13 @@ void *W_CachePatchNumPwad(UINT16 wad, UINT16 lump, INT32 tag)
 	patch_t *patch = W_GetPatchPwad(wad, lump, tag);
 
 #ifdef HWRENDER
-	if (patch != NULL && rendermode == render_opengl)
-		Patch_CreateGL(patch);
+	if (patch)
+	{
+		if (tag == PU_SPRITE)
+			patch->use_sprite_filter = true;
+		if (VID_IsHardwareRenderer(rendermode))
+			Patch_CreateGL(patch);
+	}
 #endif
 
 	return (void *)patch;
@@ -2866,12 +3113,38 @@ void *W_GetCachedPatchNumPwad(UINT16 wad, UINT16 lump)
 	if (!TestValidLump(wad, lump))
 		return NULL;
 
-	return wadfiles[wad]->patchcache[lump];
+	patch_t *patch = wadfiles[wad]->patchcache[lump];
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+	if (patch && patch->deferred_hud_lump)
+		return NULL;
+#endif
+	return patch;
 }
+
+#ifndef NO_PNG_LUMPS
+static boolean W_PNGInfoFitsInPrefix(const UINT8 *prefix, size_t length)
+{
+	// png_read_info reads the metadata through the first IDAT header. It
+	// doesn't need the compressed pixels when checking dimensions and grAb.
+	size_t pos = PNG_HEADER_SIZE;
+	while (length - pos >= 8)
+	{
+		const UINT8 *chunk = prefix + pos;
+		if (!memcmp(chunk + 4, "IDAT", 4))
+			return true;
+		const size_t size = ((UINT32)chunk[0] << 24) | ((UINT32)chunk[1] << 16)
+			| ((UINT32)chunk[2] << 8) | chunk[3];
+		if (length - pos < 12 || size > length - pos - 12)
+			return false;
+		pos += size + 12;
+	}
+	return false;
+}
+#endif
 
 boolean W_ReadPatchHeaderPwad(UINT16 wadnum, UINT16 lumpnum, INT16 *width, INT16 *height, INT16 *topoffset, INT16 *leftoffset)
 {
-	UINT8 header[PNG_DIMENSIONS_HEADER_SIZE];
+	UINT8 header[256];
 	size_t headerbytes;
 
 	if (!TestValidLump(wadnum, lumpnum))
@@ -2899,18 +3172,27 @@ boolean W_ReadPatchHeaderPwad(UINT16 wadnum, UINT16 lumpnum, INT16 *width, INT16
 			return true;
 		}
 
-		png = W_CacheLumpNumPwad(wadnum, lumpnum, PU_CACHE);
-
-		if (!Picture_PNGDimensions(png, &pwidth, &pheight, topoffset, leftoffset, len))
+		// Keep libpng's full validation and offset handling. Use the whole
+		// resource for images with a larger metadata area.
+		size_t info_length = headerbytes;
+		png = header;
+		if (topoffset)
+			*topoffset = 0;
+		if (leftoffset)
+			*leftoffset = 0;
+		if (!W_PNGInfoFitsInPrefix(header, headerbytes))
 		{
-			Z_Free(png);
-			return false;
+			png = W_CacheLumpNumPwad(wadnum, lumpnum, PU_CACHE);
+			info_length = len;
 		}
+		const boolean valid = Picture_PNGDimensions(png, &pwidth, &pheight, topoffset, leftoffset, info_length);
+		if (png != header)
+			Z_Free(png);
+		if (!valid)
+			return false;
 
 		*width = (INT16)pwidth;
 		*height = (INT16)pheight;
-
-		Z_Free(png);
 
 		return true;
 #else
@@ -2946,7 +3228,7 @@ void W_UnlockCachedPatch(void *patch)
 	// The hardware code does its own memory management, as its patches
 	// have different lifetimes from software's.
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 		HWR_UnlockCachedPatch((GLPatch_t *)((patch_t *)patch)->hardware);
 	else
 #endif
@@ -2974,6 +3256,54 @@ void *W_CachePatchLongName(const char *name, INT32 tag)
 		return W_CachePatchNum(W_GetNumForLongPatchName("MISSING"), tag);
 	return W_CachePatchNum(num, tag);
 }
+
+void *W_CacheHUDPatchLongName(const char *name)
+{
+	lumpnum_t lump = W_CheckNumForLongPatchName(name);
+	if (lump == LUMPERROR)
+		lump = W_GetNumForLongPatchName("MISSING");
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+	const UINT16 wad = WADFILENUM(lump), num = LUMPNUM(lump);
+	patch_t *patch = wadfiles[wad]->patchcache[num];
+	if (patch && patch->deferred_hud_lump)
+		return patch;
+	if (!patch && W_PrecacheRenderAsset(lump, true) == RENDER_ASSET_PENDING)
+	{
+		UINT8 header[256];
+		const size_t size = W_ReadLumpHeader(lump, header, sizeof header, 0);
+		INT32 width, height;
+		INT16 top = 0, left = 0;
+		if (size >= PNG_DIMENSIONS_HEADER_SIZE && Picture_IsLumpPNG(header, size)
+			&& W_PNGInfoFitsInPrefix(header, size)
+			&& Picture_PNGDimensions(header, &width, &height, &top, &left, size))
+		{
+			patch = Patch_Create(width, height);
+			patch->deferred_hud_lump = lump;
+			patch->topoffset = top;
+			patch->leftoffset = left;
+			Z_SetUser(patch, &wadfiles[wad]->patchcache[num]);
+			return patch;
+		}
+	}
+#endif
+	return W_CachePatchNum(lump, PU_PATCH);
+}
+
+void *W_CacheHardwareSprite(lumpnum_t lump)
+{
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+	const UINT16 wad = WADFILENUM(lump), num = LUMPNUM(lump);
+	if (TestValidLump(wad, num))
+	{
+		lumpcache_t *const cache = wadfiles[wad]->spritepatchcache;
+		if (rendermode == render_vulkan && (!cache || !cache[num])
+			&& W_PrecacheRenderAsset(lump, true) == RENDER_ASSET_PENDING)
+			return NULL;
+	}
+#endif
+	return W_CachePatchNum(lump, PU_SPRITE);
+}
+
 #ifndef NOMD5
 #define MD5_LEN 16
 
@@ -3217,12 +3547,14 @@ W_VerifyPK3 (FILE *fp, lumpchecklist_t *checklist, boolean status)
 			free(fullname);
 
 			// skip and ignore comments/extra fields
-			if (fseek(fp, zentry.xtralen + zentry.commlen, SEEK_CUR) != 0)
+			if ((zentry.xtralen || zentry.commlen)
+				&& fseek(fp, zentry.xtralen + zentry.commlen, SEEK_CUR) != 0)
 				goto done;
 		}
 		else
 		{
-			if (fseek(fp, zentry.namelen + zentry.xtralen + zentry.commlen, SEEK_CUR) != 0)
+			if ((zentry.namelen || zentry.xtralen || zentry.commlen)
+				&& fseek(fp, zentry.namelen + zentry.xtralen + zentry.commlen, SEEK_CUR) != 0)
 				goto done;
 		}
 

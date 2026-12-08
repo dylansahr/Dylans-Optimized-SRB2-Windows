@@ -39,6 +39,8 @@ extern consvar_t cv_apng_delay, cv_apng_downscale;
 void M_StartMovie(void);
 void M_SaveFrame(void);
 void M_StopMovie(void);
+void M_PollMovieCapture(void);
+void M_FinishMoviesOnExit(void);
 void M_GetMovieDiagnostics(char *buffer, size_t buffer_size);
 
 // the file where game vars and settings are saved

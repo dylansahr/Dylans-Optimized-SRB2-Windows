@@ -38,8 +38,20 @@ cv_rsaturation, cv_ysaturation, cv_gsaturation, cv_csaturation, cv_bsaturation, 
 void V_Init(void);
 void V_BeginSoftwareFrame(boolean allow_truecolor);
 boolean V_HasSoftwareColors(void);
+boolean V_SoftwareWorldTrueColor(void);
+RGBA_t *V_SoftwareWorldColors(boolean needs_color);
+RGBA_t *V_SoftwareColorsAt(const UINT8 *location, boolean needs_color);
+const RGBA_t *V_SoftwarePalette(void);
+RGBA_t *V_ExchangeSoftwareColors(RGBA_t *pixels);
+void V_ClearSoftwareColorSpan(UINT8 *start, size_t count);
+RGBA_t *V_GetSoftwareTitleColors(void);
+void V_ClearSoftwareTitleColumn(const UINT8 *top, INT32 x, INT32 first, INT32 last);
 const RGBA_t *V_FinishSoftwareColors(void);
+void V_CopySoftwareFrameColors(RGBA_t *target);
+void V_ApplySoftwareAntialiasing(void);
 void V_ReadSoftwareRGB(UINT8 *rgb, boolean colorprofile);
+void V_ReadScaledSoftwareRGB(UINT8 *rgb, boolean colorprofile,
+	INT32 width, INT32 height, const INT32 *xmap, const INT32 *ymap);
 void V_FreeSoftwareColors(void);
 
 // Recalculates the viddef (dup, fdup, etc.) according to the current screen resolution.
@@ -72,6 +84,7 @@ extern RGBA_t *pLocalPalette;
 extern RGBA_t *pMasterPalette;
 
 void V_CubeApply(UINT8 *red, UINT8 *green, UINT8 *blue);
+void V_CubeApplyPixels(RGBA_t *pixels, size_t count);
 
 // Retrieve the ARGB value from a palette color index
 #define V_GetColor(color) (pLocalPalette[color&0xFF])

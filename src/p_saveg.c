@@ -4936,31 +4936,62 @@ static void P_NetArchiveMisc(save_t *save_p, boolean resending)
 	}
 }
 
+static boolean P_NetStateMapAvailable(INT16 map, INT16 state, INT16 type)
+{
+	return map > 0 && map <= NUMMAPS && type >= 0 && type < gametypecount
+		&& (state == GS_LEVEL || state == GS_WAITINGPLAYERS)
+		&& W_CheckNumForMap(G_BuildMapName(map)) != LUMPERROR;
+}
+
 static inline boolean P_NetUnArchiveMisc(save_t *save_p, boolean reloading)
 {
 	INT32 i;
 
 	if (P_ReadUINT32(save_p) != ARCHIVEBLOCK_MISC)
-		I_Error("Bad $$$.sav at archive block Misc");
+	{
+		CONS_Alert(CONS_WARNING, "Missing map header in the received game state.\n");
+		return false;
+	}
 
-	if (reloading)
-		gametic = P_ReadUINT32(save_p);
+	// The resync header starts with a tic. The initial join header starts with the map.
+	const save_t header = *save_p;
+	const tic_t receivedtic = reloading ? P_ReadUINT32(save_p) : gametic;
+	const INT16 map = P_ReadINT16(save_p);
+	const INT16 state = P_ReadINT16(save_p);
+	const INT16 type = P_ReadINT16(save_p);
 
-	gamemap = P_ReadINT16(save_p);
+	if (P_SaveBufferReadError(save_p) || !P_NetStateMapAvailable(map, state, type))
+	{
+		if (reloading)
+		{
+			save_t join = header;
+			const INT16 joinmap = P_ReadINT16(&join);
+			const INT16 joinstate = P_ReadINT16(&join);
+			const INT16 jointype = P_ReadINT16(&join);
+			if (!P_SaveBufferReadError(&join) && P_NetStateMapAvailable(joinmap, joinstate, jointype))
+			{
+				CONS_Alert(CONS_WARNING, "Received a join snapshot for %s while waiting for a resync.\n",
+					G_BuildMapName(joinmap));
+				return false;
+			}
+		}
 
-	// gamemap changed; we assume that its map header is always valid,
-	// so make it so
-	if(!mapheaderinfo[gamemap-1])
+		CONS_Alert(CONS_WARNING, "Invalid map, game state, or game type in the server snapshot (%d, %d, %d).\n",
+			map, state, type);
+		return false;
+	}
+
+	gametic = receivedtic;
+	gamemap = map;
+	if (!mapheaderinfo[gamemap-1])
 		P_AllocMapHeader(gamemap-1);
 
 	// tell the sound code to reset the music since we're skipping what
 	// normally sets this flag
 	mapmusflags |= MUSIC_RELOADRESET;
 
-	G_SetGamestate(P_ReadINT16(save_p));
-
-	gametype = P_ReadINT16(save_p);
-
+	G_SetGamestate(state);
+	gametype = type;
 	{
 		UINT32 pig = P_ReadUINT32(save_p);
 		for (i = 0; i < MAXPLAYERS; i++)

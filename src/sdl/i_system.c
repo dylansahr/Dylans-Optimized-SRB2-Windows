@@ -74,7 +74,7 @@ typedef HANDLE (WINAPI *p_CreateWaitableTimerExW)(LPSECURITY_ATTRIBUTES, LPCWSTR
 
 #ifdef HAVE_SDL
 #define _MATH_DEFINES_DEFINED
-#include "SDL.h"
+#include "SDL3/SDL.h"
 
 #ifdef HAVE_TTF
 #include "i_ttf.h"
@@ -84,7 +84,7 @@ typedef HANDLE (WINAPI *p_CreateWaitableTimerExW)(LPSECURITY_ATTRIBUTES, LPCWSTR
 #pragma warning(default : 4214 4244)
 #endif
 
-#include "SDL_cpuinfo.h"
+#include "SDL3/SDL_cpuinfo.h"
 #define HAVE_SDLCPUINFO
 
 #if defined (__unix__) || defined(__APPLE__) || defined (UNIXCOMMON)
@@ -120,7 +120,9 @@ typedef HANDLE (WINAPI *p_CreateWaitableTimerExW)(LPSECURITY_ATTRIBUTES, LPCWSTR
 #include <errno.h>
 #include <sys/wait.h>
 #ifndef __HAIKU__ // haiku's crash dialog is just objectively better
+#ifndef __ANDROID__
 #define NEWSIGNALHANDLER
+#endif
 #endif
 #endif
 
@@ -216,6 +218,7 @@ static char returnWadPath[256];
 #include "../i_joy.h"
 
 #include "../m_argv.h"
+#include "../m_custombuild.h"
 
 #include "../r_main.h" // Frame interpolation/uncapped
 #include "../r_fps.h"
@@ -231,6 +234,9 @@ static char returnWadPath[256];
 #include "../d_main.h"
 
 #include "sdl_restart.inc"
+#ifdef __ANDROID__
+#include "ndk_crash_handler.h"
+#endif
 
 #ifdef _WIN32
 #define COMPANION_CONTROL_MAGIC 0x33425253UL
@@ -515,12 +521,13 @@ static char crash_context[256] = "starting SRB2";
 static const char *crash_phase = "initializing";
 static char crash_last_addon[256] = "none loaded this session";
 static volatile sig_atomic_t crash_context_writing;
-#define CRASH_TIMELINE_SLOTS 8
+#define CRASH_TIMELINE_SLOTS 16
+#define CRASH_TIMELINE_TEXT_BYTES (CRASH_TIMELINE_SLOTS * (192 + 20) + 1)
 static char crash_timeline[CRASH_TIMELINE_SLOTS][192];
 static UINT8 crash_timeline_next;
 static UINT8 crash_timeline_count;
 static precise_t diagnostic_level_transition_start;
-static boolean diagnostic_level_transition_active;
+static UINT32 diagnostic_level_transition_depth;
 static void I_AppendDiagnostic(const char *filename, const char *text, DWORD length);
 
 static void I_GetCrashDirectory(char *directory, size_t directory_size)
@@ -562,34 +569,54 @@ static const char *I_CrashProcessMode(void)
 
 void I_MarkLevelTransitionStart(precise_t started)
 {
-	diagnostic_level_transition_start = started;
-	diagnostic_level_transition_active = true;
+	if (!diagnostic_level_transition_depth)
+		diagnostic_level_transition_start = started;
+	diagnostic_level_transition_depth++;
 }
 
 void I_MarkLevelTransitionEnd(void)
 {
-	diagnostic_level_transition_active = false;
+	if (diagnostic_level_transition_depth)
+		diagnostic_level_transition_depth--;
+}
+
+static void I_RecordCrashTimeline(const char *kind, const char *operation, tic_t now)
+{
+	char *entry = crash_timeline[crash_timeline_next];
+	char detail[96];
+	const char *prefix = strstr(operation, ": ");
+	const char *slash = strrchr(operation, '/');
+	const char *backslash = strrchr(operation, '\\');
+	if (backslash && (!slash || backslash > slash))
+		slash = backslash;
+	if (prefix && slash && slash > prefix)
+	{
+		snprintf(detail, sizeof detail, "%.*s: %s",
+			(int)(prefix - operation), operation, slash + 1);
+		operation = detail;
+	}
+	snprintf(entry, sizeof crash_timeline[0],
+		"%s uptime_tics=%u map=%d gametic=%u leveltime=%u state=%d renderer=%s "
+		"players=%d net=%d operation=%.80s",
+		kind, (unsigned)now, gamemap, (unsigned)gametic, (unsigned)leveltime,
+		gamestate, VID_RendererName(rendermode), D_NumPlayers(), netgame, operation);
+	entry[sizeof crash_timeline[0] - 1] = '\0';
+	crash_timeline_next = (crash_timeline_next + 1) % CRASH_TIMELINE_SLOTS;
+	if (crash_timeline_count < CRASH_TIMELINE_SLOTS)
+		crash_timeline_count++;
 }
 
 void I_RecordDiagnosticHeartbeat(void)
 {
 	static tic_t previous;
+	static boolean recorded;
 	const tic_t now = I_GetTime();
-	char *entry;
 
-	if (previous && now < previous + TICRATE)
+	if (recorded && now - previous < TICRATE)
 		return;
 	previous = now;
-	entry = crash_timeline[crash_timeline_next];
-	snprintf(entry, sizeof crash_timeline[0],
-		"uptime_tics=%u map=%d gametic=%u leveltime=%u state=%d renderer=%d "
-		"players=%d net=%d operation=%.80s",
-		(unsigned)now, gamemap, (unsigned)gametic, (unsigned)leveltime,
-		gamestate, rendermode, D_NumPlayers(), netgame, crash_context);
-	entry[sizeof crash_timeline[0] - 1] = '\0';
-	crash_timeline_next = (crash_timeline_next + 1) % CRASH_TIMELINE_SLOTS;
-	if (crash_timeline_count < CRASH_TIMELINE_SLOTS)
-		crash_timeline_count++;
+	recorded = true;
+	I_RecordCrashTimeline("heartbeat", crash_context, now);
 }
 
 static void I_FormatCrashTimeline(char *buffer, size_t buffer_size)
@@ -616,10 +643,11 @@ static void I_FormatCrashTimeline(char *buffer, size_t buffer_size)
 
 void I_SetCrashContext(const char *context)
 {
-	if (!context)
+	if (!context || !strncmp(crash_context, context, sizeof crash_context - 1))
 		return;
 	strncpy(crash_context, context, sizeof crash_context - 1);
 	crash_context[sizeof crash_context - 1] = '\0';
+	I_RecordCrashTimeline("operation", crash_context, I_GetTime());
 }
 
 void I_SetCrashPhase(const char *phase)
@@ -651,8 +679,8 @@ static void I_WriteFailureContext(INT32 signalnum, const char *fatal_error)
 {
 	char directory[512];
 	char path[768];
-	char text[4096];
-	char timeline[1800];
+	char text[CRASH_TIMELINE_TEXT_BYTES + 2400];
+	char timeline[CRASH_TIMELINE_TEXT_BYTES];
 	char activity[384];
 	int length;
 	DWORD written;
@@ -683,7 +711,7 @@ static void I_WriteFailureContext(INT32 signalnum, const char *fatal_error)
 		"renderer=%d\r\nresolution=%dx%d\r\n"
 		"mode=%s\r\nmodifiedgame=%d\r\nnetgame=%d\r\nmultiplayer=%d\r\n"
 		"server=%d\r\nplayers=%d\r\nnodes=%d\r\nprocess_bits=%u\r\n"
-		"\r\nRecent one-second timeline (oldest to newest):\r\n%s"
+		"\r\nRecent operations and heartbeats (oldest to newest):\r\n%s"
 		"%s",
 		now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds,
 		VERSIONSTRING, CUSTOM_BUILD_ID, compbranch, comprevision, compdate, comptime,
@@ -808,7 +836,7 @@ static LONG WINAPI I_Win32CrashException(PEXCEPTION_POINTERS exception)
 	char modulepath[MAX_PATH] = "unknown";
 	char report[8192];
 	char history[1024];
-	char timeline[1800];
+	char timeline[CRASH_TIMELINE_TEXT_BYTES];
 	char activity[384];
 	const char *access = "n/a";
 	ULONG_PTR access_address = 0;
@@ -915,7 +943,7 @@ static LONG WINAPI I_Win32CrashException(PEXCEPTION_POINTERS exception)
 	}
 
 	length = snprintf(report, sizeof report,
-		"SRB2 V5.52 native x64 crash report\r\n"
+		"SRB2 native x64 crash report\r\n"
 		"timestamp=%04u-%02u-%02u %02u:%02u:%02u.%03u\r\n"
 		"build=%s custom_build=%s branch=%s revision=%s compiled=%s %s\r\n"
 		"process_id=%lu\r\nthread_id=%lu\r\nmode=%s\r\n"
@@ -934,7 +962,7 @@ static LONG WINAPI I_Win32CrashException(PEXCEPTION_POINTERS exception)
 		"packet_loss_percent=%.3f\r\ngame_tic_loss_percent=%.3f\r\n"
 		"minidump=%s\r\nminidump_written=%s\r\nminidump_error=%lu\r\n"
 		"last_addon_note=The last loaded add-on is context only and is not automatically the cause.\r\n"
-		"\r\nRecent one-second timeline (oldest to newest):\r\n%s"
+		"\r\nRecent operations and heartbeats (oldest to newest):\r\n%s"
 		"\r\nAll native crash files are kept together in the crashes folder.\r\n"
 		"Keep this .RPT, its .dmp, and crash-context.txt together. Build symbols are retained separately.\r\n",
 		now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds,
@@ -1074,7 +1102,7 @@ void I_ReportHitch(const char *operation, precise_t started, UINT32 threshold_ms
 
 
 
-	if (diagnostic_level_transition_active && operation
+	if (diagnostic_level_transition_depth && operation
 	&& (!strncmp(operation, "OpenGL texture prepare ", 23)
 		|| !strncmp(operation, "OpenGL texture upload ", 22)
 		|| !strncmp(operation, "OpenGL driver upload ", 21)
@@ -1092,7 +1120,7 @@ void I_ReportHitch(const char *operation, precise_t started, UINT32 threshold_ms
 		|| !strcmp(operation, "active frame (ticks/render/input/audio)")))
 		return;
 
-	expected_transition = con_startup || diagnostic_level_transition_active
+	expected_transition = con_startup || diagnostic_level_transition_depth
 		|| (operation && (!strncmp(operation, "map ", 4)
 			|| !strncmp(operation, "add-on ", 7)
 			|| !strcmp(operation, "batched add-on final resource refresh")
@@ -1141,6 +1169,13 @@ void I_ReportHitch(const char *operation, precise_t started, UINT32 threshold_ms
 
 	if (expected_transition)
 	{
+		if (elapsed_us >= 100000)
+		{
+			char detail[128];
+			snprintf(detail, sizeof detail, "%.48s took %llu ms", operation ? operation : "startup",
+				(unsigned long long)(elapsed_us / 1000ULL));
+			I_RecordCrashTimeline("load", detail, I_GetTime());
+		}
 		I_OutputMsg("Load timing: %s took %llu ms\n", operation ? operation : "startup",
 			(unsigned long long)(elapsed_us / 1000ULL));
 		return;
@@ -1309,7 +1344,7 @@ static void JoyReset(SDLJoyInfo_t *JoySet)
 {
 	if (JoySet->dev)
 	{
-		SDL_JoystickClose(JoySet->dev);
+		SDL_CloseJoystick(JoySet->dev);
 	}
 	JoySet->dev = NULL;
 	JoySet->oldjoy = -1;
@@ -1339,8 +1374,8 @@ static INT32 fdmouse2 = -1;
 static INT32 mouse2_started = 0;
 #endif
 
-SDL_bool consolevent = SDL_FALSE;
-SDL_bool framebuffer = SDL_FALSE;
+boolean consolevent = false;
+boolean framebuffer = false;
 
 UINT8 keyboard_started = false;
 
@@ -1519,6 +1554,9 @@ static void I_ReportSignal(int num, int coredumped)
 #ifndef NEWSIGNALHANDLER
 FUNCNORETURN static ATTRNORETURN void signal_handler(INT32 num)
 {
+#ifdef __ANDROID__
+	NDKCrashHandler_ReportSignal(strsignal(num), num);
+#endif
 #if defined(_WIN32) && !defined(DEDICATED)
 	I_WriteFailureContext(num, NULL);
 #endif
@@ -1544,7 +1582,7 @@ FUNCNORETURN static ATTRNORETURN void quit_handler(int num)
 
 #ifdef HAVE_TERMIOS
 // TERMIOS console code from Quake3: thank you!
-SDL_bool stdin_active = SDL_TRUE;
+bool stdin_active = true;
 
 typedef struct
 {
@@ -1617,7 +1655,7 @@ static void I_ShutdownConsole(void)
 	if (consolevent)
 	{
 		I_OutputMsg("Shutdown tty console\n");
-		consolevent = SDL_FALSE;
+		consolevent = false;
 		tcsetattr (STDIN_FILENO, TCSADRAIN, &tty_tc);
 	}
 }
@@ -1636,14 +1674,14 @@ static void I_StartupConsole(void)
 	framebuffer = M_CheckParm("-framebuffer");
 
 	if (framebuffer)
-		consolevent = SDL_FALSE;
+		consolevent = false;
 
 	if (!consolevent) return;
 
 	if (isatty(STDIN_FILENO)!=1)
 	{
 		I_OutputMsg("stdin is not a tty, tty console mode failed\n");
-		consolevent = SDL_FALSE;
+		consolevent = false;
 		return;
 	}
 	memset(&tty_con, 0x00, sizeof(tty_con));
@@ -1837,7 +1875,7 @@ static void I_StartupConsole(void)
 	if (gotConsole)
 	{
 		SetConsoleTitleA("SRB2 Console");
-		consolevent = SDL_TRUE;
+		consolevent = true;
 	}
 
 	//Let get the real console HANDLE, because Mingw's Bash is bad!
@@ -1870,7 +1908,7 @@ static inline void I_StartupConsole(void)
 	framebuffer = M_CheckParm("-framebuffer");
 
 	if (framebuffer)
-		consolevent = SDL_FALSE;
+		consolevent = false;
 }
 static inline void I_ShutdownConsole(void){}
 #endif
@@ -2096,21 +2134,37 @@ void I_JoyScale2(void)
 	JoyInfo2.scale = Joystick2.bGamepadStyle?1:cv_joyscale2.value;
 }
 
-// Cheat to get the device index for a joystick handle
+// The settings keep a one-based list index. SDL uses stable device IDs.
+static SDL_JoystickID I_JoystickIDForIndex(INT32 index)
+{
+	int count = 0;
+	SDL_JoystickID *devices = SDL_GetJoysticks(&count);
+	const SDL_JoystickID id = devices && index >= 0 && index < count ? devices[index] : 0;
+	SDL_free(devices);
+	return id;
+}
+
+static SDL_Joystick *I_OpenJoystickIndex(INT32 index)
+{
+	const SDL_JoystickID id = I_JoystickIDForIndex(index);
+	return id ? SDL_OpenJoystick(id) : NULL;
+}
+
 INT32 I_GetJoystickDeviceIndex(SDL_Joystick *dev)
 {
-	INT32 i, count = SDL_NumJoysticks();
-
-	for (i = 0; dev && i < count; i++)
-	{
-		SDL_Joystick *test = SDL_JoystickOpen(i);
-		if (test && test == dev)
-			return i;
-		else if (JoyInfo.dev != test && JoyInfo2.dev != test)
-			SDL_JoystickClose(test);
-	}
-
-	return -1;
+	const SDL_JoystickID id = dev ? SDL_GetJoystickID(dev) : 0;
+	if (!id)
+		return -1;
+	int count = 0, index = -1;
+	SDL_JoystickID *devices = SDL_GetJoysticks(&count);
+	for (int i = 0; devices && i < count; ++i)
+		if (devices[i] == id)
+		{
+			index = i;
+			break;
+		}
+	SDL_free(devices);
+	return index;
 }
 
 /**	\brief Joystick 1 buttons states
@@ -2187,7 +2241,7 @@ void I_GetJoystickEvents(void)
 	for (i = JoyInfo.buttons - 1; i >= 0; i--)
 	{
 		joybuttons <<= 1;
-		if (SDL_JoystickGetButton(JoyInfo.dev,i))
+		if (SDL_GetJoystickButton(JoyInfo.dev,i))
 			joybuttons |= 1;
 	}
 
@@ -2214,7 +2268,7 @@ void I_GetJoystickEvents(void)
 
 	for (i = JoyInfo.hats - 1; i >= 0; i--)
 	{
-		Uint8 hat = SDL_JoystickGetHat(JoyInfo.dev, i);
+		Uint8 hat = SDL_GetJoystickHat(JoyInfo.dev, i);
 
 		if (hat & SDL_HAT_UP   ) joyhats|=(UINT64)0x1<<(0 + 4*i);
 		if (hat & SDL_HAT_DOWN ) joyhats|=(UINT64)0x1<<(1 + 4*i);
@@ -2250,10 +2304,10 @@ void I_GetJoystickEvents(void)
 	{
 		event.key = i;
 		if (i*2 + 1 <= JoyInfo.axises)
-			axisx = SDL_JoystickGetAxis(JoyInfo.dev, i*2 + 0);
+			axisx = SDL_GetJoystickAxis(JoyInfo.dev, i*2 + 0);
 		else axisx = 0;
 		if (i*2 + 2 <= JoyInfo.axises)
-			axisy = SDL_JoystickGetAxis(JoyInfo.dev, i*2 + 1);
+			axisy = SDL_GetJoystickAxis(JoyInfo.dev, i*2 + 1);
 		else axisy = 0;
 
 
@@ -2318,7 +2372,7 @@ static int joy_open(int joyindex)
 	if (joyindex <= 0)
 		return -1;
 
-	num_joy = SDL_NumJoysticks();
+	num_joy = I_NumJoys();
 
 	if (num_joy == 0)
 	{
@@ -2326,7 +2380,7 @@ static int joy_open(int joyindex)
 		return -1;
 	}
 
-	newdev = SDL_JoystickOpen(joyindex-1);
+	newdev = I_OpenJoystickIndex(joyindex-1);
 
 	// Handle the edge case where the device <-> joystick index assignment can change due to hotplugging
 	// This indexing is SDL's responsibility and there's not much we can do about it.
@@ -2341,7 +2395,7 @@ static int joy_open(int joyindex)
 	if (JoyInfo.dev)
 	{
 		if (JoyInfo.dev == newdev // same device, nothing to do
-			|| (newdev == NULL && SDL_JoystickGetAttached(JoyInfo.dev))) // we failed, but already have a working device
+			|| (newdev == NULL && SDL_JoystickConnected(JoyInfo.dev))) // we failed, but already have a working device
 			return JoyInfo.axises;
 		// Else, we're changing devices, so send neutral joy events
 		CONS_Debug(DBG_GAMELOGIC, "Joystick1 device is changing; resetting events...\n");
@@ -2357,8 +2411,8 @@ static int joy_open(int joyindex)
 	}
 	else
 	{
-		CONS_Debug(DBG_GAMELOGIC, M_GetText("Joystick1: %s\n"), SDL_JoystickName(JoyInfo.dev));
-		JoyInfo.axises = SDL_JoystickNumAxes(JoyInfo.dev);
+		CONS_Debug(DBG_GAMELOGIC, M_GetText("Joystick1: %s\n"), SDL_GetJoystickName(JoyInfo.dev));
+		JoyInfo.axises = SDL_GetNumJoystickAxes(JoyInfo.dev);
 		if (JoyInfo.axises > JOYAXISSET*2)
 			JoyInfo.axises = JOYAXISSET*2;
 	/*		if (joyaxes<2)
@@ -2367,17 +2421,17 @@ static int joy_open(int joyindex)
 			return 0;
 		}*/
 
-		JoyInfo.buttons = SDL_JoystickNumButtons(JoyInfo.dev);
+		JoyInfo.buttons = SDL_GetNumJoystickButtons(JoyInfo.dev);
 		if (JoyInfo.buttons > JOYBUTTONS)
 			JoyInfo.buttons = JOYBUTTONS;
 
-		JoyInfo.hats = SDL_JoystickNumHats(JoyInfo.dev);
+		JoyInfo.hats = SDL_GetNumJoystickHats(JoyInfo.dev);
 		if (JoyInfo.hats > JOYHATS)
 			JoyInfo.hats = JOYHATS;
 
-		JoyInfo.balls = SDL_JoystickNumBalls(JoyInfo.dev);
+		JoyInfo.balls = 0;
 
-		//Joystick.bGamepadStyle = !stricmp(SDL_JoystickName(JoyInfo.dev), "pad");
+		//Joystick.bGamepadStyle = !stricmp(SDL_GetJoystickName(JoyInfo.dev), "pad");
 
 		return JoyInfo.axises;
 	}
@@ -2459,7 +2513,7 @@ void I_GetJoystick2Events(void)
 	for (i = JoyInfo2.buttons - 1; i >= 0; i--)
 	{
 		joybuttons <<= 1;
-		if (SDL_JoystickGetButton(JoyInfo2.dev,i))
+		if (SDL_GetJoystickButton(JoyInfo2.dev,i))
 			joybuttons |= 1;
 	}
 
@@ -2486,7 +2540,7 @@ void I_GetJoystick2Events(void)
 
 	for (i = JoyInfo2.hats - 1; i >= 0; i--)
 	{
-		Uint8 hat = SDL_JoystickGetHat(JoyInfo2.dev, i);
+		Uint8 hat = SDL_GetJoystickHat(JoyInfo2.dev, i);
 
 		if (hat & SDL_HAT_UP   ) joyhats|=(UINT64)0x1<<(0 + 4*i);
 		if (hat & SDL_HAT_DOWN ) joyhats|=(UINT64)0x1<<(1 + 4*i);
@@ -2522,10 +2576,10 @@ void I_GetJoystick2Events(void)
 	{
 		event.key = i;
 		if (i*2 + 1 <= JoyInfo2.axises)
-			axisx = SDL_JoystickGetAxis(JoyInfo2.dev, i*2 + 0);
+			axisx = SDL_GetJoystickAxis(JoyInfo2.dev, i*2 + 0);
 		else axisx = 0;
 		if (i*2 + 2 <= JoyInfo2.axises)
-			axisy = SDL_JoystickGetAxis(JoyInfo2.dev, i*2 + 1);
+			axisy = SDL_GetJoystickAxis(JoyInfo2.dev, i*2 + 1);
 		else axisy = 0;
 
 		// -32768 to 32767
@@ -2590,7 +2644,7 @@ static int joy_open2(int joyindex)
 	if (joyindex <= 0)
 		return -1;
 
-	num_joy = SDL_NumJoysticks();
+	num_joy = I_NumJoys();
 
 	if (num_joy == 0)
 	{
@@ -2598,7 +2652,7 @@ static int joy_open2(int joyindex)
 		return -1;
 	}
 
-	newdev = SDL_JoystickOpen(joyindex-1);
+	newdev = I_OpenJoystickIndex(joyindex-1);
 
 	// Handle the edge case where the device <-> joystick index assignment can change due to hotplugging
 	// This indexing is SDL's responsibility and there's not much we can do about it.
@@ -2613,7 +2667,7 @@ static int joy_open2(int joyindex)
 	if (JoyInfo2.dev)
 	{
 		if (JoyInfo2.dev == newdev // same device, nothing to do
-			|| (newdev == NULL && SDL_JoystickGetAttached(JoyInfo2.dev))) // we failed, but already have a working device
+			|| (newdev == NULL && SDL_JoystickConnected(JoyInfo2.dev))) // we failed, but already have a working device
 			return JoyInfo.axises;
 		// Else, we're changing devices, so send neutral joy events
 		CONS_Debug(DBG_GAMELOGIC, "Joystick2 device is changing; resetting events...\n");
@@ -2629,8 +2683,8 @@ static int joy_open2(int joyindex)
 	}
 	else
 	{
-		CONS_Debug(DBG_GAMELOGIC, M_GetText("Joystick2: %s\n"), SDL_JoystickName(JoyInfo2.dev));
-		JoyInfo2.axises = SDL_JoystickNumAxes(JoyInfo2.dev);
+		CONS_Debug(DBG_GAMELOGIC, M_GetText("Joystick2: %s\n"), SDL_GetJoystickName(JoyInfo2.dev));
+		JoyInfo2.axises = SDL_GetNumJoystickAxes(JoyInfo2.dev);
 		if (JoyInfo2.axises > JOYAXISSET*2)
 			JoyInfo2.axises = JOYAXISSET*2;
 /*		if (joyaxes<2)
@@ -2639,17 +2693,17 @@ static int joy_open2(int joyindex)
 			return 0;
 		}*/
 
-		JoyInfo2.buttons = SDL_JoystickNumButtons(JoyInfo2.dev);
+		JoyInfo2.buttons = SDL_GetNumJoystickButtons(JoyInfo2.dev);
 		if (JoyInfo2.buttons > JOYBUTTONS)
 			JoyInfo2.buttons = JOYBUTTONS;
 
-		JoyInfo2.hats = SDL_JoystickNumHats(JoyInfo2.dev);
+		JoyInfo2.hats = SDL_GetNumJoystickHats(JoyInfo2.dev);
 		if (JoyInfo2.hats > JOYHATS)
 			JoyInfo2.hats = JOYHATS;
 
-		JoyInfo2.balls = SDL_JoystickNumBalls(JoyInfo2.dev);
+		JoyInfo2.balls = 0;
 
-		//Joystick.bGamepadStyle = !stricmp(SDL_JoystickName(JoyInfo2.dev), "pad");
+		//Joystick.bGamepadStyle = !stricmp(SDL_GetJoystickName(JoyInfo2.dev), "pad");
 
 		return JoyInfo2.axises;
 	}
@@ -2667,7 +2721,7 @@ void I_InitJoystick(void)
 		return;
 
 	if (M_CheckParm("-noxinput"))
-		SDL_SetHintWithPriority("SDL_XINPUT_ENABLED", "0", SDL_HINT_OVERRIDE);
+		SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_RAWINPUT, "0", SDL_HINT_OVERRIDE);
 
 	if (M_CheckParm("-nohidapi"))
 		SDL_SetHintWithPriority("SDL_JOYSTICK_HIDAPI", "0", SDL_HINT_OVERRIDE);
@@ -2676,7 +2730,7 @@ void I_InitJoystick(void)
 	{
 		CONS_Printf("I_InitJoystick()...\n");
 
-		if (SDL_InitSubSystem(SDL_INIT_JOYSTICK) == -1)
+		if (!SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD))
 		{
 			CONS_Printf(M_GetText("Couldn't initialize joystick: %s\n"), SDL_GetError());
 			return;
@@ -2684,7 +2738,7 @@ void I_InitJoystick(void)
 	}
 
 	if (cv_usejoystick.value)
-		newjoy = SDL_JoystickOpen(cv_usejoystick.value-1);
+		newjoy = I_OpenJoystickIndex(cv_usejoystick.value-1);
 
 	if (newjoy && JoyInfo2.dev == newjoy) // don't override an active device
 		cv_usejoystick.value = I_GetJoystickDeviceIndex(JoyInfo.dev) + 1;
@@ -2704,7 +2758,7 @@ void I_InitJoystick(void)
 	}
 
 	if (JoyInfo.dev != newjoy && JoyInfo2.dev != newjoy)
-		SDL_JoystickClose(newjoy);
+		SDL_CloseJoystick(newjoy);
 }
 
 void I_InitJoystick2(void)
@@ -2716,7 +2770,7 @@ void I_InitJoystick2(void)
 		return;
 
 	if (M_CheckParm("-noxinput"))
-		SDL_SetHintWithPriority("SDL_XINPUT_ENABLED", "0", SDL_HINT_OVERRIDE);
+		SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_RAWINPUT, "0", SDL_HINT_OVERRIDE);
 
 	if (M_CheckParm("-nohidapi"))
 		SDL_SetHintWithPriority("SDL_JOYSTICK_HIDAPI", "0", SDL_HINT_OVERRIDE);
@@ -2725,7 +2779,7 @@ void I_InitJoystick2(void)
 	{
 		CONS_Printf("I_InitJoystick2()...\n");
 
-		if (SDL_InitSubSystem(SDL_INIT_JOYSTICK) == -1)
+		if (!SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD))
 		{
 			CONS_Printf(M_GetText("Couldn't initialize joystick: %s\n"), SDL_GetError());
 			return;
@@ -2733,7 +2787,7 @@ void I_InitJoystick2(void)
 	}
 
 	if (cv_usejoystick2.value)
-		newjoy = SDL_JoystickOpen(cv_usejoystick2.value-1);
+		newjoy = I_OpenJoystickIndex(cv_usejoystick2.value-1);
 
 	if (newjoy && JoyInfo.dev == newjoy) // don't override an active device
 		cv_usejoystick2.value = I_GetJoystickDeviceIndex(JoyInfo2.dev) + 1;
@@ -2753,7 +2807,7 @@ void I_InitJoystick2(void)
 	}
 
 	if (JoyInfo.dev != newjoy && JoyInfo2.dev != newjoy)
-		SDL_JoystickClose(newjoy);
+		SDL_CloseJoystick(newjoy);
 }
 
 static void I_ShutdownInput(void)
@@ -2767,7 +2821,7 @@ static void I_ShutdownInput(void)
 	if (SDL_WasInit(SDL_INIT_JOYSTICK) == SDL_INIT_JOYSTICK)
 	{
 		CONS_Printf("Shutting down joy system\n");
-		SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
+		SDL_QuitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD);
 		I_OutputMsg("I_Joystick: SDL's Joystick system has been shutdown\n");
 	}
 }
@@ -2775,8 +2829,8 @@ static void I_ShutdownInput(void)
 INT32 I_NumJoys(void)
 {
 	INT32 numjoy = 0;
-	if (SDL_WasInit(SDL_INIT_JOYSTICK) == SDL_INIT_JOYSTICK)
-		numjoy = SDL_NumJoysticks();
+	if (SDL_WasInit(SDL_INIT_JOYSTICK))
+		SDL_free(SDL_GetJoysticks(&numjoy));
 	return numjoy;
 }
 
@@ -2789,7 +2843,7 @@ const char *I_GetJoyName(INT32 joyindex)
 	joyindex--; //SDL's Joystick System starts at 0, not 1
 	if (SDL_WasInit(SDL_INIT_JOYSTICK) == SDL_INIT_JOYSTICK)
 	{
-		tempname = SDL_JoystickNameForIndex(joyindex);
+		tempname = SDL_GetJoystickNameForID(I_JoystickIDForIndex(joyindex));
 		if (tempname)
 			strncpy(joyname, tempname, sizeof(joyname)-1);
 	}
@@ -3552,10 +3606,8 @@ static void I_Fork(void)
 
 INT32 I_StartupSystem(void)
 {
-	SDL_version SDLcompiled;
-	SDL_version SDLlinked;
-	SDL_VERSION(&SDLcompiled)
-	SDL_GetVersion(&SDLlinked);
+	const int SDLcompiled = SDL_VERSION;
+	const int SDLlinked = SDL_GetVersion();
 #ifdef HAVE_THREADS
 	I_start_threads();
 	I_AddExitFunc(I_stop_threads);
@@ -3569,10 +3621,10 @@ INT32 I_StartupSystem(void)
 #endif
 	I_RegisterSignals();
 	I_OutputMsg("Compiled for SDL version: %d.%d.%d\n",
-	 SDLcompiled.major, SDLcompiled.minor, SDLcompiled.patch);
+	 SDL_VERSIONNUM_MAJOR(SDLcompiled), SDL_VERSIONNUM_MINOR(SDLcompiled), SDL_VERSIONNUM_MICRO(SDLcompiled));
 	I_OutputMsg("Linked with SDL version: %d.%d.%d\n",
-	 SDLlinked.major, SDLlinked.minor, SDLlinked.patch);
-	if (SDL_Init(0) < 0)
+	 SDL_VERSIONNUM_MAJOR(SDLlinked), SDL_VERSIONNUM_MINOR(SDLlinked), SDL_VERSIONNUM_MICRO(SDLlinked));
+	if (!SDL_Init(0))
 		I_Error("SRB2: SDL System Error: %s", SDL_GetError()); //Alam: Oh no....
 #if defined(_WIN64) && !defined(DEDICATED)
 	AddVectoredExceptionHandler(1, I_Win32CrashException);
@@ -3588,18 +3640,17 @@ INT32 I_StartupSystem(void)
 //
 void I_Quit(void)
 {
-	static SDL_bool quiting = SDL_FALSE;
+	static bool quiting = false;
 
 	/* prevent recursive I_Quit() */
 	if (quiting) goto death;
 	SDLforceUngrabMouse();
-	quiting = SDL_TRUE;
+	quiting = true;
 
 	if (client && netgame)
 		D_QuitNetGame();
 
-	if (moviemode != MM_OFF)
-		M_StopMovie();
+	M_FinishMoviesOnExit();
 	M_SaveConfig(NULL); //save game config, cvars..
 	D_SaveBan(); // save the ban list
 	G_SaveGameData(clientGamedata); // Tails 12-08-2002
@@ -4043,9 +4094,9 @@ INT32 I_ClipboardCopy(const char *data, size_t size)
 	memcpy(storage, data, size);
 	storage[size] = 0;
 
-	const INT32 result = SDL_SetClipboardText(storage);
+	const bool copied = SDL_SetClipboardText(storage);
 	free(storage);
-	return result == 0 ? -1 : 0;
+	return copied ? -1 : 0;
 }
 
 const char *I_ClipboardPaste(void)
@@ -4086,22 +4137,32 @@ const char *I_ClipboardPaste(void)
 */
 static boolean isWadPathOk(const char *path)
 {
-	char *wad3path = malloc(256);
+	char wadpath[MAX_WADPATH];
+	const int length = snprintf(wadpath, sizeof wadpath, pandf, path, WADKEYWORD1);
+	return length >= 0 && (size_t)length < sizeof wadpath && FIL_ReadFileOK(wadpath);
+}
 
-	if (!wad3path)
-		return false;
+#ifdef _WIN32
+const char *I_OptimizedInstallDirectory(void)
+{
+	static char directory[MAX_PATH];
+	static boolean checked;
 
-	sprintf(wad3path, pandf, path, WADKEYWORD1);
-
-	if (FIL_ReadFileOK(wad3path))
+	if (!checked)
 	{
-		free(wad3path);
-		return true;
+		const DWORD length = GetModuleFileNameA(NULL, directory, sizeof directory);
+		char *separator = length && length < sizeof directory ? strrchr(directory, '\\') : NULL;
+
+		if (separator && !strcasecmp(separator + 1, CUSTOM_WINDOWS_EXECUTABLE))
+			separator[1] = '\0';
+		else
+			directory[0] = '\0';
+		checked = true;
 	}
 
-	free(wad3path);
-	return false;
+	return directory[0] ? directory : NULL;
 }
+#endif
 
 static void pathonly(char *s)
 {
@@ -4177,6 +4238,22 @@ static const char *locateWad(void)
 		return NULL;
 #endif
 
+#ifdef _WIN32
+	const char *optimized = I_OptimizedInstallDirectory();
+	if (optimized)
+	{
+		const char *ancestors[] = {"..", "..\\.."};
+		for (size_t level = 0; level < sizeof ancestors / sizeof *ancestors; level++)
+		{
+			char parent[MAX_PATH];
+			const int length = snprintf(parent, sizeof parent, "%s%s", optimized, ancestors[level]);
+			if (length >= 0 && (size_t)length < sizeof parent
+				&& _fullpath(returnWadPath, parent, sizeof returnWadPath))
+				CHECKWADPATH(returnWadPath);
+		}
+	}
+#endif
+
 #ifdef __APPLE__
 	OSX_GetResourcesPath(returnWadPath);
 	CHECKWADPATH(returnWadPath);
@@ -4240,7 +4317,8 @@ const char *I_LocateWad(void)
 		// change to the directory where we found srb2.pk3
 #if defined (_WIN32)
 		waddir = _fullpath(NULL, waddir, MAX_PATH);
-		SetCurrentDirectoryA(waddir);
+		if (waddir && !I_OptimizedInstallDirectory())
+			SetCurrentDirectoryA(waddir);
 #else
 		waddir = realpath(waddir, NULL);
 		if (chdir(waddir) == -1)
@@ -4409,15 +4487,15 @@ const CPUInfoFlags *I_CPUInfo(void)
 #ifdef HAVE_SDLCPUINFO
 	else
 	{
-		WIN_CPUInfo.RDTSC       = SDL_HasRDTSC();
+		WIN_CPUInfo.RDTSC       = false;
 		WIN_CPUInfo.MMX         = SDL_HasMMX();
-		WIN_CPUInfo.AMD3DNow    = SDL_Has3DNow();
+		WIN_CPUInfo.AMD3DNow    = false;
 		WIN_CPUInfo.SSE         = SDL_HasSSE();
 		WIN_CPUInfo.SSE2        = SDL_HasSSE2();
 		WIN_CPUInfo.AltiVec     = SDL_HasAltiVec();
 	}
-	WIN_CPUInfo.MMXExt      = SDL_FALSE; //SDL_HasMMXExt(); No longer in SDL2
-	WIN_CPUInfo.AMD3DNowExt = SDL_FALSE; //SDL_Has3DNowExt(); No longer in SDL2
+	WIN_CPUInfo.MMXExt      = false; //SDL_HasMMXExt(); No longer in SDL2
+	WIN_CPUInfo.AMD3DNowExt = false; //SDL_Has3DNowExt(); No longer in SDL2
 #endif
 	GetSystemInfo(&SI);
 	WIN_CPUInfo.CPUs = SI.dwNumberOfProcessors;
@@ -4427,11 +4505,11 @@ const CPUInfoFlags *I_CPUInfo(void)
 #elif defined (HAVE_SDLCPUINFO)
 	static CPUInfoFlags SDL_CPUInfo;
 	memset(&SDL_CPUInfo,0,sizeof (CPUInfoFlags));
-	SDL_CPUInfo.RDTSC       = SDL_HasRDTSC();
+	SDL_CPUInfo.RDTSC       = false;
 	SDL_CPUInfo.MMX         = SDL_HasMMX();
-	SDL_CPUInfo.MMXExt      = SDL_FALSE; //SDL_HasMMXExt(); No longer in SDL2
-	SDL_CPUInfo.AMD3DNow    = SDL_Has3DNow();
-	SDL_CPUInfo.AMD3DNowExt = SDL_FALSE; //SDL_Has3DNowExt(); No longer in SDL2
+	SDL_CPUInfo.MMXExt      = false; //SDL_HasMMXExt(); No longer in SDL2
+	SDL_CPUInfo.AMD3DNow    = false;
+	SDL_CPUInfo.AMD3DNowExt = false; //SDL_Has3DNowExt(); No longer in SDL2
 	SDL_CPUInfo.SSE         = SDL_HasSSE();
 	SDL_CPUInfo.SSE2        = SDL_HasSSE2();
 	SDL_CPUInfo.AltiVec     = SDL_HasAltiVec();
@@ -4452,15 +4530,19 @@ const char *I_GetSysName(void)
 
 void I_SetTextInputMode(boolean active)
 {
+	extern SDL_Window *window;
+	if (!window)
+		return;
 	if (active)
-		SDL_StartTextInput();
+		SDL_StartTextInput(window);
 	else
-		SDL_StopTextInput();
+		SDL_StopTextInput(window);
 }
 
 boolean I_GetTextInputMode(void)
 {
-	return SDL_IsTextInputActive();
+	extern SDL_Window *window;
+	return window && SDL_TextInputActive(window);
 }
 
 #endif

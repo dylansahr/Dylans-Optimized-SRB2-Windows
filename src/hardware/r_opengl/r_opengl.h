@@ -27,7 +27,7 @@
 #pragma warning(disable : 4214 4244)
 #endif
 
-#include "SDL_opengl.h" //Alam_GBC: Simple, yes?
+#include "SDL3/SDL_opengl.h" //Alam_GBC: Simple, yes?
 
 #ifdef _MSC_VER
 #pragma warning(default : 4214 4244)
@@ -79,6 +79,7 @@ void *GetGLFunc(const char *proc);
 boolean SetupGLfunc(void);
 void SetupGLFunc4(void);
 void Flush(void);
+void GL_ParkTextureCache(boolean parked);
 INT32 isExtAvailable(const char *extension, const GLubyte *start);
 void SetModelView(GLint w, GLint h);
 void SetStates(void);
@@ -130,6 +131,7 @@ extern GLint			screen_height;
 extern GLbyte			screen_depth;
 extern GLint			maximumAnisotropy;
 extern boolean 			supportMipMap;
+extern boolean 			supportNPOT;
 
 /**	\brief OpenGL flags for video driver
 */

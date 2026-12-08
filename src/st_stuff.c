@@ -231,7 +231,7 @@ void ST_doPaletteStuff(void)
 		palette = 0;
 
 #ifdef HWRENDER
-	if (rendermode == render_opengl && !HWR_ShouldUsePaletteRendering())
+	if (VID_IsHardwareRenderer(rendermode) && !HWR_ShouldUsePaletteRendering())
 		palette = 0; // Don't set the palette to a flashpal in OpenGL's truecolor mode
 #endif
 
@@ -276,6 +276,15 @@ void ST_RefreshAddonGraphics(void)
 		Patch_FreeTag(PU_HUDGFX_STALE);
 }
 
+static patch_t *ST_UseSpriteFilter(patch_t *patch)
+{
+#ifdef HWRENDER
+	if (patch)
+		patch->use_sprite_filter = true;
+#endif
+	return patch;
+}
+
 void ST_LoadGraphics(void)
 {
 	int i;
@@ -300,7 +309,7 @@ void ST_LoadGraphics(void)
 	slidover = W_CachePatchName("SLIDOVER", PU_HUDGFX);
 
 	stlivex = W_CachePatchName("STLIVEX", PU_HUDGFX);
-	livesback = W_CachePatchName("STLIVEBK", PU_HUDGFX);
+	livesback = ST_UseSpriteFilter(W_CachePatchName("STLIVEBK", PU_HUDGFX));
 	nrec_timer = W_CachePatchName("NGRTIMER", PU_HUDGFX); // Timer for NiGHTS
 	getall = W_CachePatchName("GETALL", PU_HUDGFX); // Special Stage HUD
 	timeup = W_CachePatchName("TIMEUP", PU_HUDGFX); // Special Stage HUD
@@ -400,14 +409,14 @@ void ST_LoadFaceGraphics(INT32 skinnum)
 	{
 		spritedef_t *sprdef = &skins[skinnum]->sprites[SPR2_XTRA];
 		spriteframe_t *sprframe = &sprdef->spriteframes[XTRA_LIFEPIC];
-		faceprefix[skinnum] = W_CachePatchNum(sprframe->lumppat[0], PU_HUDGFX);
+		faceprefix[skinnum] = ST_UseSpriteFilter(W_CachePatchNum(sprframe->lumppat[0], PU_HUDGFX));
 
 		spritedef_t *super_sprdef = P_GetSkinSpritedef(skins[skinnum], SPR2_XTRA|SPR2F_SUPER);
 		if (super_sprdef->numframes > XTRA_LIFEPIC)
 		{
 			sprdef = super_sprdef;
 			sprframe = &sprdef->spriteframes[0];
-			superprefix[skinnum] = W_CachePatchNum(sprframe->lumppat[0], PU_HUDGFX);
+			superprefix[skinnum] = ST_UseSpriteFilter(W_CachePatchNum(sprframe->lumppat[0], PU_HUDGFX));
 		}
 		else
 			superprefix[skinnum] = faceprefix[skinnum]; // not manually freed, okay to set to same pointer

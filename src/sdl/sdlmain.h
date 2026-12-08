@@ -19,8 +19,10 @@
 #ifndef __sdlmain__
 #define __sdlmain__
 
-extern SDL_bool consolevent;
-extern SDL_bool framebuffer;
+#include "../doomtype.h"
+
+extern boolean consolevent;
+extern boolean framebuffer;
 
 #include "../m_fixed.h"
 

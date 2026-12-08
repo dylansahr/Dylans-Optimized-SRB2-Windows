@@ -35,8 +35,6 @@ typedef struct textcmdtic_s
 
 extern textcmdtic_t *textcmds[TEXTCMD_HASH_SIZE];
 
-extern UINT8 localtextcmd[MAXTEXTCMD];
-extern UINT8 localtextcmd2[MAXTEXTCMD]; // splitscreen
 
 void RegisterNetXCmd(netxcmd_t id, void (*cmd_f)(UINT8 **p, INT32 playernum));
 void SendNetXCmd(netxcmd_t id, const void *param, size_t nparam);
@@ -63,6 +61,7 @@ size_t TotalTextCmdPerTic(tic_t tic);
 void PT_TextCmd(SINT8 node, INT32 netconsole);
 void SV_WriteNetCommandsForTic(tic_t tic, UINT8 **buf);
 void CL_CopyNetCommandsFromServerPacket(tic_t tic, UINT8 **buf);
+void CL_ClearNetCommands(void);
 void CL_SendNetCommands(void);
 void SendKick(UINT8 playernum, UINT8 msg);
 void SendKicksForNode(SINT8 node, UINT8 msg);

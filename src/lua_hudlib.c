@@ -470,7 +470,7 @@ static int libd_patchExists(lua_State *L)
 static int libd_cachePatch(lua_State *L)
 {
 	HUDONLY
-	LUA_PushUserdata(L, W_CachePatchLongName(luaL_checkstring(L, 1), PU_PATCH), META_PATCH);
+	LUA_PushUserdata(L, W_CacheHUDPatchLongName(luaL_checkstring(L, 1)), META_PATCH);
 	return 1;
 }
 
@@ -1273,6 +1273,7 @@ static int libd_renderer(lua_State *L)
 	HUDONLY
 	switch (rendermode) {
 		case render_opengl: lua_pushliteral(L, "opengl");   break; // OpenGL renderer
+		case render_vulkan: lua_pushliteral(L, "vulkan");   break;
 		case render_soft:   lua_pushliteral(L, "software"); break; // Software renderer
 		default:            lua_pushliteral(L, "none");     break; // render_none (for dedicated), in case there's any reason this should be run
 	}

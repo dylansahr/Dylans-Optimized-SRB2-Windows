@@ -158,9 +158,10 @@ extern CV_PossibleValue_t cv_renderer_t[];
 extern INT32 scr_bpp;
 
 extern consvar_t cv_scr_width, cv_scr_height, cv_scr_width_w, cv_scr_height_w, cv_scr_depth, cv_fullscreen;
-#if defined(HAVE_SDL) && !defined(__ANDROID__)
+#ifdef HAVE_SDL
+enum { SCREEN_SCALE_FIT, SCREEN_SCALE_FILL, SCREEN_SCALE_INTEGER };
 extern consvar_t cv_fullscreenscale;
-#ifndef __EMSCRIPTEN__
+#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
 extern consvar_t cv_windowsize;
 #endif
 #endif

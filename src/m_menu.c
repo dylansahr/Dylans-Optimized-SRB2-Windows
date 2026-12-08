@@ -16,8 +16,14 @@
 #include <unistd.h>
 #endif
 #include <errno.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#endif
 
 #include "m_menu.h"
+#ifdef __ANDROID__
+#include "jni_android.h"
+#endif
 
 #include "doomdef.h"
 #include "d_main.h"
@@ -54,6 +60,10 @@
 
 #ifdef HWRENDER
 #include "hardware/hw_main.h"
+#include "hardware/hw_md2.h"
+#endif
+#ifdef HAVE_NATIVE_VULKAN
+#include "hardware/vulkan/vk_driver.h"
 #endif
 
 #include "netcode/d_net.h"
@@ -83,7 +93,7 @@
 #include "m_random.h"
 
 #if defined(HAVE_SDL)
-#include "SDL.h"
+#include "SDL3/SDL.h"
 #if SDL_VERSION_ATLEAST(2,0,0)
 #include "sdl/sdlmain.h" // JOYSTICK_HOTPLUG
 #endif
@@ -234,6 +244,17 @@ static fixed_t ntsatkdrawtimer = 0;
 static fixed_t charseltimer = 0;
 static fixed_t char_scroll = 0;
 #define charscrollamt 128*FRACUNIT
+enum
+{
+	CHAR_PORTRAIT_WIDTH = 128,
+	CHAR_PORTRAIT_SPACING = 144,
+	CHAR_DRAG_SLOP = 5,
+	CHAR_DRAG_EDGE = 8,
+	CHAR_DRAG_EDGE_SPEED = 8
+};
+static INT32 char_presskey, char_pressx, char_pressy, char_draglast;
+static fixed_t char_dragtarget;
+static boolean char_dragging;
 
 static tic_t keydown = 0;
 
@@ -292,6 +313,12 @@ static void M_DestroyRobots(INT32 choice);
 static void M_LevelSelectWarp(INT32 choice);
 static void M_Credits(INT32 choice);
 static void M_SoundTest(INT32 choice);
+static void M_RestartAudio(INT32 choice);
+#ifdef HAVE_AUDIO_OUTPUT_PICKER
+static void M_OpenAudioOutputs(INT32 choice);
+static void M_DrawAudioOutputs(void);
+static boolean M_FreeAudioOutputs(void);
+#endif
 static void M_PandorasBox(INT32 choice);
 static void M_EmblemHints(INT32 choice);
 static void M_HandleEmblemHints(INT32 choice);
@@ -391,8 +418,9 @@ static void M_ChangeControl(INT32 choice);
 static void M_VideoOptions(INT32 choice);
 menu_t OP_VideoOptionsDef, OP_VideoModeDef, OP_ColorOptionsDef;
 #ifdef HWRENDER
-static void M_OpenGLOptionsMenu(void);
+static void M_HardwareRendererOptions(void);
 menu_t OP_OpenGLOptionsDef;
+static void M_ModelOptions(INT32 choice);
 #ifdef ALAM_LIGHTING
 menu_t OP_OpenGLLightingDef;
 #endif // ALAM_LIGHTING
@@ -410,6 +438,7 @@ static void M_SetupScreenshotMenu(void);
 static void M_EraseData(INT32 choice);
 
 static void M_Addons(INT32 choice);
+static void M_OpenAddonPresets(void);
 static void M_AddonsOptions(INT32 choice);
 static patch_t *addonsp[NUM_EXT+5];
 
@@ -442,6 +471,7 @@ static void M_DrawCameraOptionsMenu(void);
 static void M_DrawPlaystyleMenu(void);
 static void M_DrawControl(void);
 static void M_DrawMainVideoMenu(void);
+static void M_RendererOptions(void);
 static void M_DrawVideoMode(void);
 static void M_DrawColorMenu(void);
 static void M_DrawScreenshotMenu(void);
@@ -465,6 +495,7 @@ static void M_HandleLevelStats(INT32 choice);
 static void M_HandlePlaystyleMenu(INT32 choice);
 static boolean M_CancelConnect(void);
 static void M_HandleConnectIP(INT32 choice);
+static void M_ReconnectLastServer(INT32 choice);
 static void M_HandleSetupMultiPlayer(INT32 choice);
 static void M_HandleVideoMode(INT32 choice);
 
@@ -582,6 +613,7 @@ static CV_PossibleValue_t dummymares_cons_t[] = {
 	{-1, "END"}, {0,"Overall"}, {1,"Mare 1"}, {2,"Mare 2"}, {3,"Mare 3"}, {4,"Mare 4"}, {5,"Mare 5"}, {6,"Mare 6"}, {7,"Mare 7"}, {8,"Mare 8"}, {0,NULL}
 };
 
+static consvar_t cv_addonpresetname = CVAR_INIT ("addonpresetname", "", CV_HIDEN, NULL, NULL);
 static consvar_t cv_dummyteam = CVAR_INIT ("dummyteam", "Spectator", CV_HIDEN, dummyteam_cons_t, NULL);
 static consvar_t cv_dummyscramble = CVAR_INIT ("dummyscramble", "Random", CV_HIDEN, dummyscramble_cons_t, NULL);
 static consvar_t cv_dummyrings = CVAR_INIT ("dummyrings", "0", CV_HIDEN, ringlimit_cons_t,	NULL);
@@ -1058,17 +1090,32 @@ static menuitem_t MP_SplitServerMenu[] =
 	{IT_WHITESTRING|IT_CALL,         NULL, "Start",                    M_StartServer,       140},
 };
 
+enum
+{
+	mp_main_join_header,
+	mp_main_browser,
+	mp_main_address,
+	mp_main_reconnect,
+	mp_main_host_header,
+	mp_main_host,
+	mp_main_splitscreen,
+	mp_main_players_header,
+	mp_main_player1,
+	mp_main_player2,
+};
+
 static menuitem_t MP_MainMenu[] =
 {
-	{IT_HEADER, NULL, "Join a game", NULL, 0},
-	{IT_STRING|IT_CALL,       NULL, "Server browser...",     M_ConnectMenuModChecks,          12},
-	{IT_STRING|IT_KEYHANDLER, NULL, "Specify server address:", M_HandleConnectIP,    22},
-	{IT_HEADER, NULL, "Host a game", NULL, 54},
-	{IT_STRING|IT_CALL,       NULL, "Internet/LAN...",       M_StartServerMenu,      66},
-	{IT_STRING|IT_CALL,       NULL, "Splitscreen...",        M_StartSplitServerMenu, 76},
-	{IT_HEADER, NULL, "Player setup", NULL, 94},
-	{IT_STRING|IT_CALL,       NULL, "Player 1...",           M_SetupMultiPlayer,    106},
-	{IT_STRING|IT_CALL,       NULL, "Player 2... ",          M_SetupMultiPlayer2,   116},
+	[mp_main_join_header] = {IT_HEADER, NULL, "Join a game", NULL, 0},
+	[mp_main_browser] = {IT_STRING|IT_CALL, NULL, "Server browser...", M_ConnectMenuModChecks, 12},
+	[mp_main_address] = {IT_STRING|IT_KEYHANDLER, NULL, "Specify server address:", M_HandleConnectIP, 22},
+	[mp_main_reconnect] = {IT_GRAYEDOUT, NULL, "Reconnect to Last Server", M_ReconnectLastServer, 61},
+	[mp_main_host_header] = {IT_HEADER, NULL, "Host a game", NULL, 76},
+	[mp_main_host] = {IT_STRING|IT_CALL, NULL, "Internet/LAN...", M_StartServerMenu, 88},
+	[mp_main_splitscreen] = {IT_STRING|IT_CALL, NULL, "Splitscreen...", M_StartSplitServerMenu, 98},
+	[mp_main_players_header] = {IT_HEADER, NULL, "Player setup", NULL, 116},
+	[mp_main_player1] = {IT_STRING|IT_CALL, NULL, "Player 1...", M_SetupMultiPlayer, 128},
+	[mp_main_player2] = {IT_STRING|IT_CALL, NULL, "Player 2... ", M_SetupMultiPlayer2, 138},
 };
 
 static menuitem_t MP_ServerMenu[] =
@@ -1151,6 +1198,34 @@ static menuitem_t OP_MainMenu[] =
 	{IT_SUBMENU | IT_STRING, NULL, "Cache Options...",     &OP_CacheOptionsDef, 120},
 };
 
+#ifdef __ANDROID__
+static void M_EditTouchLayout(INT32 choice)
+{
+	(void)choice;
+	JNI_EditTouchLayout();
+}
+
+static void M_TouchButtonLook_OnChange(void);
+static CV_PossibleValue_t touchbuttonlook_cons_t[] = {{0, "Old"}, {1, "New"}, {0, NULL}};
+static consvar_t cv_touchbuttonlook = CVAR_INIT("touchbuttonlook", "New",
+	CV_SAVE|CV_CALL, touchbuttonlook_cons_t, M_TouchButtonLook_OnChange);
+
+static void M_TouchButtonSize_OnChange(void);
+static CV_PossibleValue_t touchbuttonsize_cons_t[] = {{50, "MIN"}, {150, "MAX"}, {0, NULL}};
+static consvar_t cv_touchbuttonsize = CVAR_INIT("touchbuttonsize", "100",
+	CV_SAVE|CV_CALL, touchbuttonsize_cons_t, M_TouchButtonSize_OnChange);
+
+static void M_TouchButtonLook_OnChange(void)
+{
+	JNI_SetTouchButtonLook(cv_touchbuttonlook.value != 0);
+}
+
+static void M_TouchButtonSize_OnChange(void)
+{
+	JNI_SetTouchButtonSize(cv_touchbuttonsize.value);
+}
+#endif
+
 static menuitem_t OP_P1ControlsMenu[] =
 {
 	{IT_CALL    | IT_STRING, NULL, "Control Configuration...", M_Setup1PControlsMenu,   10},
@@ -1161,6 +1236,13 @@ static menuitem_t OP_P1ControlsMenu[] =
 
 	{IT_STRING  | IT_CVAR, NULL, "Automatic braking", &cv_autobrake,  70},
 	{IT_CALL    | IT_STRING, NULL, "Play Style...", M_Setup1PPlaystyleMenu, 80},
+
+	{IT_STRING  | IT_CVAR, NULL, "Auto Jump", &cv_autojump, 100},
+#ifdef __ANDROID__
+	{IT_CALL    | IT_STRING, NULL, "Touch Layout...", M_EditTouchLayout, 120},
+	{IT_STRING  | IT_CVAR, NULL, "Button Look", &cv_touchbuttonlook, 130},
+	{IT_STRING  | IT_CVAR, NULL, "Touch Button Size", &cv_touchbuttonsize, 140},
+#endif
 };
 
 static menuitem_t OP_P2ControlsMenu[] =
@@ -1173,6 +1255,8 @@ static menuitem_t OP_P2ControlsMenu[] =
 
 	{IT_STRING  | IT_CVAR, NULL, "Automatic braking", &cv_autobrake2,  70},
 	{IT_CALL    | IT_STRING, NULL, "Play Style...", M_Setup2PPlaystyleMenu, 80},
+
+	{IT_STRING  | IT_CVAR, NULL, "Auto Jump", &cv_autojump2, 100},
 };
 
 static menuitem_t OP_ChangeControlsMenu[] =
@@ -1201,7 +1285,7 @@ static menuitem_t OP_ChangeControlsMenu[] =
     M_ChangeControl, GC_SCORES      },
 	{IT_CALL | IT_STRING2, NULL, "Pause / Run Retry", M_ChangeControl, GC_PAUSE      },
 	{IT_CALL | IT_STRING2, NULL, "Screenshot",            M_ChangeControl, GC_SCREENSHOT    },
-	{IT_CALL | IT_STRING2, NULL, "Toggle GIF Recording",  M_ChangeControl, GC_RECORDGIF     },
+	{IT_CALL | IT_STRING2, NULL, "Toggle MP4/GIF Recording",  M_ChangeControl, GC_RECORDGIF     },
 	{IT_CALL | IT_STRING2, NULL, "Open/Close Menu (ESC)", M_ChangeControl, GC_SYSTEMMENU    },
 	{IT_CALL | IT_STRING2, NULL, "Next Viewpoint",        M_ChangeControl, GC_VIEWPOINTNEXT },
 	{IT_CALL | IT_STRING2, NULL, "Prev Viewpoint",        M_ChangeControl, GC_VIEWPOINTPREV },
@@ -1287,7 +1371,9 @@ static menuitem_t OP_MouseOptionsMenu[] =
 	                      NULL, "Mouse X Sensitivity",    &cv_mousesens,        70},
 	{IT_STRING | IT_CVAR | IT_CV_SLIDER,
 	                      NULL, "Mouse Y Sensitivity",    &cv_mouseysens,        80},
+#ifndef __ANDROID__
 	{IT_STRING | IT_CVAR, NULL, "Mouse in Menus", &cv_menumouse, 90},
+#endif
 };
 
 static menuitem_t OP_Mouse2OptionsMenu[] =
@@ -1404,28 +1490,36 @@ static menuitem_t OP_Camera2ExtendedOptionsMenu[] =
 enum
 {
 	op_video_resolution = 1,
+#ifdef __ANDROID__
+	op_video_scaling,
+#else
 #if defined (__unix__) || defined (UNIXCOMMON) || defined (HAVE_SDL)
 	op_video_fullscreen,
 #endif
-#if defined(HAVE_SDL) && !defined(__ANDROID__)
+#ifdef HAVE_SDL
 	op_video_scaling,
 #ifndef __EMSCRIPTEN__
 	op_video_windowsize,
 #endif
 #endif
 	op_video_vsync,
+#endif
 	op_video_renderer,
 };
 
 static menuitem_t OP_VideoOptionsMenu[] =
 {
 	{IT_HEADER, NULL, "Screen", NULL, 0},
-	{IT_STRING | IT_CALL,  NULL, "Set Resolution...",       M_VideoModeMenu,          6},
+	{IT_STRING | IT_CALL,  NULL, "Render Resolution...",       M_VideoModeMenu,          6},
 
+#ifdef __ANDROID__
+	{IT_STRING | IT_CVAR, NULL, "Screen Scaling",              &cv_fullscreenscale, 11},
+	{IT_STRING | IT_CVAR, NULL, "Renderer",                    &cv_renderer,        16},
+#else
 #if defined (__unix__) || defined (UNIXCOMMON) || defined (HAVE_SDL)
 	{IT_STRING|IT_CVAR,      NULL, "Fullscreen (F11)",          &cv_fullscreen,      11},
 #endif
-#if defined(HAVE_SDL) && !defined(__ANDROID__)
+#ifdef HAVE_SDL
 	{IT_STRING | IT_CVAR, NULL, "Screen Scaling",              &cv_fullscreenscale, 16},
 #ifndef __EMSCRIPTEN__
 	{IT_STRING | IT_CVAR, NULL, "Window Size",                 &cv_windowsize, 21},
@@ -1443,6 +1537,7 @@ static menuitem_t OP_VideoOptionsMenu[] =
 	{IT_TRANSTEXT | IT_PAIR, "Renderer", "Software",            &cv_renderer,        SCREEN_OPTION_Y(21)},
 #endif
 #undef SCREEN_OPTION_Y
+#endif
 
 	{IT_HEADER, NULL, "Color Profile", NULL, 35},
 	{IT_STRING | IT_CVAR | IT_CV_SLIDER, NULL, "Brightness", &cv_globalgamma,41},
@@ -1472,28 +1567,29 @@ static menuitem_t OP_VideoOptionsMenu[] =
 	{IT_STRING | IT_CVAR, NULL, "Chat Notifications",           	 &cv_chatnotifications,  151},
 	{IT_STRING | IT_CVAR, NULL, "Spam Protection",           		 &cv_chatspamprotection,  156},
 	{IT_STRING | IT_CVAR, NULL, "Chat background tint",           	 &cv_chatbacktint,  161},
+	{IT_STRING | IT_CVAR, NULL, "Chat Name Color",                  &cv_chatnamecolor, 166},
 
-	{IT_HEADER, NULL, "Level", NULL, 170},
-	{IT_STRING | IT_CVAR, NULL, "Draw Distance",             &cv_drawdist,        176},
-	{IT_STRING | IT_CVAR, NULL, "Weather Draw Dist.",        &cv_drawdist_precip, 181},
-	{IT_STRING | IT_CVAR, NULL, "NiGHTS Hoop Draw Dist.",    &cv_drawdist_nights, 186},
-	{IT_STRING | IT_CVAR, NULL, "Screen Shake",              &cv_screenshake,     191},
+	{IT_HEADER, NULL, "Level", NULL, 175},
+	{IT_STRING | IT_CVAR, NULL, "Draw Distance",             &cv_drawdist,        181},
+	{IT_STRING | IT_CVAR, NULL, "Weather Draw Dist.",        &cv_drawdist_precip, 186},
+	{IT_STRING | IT_CVAR, NULL, "NiGHTS Hoop Draw Dist.",    &cv_drawdist_nights, 191},
+	{IT_STRING | IT_CVAR, NULL, "Screen Shake",              &cv_screenshake,     196},
 
-	{IT_HEADER, NULL, "Diagnostic", NULL, 199},
-	{IT_STRING | IT_CVAR, NULL, "Show FPS",                  &cv_ticrate,         205},
-	{IT_STRING | IT_CVAR, NULL, "Clear Before Redraw",       &cv_homremoval,      210},
-	{IT_STRING | IT_CVAR, NULL, "Show \"FOCUS LOST\"",       &cv_showfocuslost,   215},
-
-	{IT_HEADER, NULL, "Renderer", NULL, 223},
-#ifdef HWRENDER
-	{IT_CALL | IT_STRING, NULL, "OpenGL Options...",         M_OpenGLOptionsMenu, 229},
+	{IT_HEADER, NULL, "Diagnostic", NULL, 204},
+	{IT_STRING | IT_CVAR, NULL, "Show FPS",                  &cv_ticrate,         210},
+	{IT_STRING | IT_CVAR, NULL, "Clear Before Redraw",       &cv_homremoval,      215},
+#ifndef __ANDROID__
+	{IT_STRING | IT_CVAR, NULL, "Show \"FOCUS LOST\"",       &cv_showfocuslost,   220},
 #endif
-	{IT_STRING | IT_CVAR, NULL, "FPS Cap",                   &cv_fpscap,          234},
-	{IT_STRING | IT_CVAR, NULL, "Smooth Frame Pacing",        &cv_smoothframepacing, 239},
-	{IT_STRING | IT_CVAR, NULL, "Adaptive Visual Effects",     &cv_adaptiveeffects, 244},
-	{IT_STRING | IT_CVAR, NULL, "Shadows",                    &cv_shadow,          249},
+
+	{IT_HEADER, NULL, "Renderer", NULL, 228},
+	{IT_CALL | IT_STRING, NULL, "Renderer Options...",      M_RendererOptions, 234},
+	{IT_STRING | IT_CVAR, NULL, "FPS Cap",                   &cv_fpscap,          239},
+	{IT_STRING | IT_CVAR, NULL, "Smooth Frame Pacing",        &cv_smoothframepacing, 244},
+	{IT_STRING | IT_CVAR, NULL, "Adaptive Visual Effects",     &cv_adaptiveeffects, 249},
+	{IT_STRING | IT_CVAR, NULL, "Shadows",                    &cv_shadow,          254},
 #ifdef HWRENDER
-	{IT_STRING | IT_CVAR, NULL, "True-color PNGs",            &cv_gltruecolorpngs, 254},
+	{IT_STRING | IT_CVAR, NULL, "True-color PNGs",            &cv_gltruecolorpngs, 259},
 #endif
 };
 
@@ -1546,10 +1642,7 @@ static menuitem_t OP_ColorOptionsMenu[] =
 #ifdef HWRENDER
 static menuitem_t OP_OpenGLOptionsMenu[] =
 {
-	{IT_HEADER, NULL, "3D Models", NULL, 0},
-	{IT_STRING|IT_CVAR,         NULL, "Models",              &cv_glmodels,             13},
-	{IT_STRING|IT_CVAR,         NULL, "Frame interpolation", &cv_glmodelinterpolation, 23},
-	{IT_STRING|IT_CVAR,         NULL, "Ambient lighting",    &cv_glmodellighting,      33},
+	{IT_STRING | IT_CALL, NULL, "3D Models...", M_ModelOptions, 0},
 
 	{IT_HEADER, NULL, "General", NULL, 43},
 	{IT_STRING|IT_CVAR,         NULL, "Shaders",             &cv_glshaders,            56},
@@ -1584,32 +1677,44 @@ static menuitem_t OP_OpenGLLightingMenu[] =
 
 #endif
 
+#ifdef HAVE_AUDIO_OUTPUT_PICKER
+#define AUDIO_OUTPUT_MENU_OFFSET 10
+#else
+#define AUDIO_OUTPUT_MENU_OFFSET 0
+#endif
+
 static menuitem_t OP_SoundOptionsMenu[] =
 {
 	{IT_HEADER, NULL, "Game Audio", NULL, 0},
-	{IT_STRING | IT_CVAR,  NULL,  "Sound Effects", &cv_gamesounds, 6},
-	{IT_STRING | IT_CVAR | IT_CV_SLIDER, NULL, "Sound Volume", &cv_soundvolume, 11},
-
-	{IT_STRING | IT_CVAR,  NULL,  "Digital Music", &cv_gamedigimusic, 21},
-	{IT_STRING | IT_CVAR | IT_CV_SLIDER, NULL, "Digital Music Volume", &cv_digmusicvolume,  26},
-
-	{IT_STRING | IT_CVAR,  NULL,  "MIDI Music", &cv_gamemidimusic, 36},
-	{IT_STRING | IT_CVAR | IT_CV_SLIDER, NULL, "MIDI Music Volume", &cv_midimusicvolume, 41},
-
-	{IT_STRING | IT_CVAR,  NULL,  "Music Preference", &cv_musicpref, 51},
-
-	{IT_HEADER, NULL, "Miscellaneous", NULL, 61},
-	{IT_STRING | IT_CVAR, NULL, "Closed Captioning", &cv_closedcaptioning, 67},
-	{IT_STRING | IT_CVAR | IT_CV_FLOATSLIDER, NULL, "Caption Scale", &cv_captionscale, 72},
-	{IT_STRING | IT_CVAR, NULL, "Reset Music Upon Dying", &cv_resetmusic, 77},
-	{IT_STRING | IT_CVAR, NULL, "Default 1-Up sound", &cv_1upsound, 82},
-
-	#ifndef __ANDROID__
- {IT_STRING | IT_CVAR, NULL, "Mouse Menu Sound", &cv_menumousesound, 92},
+#ifdef HAVE_AUDIO_OUTPUT_PICKER
+	{IT_STRING | IT_CALL, NULL, "Audio Output Device...", M_OpenAudioOutputs, 6},
 #endif
- {IT_STRING | IT_CVAR, NULL, "Sound Clipping Protection", &cv_soundclipping, 104},
- {IT_STRING | IT_SUBMENU, NULL, "Advanced Settings...", &OP_SoundAdvancedDef, 116},
+	{IT_STRING | IT_CVAR, NULL, "Sound Effects", &cv_gamesounds, 6 + AUDIO_OUTPUT_MENU_OFFSET},
+	{IT_STRING | IT_CVAR | IT_CV_SLIDER, NULL, "Sound Volume", &cv_soundvolume, 11 + AUDIO_OUTPUT_MENU_OFFSET},
+	{IT_STRING | IT_CVAR | IT_CV_SLIDER, NULL, "Chat Sound Volume", &cv_chatnotifyvolume, 16 + AUDIO_OUTPUT_MENU_OFFSET},
+
+	{IT_STRING | IT_CVAR, NULL, "Digital Music", &cv_gamedigimusic, 26 + AUDIO_OUTPUT_MENU_OFFSET},
+	{IT_STRING | IT_CVAR | IT_CV_SLIDER, NULL, "Digital Music Volume", &cv_digmusicvolume, 31 + AUDIO_OUTPUT_MENU_OFFSET},
+
+	{IT_STRING | IT_CVAR, NULL, "MIDI Music", &cv_gamemidimusic, 41 + AUDIO_OUTPUT_MENU_OFFSET},
+	{IT_STRING | IT_CVAR | IT_CV_SLIDER, NULL, "MIDI Music Volume", &cv_midimusicvolume, 46 + AUDIO_OUTPUT_MENU_OFFSET},
+
+	{IT_STRING | IT_CVAR, NULL, "Music Preference", &cv_musicpref, 56 + AUDIO_OUTPUT_MENU_OFFSET},
+
+	{IT_HEADER, NULL, "Miscellaneous", NULL, 66 + AUDIO_OUTPUT_MENU_OFFSET},
+	{IT_STRING | IT_CVAR, NULL, "Closed Captioning", &cv_closedcaptioning, 72 + AUDIO_OUTPUT_MENU_OFFSET},
+	{IT_STRING | IT_CVAR | IT_CV_FLOATSLIDER, NULL, "Caption Scale", &cv_captionscale, 77 + AUDIO_OUTPUT_MENU_OFFSET},
+	{IT_STRING | IT_CVAR, NULL, "Reset Music Upon Dying", &cv_resetmusic, 82 + AUDIO_OUTPUT_MENU_OFFSET},
+	{IT_STRING | IT_CVAR, NULL, "Default 1-Up sound", &cv_1upsound, 87 + AUDIO_OUTPUT_MENU_OFFSET},
+
+#ifndef __ANDROID__
+	{IT_STRING | IT_CVAR, NULL, "Mouse Menu Sound", &cv_menumousesound, 97 + AUDIO_OUTPUT_MENU_OFFSET},
+#endif
+	{IT_STRING | IT_CVAR, NULL, "Sound Clipping Protection", &cv_soundclipping, 109 + AUDIO_OUTPUT_MENU_OFFSET},
+	{IT_STRING | IT_SUBMENU, NULL, "Advanced Settings...", &OP_SoundAdvancedDef, 121 + AUDIO_OUTPUT_MENU_OFFSET},
 };
+
+#undef AUDIO_OUTPUT_MENU_OFFSET
 
 #ifdef HAVE_OPENMPT
 #define OPENMPT_MENUOFFSET 32
@@ -1617,10 +1722,10 @@ static menuitem_t OP_SoundOptionsMenu[] =
 #define OPENMPT_MENUOFFSET 0
 #endif
 
-#ifdef HAVE_MIXERX
-#define MIXERX_MENUOFFSET 81
+#ifdef HAVE_SDL3_MIDI
+#define MIDI_MENUOFFSET 81
 #else
-#define MIXERX_MENUOFFSET 0
+#define MIDI_MENUOFFSET 0
 #endif
 
 static menuitem_t OP_SoundAdvancedMenu[] =
@@ -1630,21 +1735,22 @@ static menuitem_t OP_SoundAdvancedMenu[] =
 	{IT_STRING | IT_CVAR, NULL, "Instrument Filter", &cv_modfilter, 12},
 #endif
 
-#ifdef HAVE_MIXERX
+#ifdef HAVE_SDL3_MIDI
 	{IT_HEADER, NULL, "MIDI Settings", NULL, OPENMPT_MENUOFFSET},
 	{IT_STRING | IT_CVAR, NULL, "MIDI Player", &cv_midiplayer, OPENMPT_MENUOFFSET+12},
 	{IT_STRING | IT_CVAR | IT_CV_STRING, NULL, "FluidSynth Sound Font File", &cv_midisoundfontpath, OPENMPT_MENUOFFSET+24},
 	{IT_STRING | IT_CVAR | IT_CV_STRING, NULL, "TiMidity++ Config Folder", &cv_miditimiditypath, OPENMPT_MENUOFFSET+51},
 #endif
 
-	{IT_HEADER, NULL, "Miscellaneous", NULL, OPENMPT_MENUOFFSET+MIXERX_MENUOFFSET},
-	{IT_STRING | IT_CVAR, NULL, "Play Sound Effects if Unfocused", &cv_playsoundsifunfocused, OPENMPT_MENUOFFSET+MIXERX_MENUOFFSET+12},
-	{IT_STRING | IT_CVAR, NULL, "Play Music if Unfocused", &cv_playmusicifunfocused, OPENMPT_MENUOFFSET+MIXERX_MENUOFFSET+22},
-	{IT_STRING | IT_CVAR, NULL, "Let Levels Force Reset Music", &cv_resetmusicbyheader, OPENMPT_MENUOFFSET+MIXERX_MENUOFFSET+32},
+	{IT_HEADER, NULL, "Miscellaneous", NULL, OPENMPT_MENUOFFSET+MIDI_MENUOFFSET},
+	{IT_STRING | IT_CVAR, NULL, "Play Sound Effects if Unfocused", &cv_playsoundsifunfocused, OPENMPT_MENUOFFSET+MIDI_MENUOFFSET+12},
+	{IT_STRING | IT_CVAR, NULL, "Play Music if Unfocused", &cv_playmusicifunfocused, OPENMPT_MENUOFFSET+MIDI_MENUOFFSET+22},
+	{IT_STRING | IT_CVAR, NULL, "Let Levels Force Reset Music", &cv_resetmusicbyheader, OPENMPT_MENUOFFSET+MIDI_MENUOFFSET+32},
+	{IT_STRING | IT_CALL, NULL, "Restart Audio", M_RestartAudio, OPENMPT_MENUOFFSET+MIDI_MENUOFFSET+44},
 };
 
 #undef OPENMPT_MENUOFFSET
-#undef MIXERX_MENUOFFSET
+#undef MIDI_MENUOFFSET
 
 enum
 {
@@ -2317,8 +2423,17 @@ menu_t OP_PlaystyleDef = {
 
 static void M_UpdateItemOn(void)
 {
-	I_SetTextInputMode((currentMenu->menuitems[itemOn].status & IT_CVARTYPE) == IT_CV_STRING ||
-		(currentMenu->menuitems[itemOn].status & IT_TYPE) == IT_KEYHANDLER);
+	const UINT16 status = currentMenu->menuitems[itemOn].status;
+#ifdef __ANDROID__
+	// Menu key handlers are also used by screens that only navigate.
+	const boolean textHandler = (status & IT_TYPE) == IT_KEYHANDLER
+		&& (currentMenu == &MISC_AddonsDef || currentMenu == &MP_ConnectDef
+			|| (currentMenu == &MP_MainDef && itemOn == mp_main_address)
+			|| (currentMenu == &MP_PlayerSetupDef && itemOn == 0));
+#else
+	const boolean textHandler = (status & IT_TYPE) == IT_KEYHANDLER && currentMenu != &OP_VideoModeDef;
+#endif
+	I_SetTextInputMode((status & IT_CVARTYPE) == IT_CV_STRING || textHandler);
 }
 
 static void M_VideoOptions(INT32 choice)
@@ -2330,11 +2445,17 @@ static void M_VideoOptions(INT32 choice)
 	OP_VideoOptionsMenu[op_video_renderer].text = "Software";
 
 #ifdef HWRENDER
+#ifndef HAVE_NATIVE_VULKAN
 	if (vid.glstate != VID_GL_LIBRARY_ERROR)
+#endif
 	{
 		OP_VideoOptionsMenu[op_video_renderer].status = (IT_STRING | IT_CVAR);
 		OP_VideoOptionsMenu[op_video_renderer].patch = NULL;
+#ifdef __ANDROID__
+		OP_VideoOptionsMenu[op_video_renderer].text = "Renderer";
+#else
 		OP_VideoOptionsMenu[op_video_renderer].text = "Renderer (F10)";
+#endif
 	}
 #endif
 
@@ -2380,6 +2501,14 @@ menu_t OP_ColorOptionsDef =
 menu_t OP_SoundOptionsDef = DEFAULTSCROLLMENUSTYLE(
 	MTREE2(MN_OP_MAIN, MN_OP_SOUND),
 	"M_SOUND", OP_SoundOptionsMenu, &OP_MainDef, 30, 30);
+#ifdef HAVE_AUDIO_OUTPUT_PICKER
+static menu_t OP_AudioOutputsDef =
+{
+	MTREE2(MN_OP_MAIN, MN_OP_SOUND), NULL, 0, &OP_SoundOptionsDef, NULL,
+	M_DrawAudioOutputs, 30, 38, 0, M_FreeAudioOutputs
+};
+static audio_output_t *menu_audio_outputs;
+#endif
 menu_t OP_SoundAdvancedDef = DEFAULTMENUSTYLE(
 	MTREE2(MN_OP_MAIN, MN_OP_SOUND),
 	"M_SOUND", OP_SoundAdvancedMenu, &OP_SoundOptionsDef, 30, 30);
@@ -2402,12 +2531,66 @@ menu_t OP_MonitorToggleDef =
 };
 
 #ifdef HWRENDER
-static void M_OpenGLOptionsMenu(void)
+#ifdef HAVE_NATIVE_VULKAN
+enum
+{
+	op_vulkan_models,
+	op_vulkan_general_header,
+	op_vulkan_shaders,
+	op_vulkan_palette,
+	op_vulkan_shearing,
+	op_vulkan_fov,
+	op_vulkan_contrast,
+	op_vulkan_visuportals,
+	op_vulkan_misc_header,
+	op_vulkan_depth,
+	op_vulkan_texture_filter,
+	op_vulkan_sprite_filter,
+	op_vulkan_anisotropic,
+};
+
+static menuitem_t OP_VulkanOptionsMenu[] =
+{
+	[op_vulkan_models] = {IT_STRING | IT_CALL, NULL, "3D Models...", M_ModelOptions, 0},
+
+	[op_vulkan_general_header] = {IT_HEADER, NULL, "General", NULL, 43},
+	[op_vulkan_shaders] = {IT_STRING | IT_CVAR, NULL, "Shaders", &cv_glshaders, 56},
+	[op_vulkan_palette] = {IT_STRING | IT_CVAR, NULL, "Palette rendering", &cv_glpaletterendering, 66},
+	[op_vulkan_shearing] = {IT_STRING | IT_CVAR, NULL, "Lack of perspective", &cv_glshearing, 76},
+	[op_vulkan_fov] = {IT_STRING | IT_CVAR, NULL, "Field of view", &cv_fov, 86},
+	[op_vulkan_contrast] = {IT_STRING | IT_CVAR, NULL, "Fake contrast", &cv_glfakecontrast, 96},
+	[op_vulkan_visuportals] = {IT_STRING | IT_CVAR, NULL, "Visuportals", &cv_glvisuportals, 106},
+
+	[op_vulkan_misc_header] = {IT_HEADER, NULL, "Miscellaneous", NULL, 116},
+	[op_vulkan_depth] = {IT_STRING | IT_CVAR, NULL, "Bit depth", &cv_scr_depth, 129},
+	[op_vulkan_texture_filter] = {IT_STRING | IT_CVAR, NULL, "Texture smoothness", &cv_glfiltermode, 139},
+	[op_vulkan_sprite_filter] = {IT_STRING | IT_CVAR, NULL, "Sprite smoothness", &cv_glspritefiltermode, 149},
+	[op_vulkan_anisotropic] = {IT_STRING | IT_CVAR, NULL, "Anisotropic", &cv_vkanisotropic, 159},
+};
+
+static menu_t OP_VulkanOptionsDef = DEFAULTMENUSTYLE(
+	MTREE3(MN_OP_MAIN, MN_OP_VIDEO, MN_OP_VULKAN),
+	NULL, OP_VulkanOptionsMenu, &OP_VideoOptionsDef, 30, 3);
+#endif
+
+static void M_HardwareRendererOptions(void)
 {
 	if (rendermode == render_opengl)
 		M_SetupNextMenu(&OP_OpenGLOptionsDef);
+#ifdef HAVE_NATIVE_VULKAN
+	else if (rendermode == render_vulkan)
+	{
+		OP_VulkanOptionsMenu[op_vulkan_anisotropic].status = VK_MaxAnisotropy() > 1.0f
+			? (IT_STRING | IT_CVAR) : IT_GRAYEDOUT;
+		OP_VulkanOptionsMenu[op_vulkan_visuportals].status = VK_HasVisuportals() ? IT_STRING | IT_CVAR : IT_GRAYEDOUT;
+		M_SetupNextMenu(&OP_VulkanOptionsDef);
+	}
+	else
+		M_StartMessage(M_GetText("Switch to OpenGL or Vulkan to open\nthese options.\n\n(Press a key)\n"), NULL, MM_NOTHING);
+#else
 	else
 		M_StartMessage(M_GetText("You must be in OpenGL mode\nto access this menu.\n\n(Press a key)\n"), NULL, MM_NOTHING);
+#endif
 }
 
 menu_t OP_OpenGLOptionsDef = DEFAULTMENUSTYLE(
@@ -2419,6 +2602,149 @@ menu_t OP_OpenGLLightingDef = DEFAULTMENUSTYLE(
 	"M_VIDEO", OP_OpenGLLightingMenu, &OP_OpenGLOptionsDef, 60, 40);
 #endif // ALAM_LIGHTING
 #endif // HWRENDER
+
+static menuitem_t OP_SoftwareOptionsMenu[] =
+{
+	{IT_HEADER, NULL, "Software", NULL, 0},
+	{IT_STRING | IT_CVAR, NULL, "Software Look", &cv_swlook, 12},
+#ifdef HWRENDER
+	{IT_STRING | IT_CALL, NULL, "3D Models...", M_ModelOptions, 22},
+#endif
+	{IT_STRING | IT_CVAR, NULL, "Lack of Perspective", &cv_swshearing, 32},
+	{IT_STRING | IT_CVAR, NULL, "Water Distortion", &cv_swwatereffects, 42},
+	{IT_STRING | IT_CVAR, NULL, "Distance Shading", &cv_swmaplighting, 52},
+	{IT_STRING | IT_CVAR, NULL, "Texture Smoothness", &cv_swtexturefilter, 72},
+	{IT_STRING | IT_CVAR, NULL, "Sprite Smoothness", &cv_swspritefilter, 82},
+	{IT_STRING | IT_CVAR, NULL, "Floor Anisotropic", &cv_swanisotropic, 92},
+	{IT_STRING | IT_CVAR, NULL, "Antialiasing", &cv_swantialiasing, 102},
+	{IT_STRING | IT_CVAR, NULL, "Smooth Fades", &cv_swsmoothfades, 112},
+};
+
+static menu_t OP_SoftwareOptionsDef = DEFAULTMENUSTYLE(
+	MTREE3(MN_OP_MAIN, MN_OP_VIDEO, MN_OP_SOFTWARE),
+	NULL, OP_SoftwareOptionsMenu, &OP_VideoOptionsDef, 30, 30);
+
+#ifdef HWRENDER
+#ifdef HAVE_SDL
+static boolean model_dialog_open;
+static char *pending_model_import;
+
+static void M_ImportModelPack(const char *path, boolean menu)
+{
+	const char *error;
+	size_t missing;
+	const size_t installed = HWR_ImportModelPack(path, &missing, &error);
+	char result[192];
+	if (installed && missing)
+		snprintf(result, sizeof result, "%u model mappings installed.\n%u missing model files skipped.",
+			(unsigned)installed, (unsigned)missing);
+	else if (installed)
+		snprintf(result, sizeof result, "%u model mappings installed.", (unsigned)installed);
+	else
+		strlcpy(result, error, sizeof result);
+	CONS_Printf("%s\n", result);
+	if (menu)
+		M_StartMessage(va("%s\n\n(Press a key)", result), NULL, MM_NOTHING);
+}
+
+static void Command_ImportModels_f(void)
+{
+	if (COM_Argc() != 2)
+	{
+		CONS_Printf("modelimport \"path to a model folder, ZIP, PK3, or 7z\"\n");
+		return;
+	}
+	M_ImportModelPack(COM_Argv(1), false);
+}
+
+static void SDLCALL M_CompleteModelDialog(void *userdata)
+{
+	pending_model_import = userdata;
+	if (!pending_model_import)
+		model_dialog_open = false;
+}
+
+static void M_FinishModelDialog(void)
+{
+	char *path = pending_model_import;
+	if (!path)
+		return;
+	pending_model_import = NULL;
+	model_dialog_open = false;
+	if (*path)
+		M_ImportModelPack(path, true);
+	else
+		M_StartMessage("Could not open the file picker.\n\n(Press a key)", NULL, MM_NOTHING);
+	SDL_free(path);
+}
+
+static void SDLCALL M_ModelDialogSelected(void *userdata, const char *const *files, int filter)
+{
+	(void)userdata;
+	(void)filter;
+	char *path = !files ? SDL_strdup("") : files[0] ? SDL_strdup(files[0]) : NULL;
+	if (!SDL_RunOnMainThread(M_CompleteModelDialog, path, false))
+		SDL_free(path);
+}
+
+static void M_ImportModelFolder(INT32 choice)
+{
+	(void)choice;
+	if (model_dialog_open)
+		return;
+	model_dialog_open = true;
+	SDL_ShowOpenFolderDialog(M_ModelDialogSelected, NULL, window, NULL, false);
+}
+
+static void M_ImportModelArchive(INT32 choice)
+{
+	static const SDL_DialogFileFilter filters[] = {{"Model packs", "zip;pk3;7z"}};
+	(void)choice;
+	if (model_dialog_open)
+		return;
+	model_dialog_open = true;
+	SDL_ShowOpenFileDialog(M_ModelDialogSelected, NULL, window, filters, 1, NULL, false);
+}
+#endif
+
+static menuitem_t OP_ModelsMenu[] =
+{
+	{IT_HEADER, NULL, "3D Models", NULL, 0},
+	{IT_STRING | IT_CVAR, NULL, "Models", &cv_glmodels, 13},
+	{IT_STRING | IT_CVAR, NULL, "Frame Interpolation", &cv_glmodelinterpolation, 23},
+	{IT_STRING | IT_CVAR, NULL, "Ambient Lighting", &cv_glmodellighting, 33},
+#ifdef HAVE_SDL
+	{IT_HEADER, NULL, "Install Model Pack", NULL, 47},
+	{IT_STRING | IT_CALL, NULL, "From Folder...", M_ImportModelFolder, 60},
+	{IT_STRING | IT_CALL, NULL, "From Archive...", M_ImportModelArchive, 70},
+#endif
+};
+
+static menu_t OP_ModelsDef = DEFAULTMENUSTYLE(
+	MTREE4(MN_OP_MAIN, MN_OP_VIDEO, MN_OP_SOFTWARE, MN_OP_MODELS),
+	NULL, OP_ModelsMenu, &OP_SoftwareOptionsDef, 30, 35);
+
+static void M_ModelOptions(INT32 choice)
+{
+	(void)choice;
+	OP_ModelsDef.prevMenu = currentMenu;
+	OP_ModelsMenu[1].itemaction = rendermode == render_soft ? &cv_swmodels : &cv_glmodels;
+	OP_ModelsMenu[3].status = rendermode == render_soft ? IT_GRAYEDOUT : IT_STRING | IT_CVAR;
+	M_SetupNextMenu(&OP_ModelsDef);
+}
+#endif
+
+static void M_RendererOptions(void)
+{
+#ifdef HWRENDER
+	if (rendermode != render_soft)
+	{
+		M_HardwareRendererOptions();
+		return;
+	}
+#endif
+	M_SetupNextMenu(&OP_SoftwareOptionsDef);
+}
 
 menu_t OP_DataOptionsDef = DEFAULTMENUSTYLE(
 	MTREE2(MN_OP_MAIN, MN_OP_DATA),
@@ -3326,9 +3652,8 @@ static void M_GoBack(INT32 choice)
 
 	if (currentMenu->prevMenu)
 	{
-		//If we entered the game search menu, but didn't enter a game,
-		//make sure the game doesn't still think we're in a netgame.
-		if (!Playing() && netgame && multiplayer)
+		// The server browser's quit routine closes its socket and resets the flags.
+		if (currentMenu != &MP_ConnectDef && !Playing() && netgame && multiplayer)
 		{
 			netgame = multiplayer = false;
 		}
@@ -3357,7 +3682,8 @@ static void M_GoBack(INT32 choice)
 
 static boolean M_VolumeCvar(const consvar_t *cv)
 {
- return cv == &cv_soundvolume || cv == &cv_digmusicvolume || cv == &cv_midimusicvolume;
+	return cv == &cv_soundvolume || cv == &cv_chatnotifyvolume
+		|| cv == &cv_digmusicvolume || cv == &cv_midimusicvolume;
 }
 
 static void M_PreviewVolume(const consvar_t *cv)
@@ -3367,6 +3693,11 @@ static void M_PreviewVolume(const consvar_t *cv)
 		S_SetSfxVolume(cv->value);
 		S_StopSoundByNum(sfx_menu1);
 		S_StartSound(NULL, sfx_menu1);
+	}
+	else if (cv == &cv_chatnotifyvolume)
+	{
+		S_StopSoundByNum(sfx_radio);
+		S_StartChatNotification();
 	}
 	else if (cv == &cv_digmusicvolume)
 		S_SetDigMusicVolume(cv->value);
@@ -3430,7 +3761,9 @@ static void M_ChangeCvar(INT32 choice)
 	}
 #endif
 
-	if (cv->flags & CV_FLOAT)
+	if (M_VolumeCvar(cv))
+		CV_SetValue(cv, oldvalue + choice);
+	else if (cv->flags & CV_FLOAT)
 	{
 		if (((currentMenu->menuitems[itemOn].status & IT_CVARTYPE) == IT_CV_SLIDER)
 			||((currentMenu->menuitems[itemOn].status & IT_CVARTYPE) == IT_CV_INVISSLIDER)
@@ -3504,13 +3837,25 @@ static void M_ResetCvars(void)
 
 
 
+boolean M_CharacterDragActive(void)
+{
+	return menuactive && currentMenu == &SP_PlayerDef && char_presskey != 0;
+}
+
+void M_CancelMenuMouseDrag(void)
+{
+ menumouse_scrollheld = menumouse_dragging = menumouse_bardragging = false;
+ char_presskey = 0;
+ char_dragging = false;
+}
+
 static void M_ResetMenuMouse(void)
 {
  menumouse_count = 0;
  menumouse_menu = menumouse_scrollmenu = NULL;
  menumouse_scrollrange = 0;
  menumouse_scrollmoved = false;
- menumouse_scrollheld = menumouse_dragging = menumouse_bardragging = false;
+ M_CancelMenuMouseDrag();
  menumouse_scrollbar.value = NULL;
 }
 
@@ -3518,6 +3863,10 @@ static const char *M_CVarDisplayString(const consvar_t *cv);
 
 static void M_MenuMouse_OnChange(void)
 {
+#ifdef __ANDROID__
+ if (!cv_menumouse.value)
+  CV_StealthSetValue(&cv_menumouse, 1);
+#endif
  M_ResetMenuMouse();
  I_UpdateMouseGrab();
 }
@@ -3525,11 +3874,7 @@ static void M_MenuMouse_OnChange(void)
 static void M_SetMenuMouseNavigation(boolean pointer)
 {
  if (!pointer)
- {
-  menumouse_dragging=false;
-  menumouse_bardragging=false;
-  menumouse_scrollheld=false;
- }
+  M_CancelMenuMouseDrag();
  if (menumouse_navigation == pointer) return;
  menumouse_navigation=pointer;
  I_UpdateMouseGrab();
@@ -3699,7 +4044,11 @@ static void M_MenuMouseItem(INT32 item, INT32 x, INT32 y, INT32 h, boolean cente
 static void M_MenuMouseButton(INT32 item, INT32 key, INT32 x, INT32 y, INT32 width, const char *label)
 {
  if (!cv_menumouse.value) return;
- if (M_MenuMouseVisible() || (gamestate == GS_WAITINGPLAYERS && currentMenu == &MessageDef))
+ if (M_MenuMouseVisible() || (gamestate == GS_WAITINGPLAYERS && currentMenu == &MessageDef)
+#ifdef __ANDROID__
+     || currentMenu == &MessageDef
+#endif
+ )
  {
   V_DrawFill(x,y,width,12,159);
   V_DrawCenteredString(x+width/2+(!label[1] && label[0] >= '\x1A' && label[0] <= '\x1D' ? 2 : 0),y+2,V_YELLOWMAP,label);
@@ -3734,7 +4083,7 @@ static void M_DrawMenuScrollbar(INT32 x, INT32 y, INT32 width, INT32 height,
 }
 
 static INT32 M_MenuScrollPosition(INT32 computed, INT32 range, INT32 visible,
-	INT32 x, INT32 y, INT32 height, INT32 wheelstep)
+	INT32 x, INT32 y, INT32 height, INT32 wheelstep, boolean alwaysVisible)
 {
 	menumouse_scrollrange = range;
 	menumouse_scrollstep = wheelstep;
@@ -3746,7 +4095,7 @@ static INT32 M_MenuScrollPosition(INT32 computed, INT32 range, INT32 visible,
 	}
 
 	menumouse_scrolly = max(0, min(range, menumouse_scrolly));
-	M_DrawMenuScrollbar(x, y, 5, height, range, visible, &menumouse_scrolly, false);
+	M_DrawMenuScrollbar(x, y, 5, height, range, visible, &menumouse_scrolly, alwaysVisible);
 	return menumouse_scrolly;
 }
 
@@ -3852,7 +4201,7 @@ static INT32 M_SliderPosition(const consvar_t *cv, INT32 value, INT32 low, INT32
 static void M_MenuMouseSlider(const menumouse_hit_t *hit)
 {
  consvar_t *cv=hit->slider;
- const INT32 travel=hit->slider_travel;
+ INT32 travel=hit->slider_travel;
  INT32 last=0, value, position;
  INT64 low, high;
  INT32 defaultvalue;
@@ -3862,7 +4211,16 @@ static void M_MenuMouseSlider(const menumouse_hit_t *hit)
  while (cv->PossibleValue[last+1].strvalue) last++;
  low=cv->PossibleValue[0].value; high=cv->PossibleValue[last].value;
  if (high <= low) return;
- position=max(0,min(travel,menumouse_x-hit->slider_origin));
+ if (M_VolumeCvar(cv))
+ {
+  // Keep the mouse and touch precision when the menu is scaled up.
+  const INT32 scale = max(1, vid.dup);
+  const INT32 margin = (vid.width - BASEVIDWIDTH * scale) / 2;
+  travel *= scale;
+  position = menumouse_rawx - margin - hit->slider_origin * scale;
+ }
+ else position = menumouse_x - hit->slider_origin;
+ position = max(0, min(travel, position));
  defaultvalue = M_SliderDefault(cv);
  if (position == M_SliderPosition(cv, defaultvalue, (INT32)low, (INT32)high, travel))
   value = defaultvalue;
@@ -3937,6 +4295,75 @@ boolean M_ConnectionMouseAbort(const event_t *ev)
 
 
 
+static void M_SelectCharacter(INT16 character)
+{
+	S_StartSound(NULL, sfx_s3kb7);
+	char_on = character;
+	Z_Free(char_notes);
+	char_notes = V_WordWrap(0, 21*8, V_ALLOWLOWERCASE, description[char_on].notes);
+}
+
+static void M_UpdateCharacterDragTarget(void)
+{
+	const INT32 scale = max(1, vid.dup);
+	const INT32 y = max(-vid.height, min(2 * vid.height, menumouse_rawy));
+
+	if (!char_dragging)
+	{
+		if (abs(char_pressy - y) < CHAR_DRAG_SLOP * scale
+			&& abs(char_pressx - menumouse_rawx) < CHAR_DRAG_SLOP * scale)
+			return;
+		char_dragging = true;
+		char_dragtarget = char_scroll;
+		char_draglast = char_pressy;
+	}
+
+	// Use framebuffer coordinates even when the pointer is outside the menu area.
+	// Keep fractions of a menu pixel so high resolutions don't exaggerate the steps.
+	if (description[char_on].next != char_on)
+		char_dragtarget += (fixed_t)(((INT64)char_draglast - y) * 2 * FRACUNIT / scale);
+	char_draglast = y;
+}
+
+static void M_AnimateCharacterDrag(void)
+{
+	const fixed_t spacing = CHAR_PORTRAIT_SPACING * FRACUNIT;
+	const fixed_t elapsed = max(0, min(2 * FRACUNIT, renderdeltatics));
+	const INT32 scale = max(1, vid.dup);
+
+	if (char_presskey && description[char_on].next != char_on
+		&& abs(char_draglast - char_pressy) >= CHAR_DRAG_SLOP * scale)
+	{
+		const INT32 edge = CHAR_DRAG_EDGE * scale;
+		const INT32 y = max(0, min(vid.height - 1, menumouse_rawy));
+		const INT32 pressure = max(0, edge - y) - max(0, y - (vid.height - 1 - edge));
+		const fixed_t speed = pressure * CHAR_DRAG_EDGE_SPEED * FRACUNIT / edge;
+		char_dragtarget += FixedMul(speed, elapsed);
+	}
+
+	// Ease toward the latest pointer position at the render rate.
+	const fixed_t delta = char_dragtarget - char_scroll;
+	if (abs(delta) <= FRACUNIT / 16)
+		char_scroll = char_dragtarget;
+	else
+		char_scroll += FixedMul(delta, FixedDiv(elapsed, elapsed + FRACUNIT / 2));
+
+	INT16 character = char_on;
+	while (abs(char_scroll) > spacing / 2)
+	{
+		const boolean forward = char_scroll > 0;
+		const fixed_t step = forward ? spacing : -spacing;
+		character = forward ? description[character].next : description[character].prev;
+		char_scroll -= step;
+		char_dragtarget -= step;
+	}
+	if (character != char_on)
+		M_SelectCharacter(character);
+
+	if (!char_presskey && !char_scroll && !char_dragtarget)
+		char_dragging = false;
+}
+
 static boolean M_MenuMouseInput(event_t *ev, INT32 *key)
 {
  menumouse_hit_t *hit;
@@ -3945,6 +4372,11 @@ static boolean M_MenuMouseInput(event_t *ev, INT32 *key)
  if (ev->type == ev_mouseabsolute)
  {
   const boolean moved = M_UpdateMenuPointer(ev);
+  if (char_presskey)
+  {
+   M_UpdateCharacterDragTarget();
+   return true;
+  }
   if (M_MenuScrollPointer(ev)) return true;
   if (menumouse_dragging)
   {
@@ -3960,6 +4392,23 @@ static boolean M_MenuMouseInput(event_t *ev, INT32 *key)
  }
  if (ev->type == ev_keyup && ev->key == KEY_MOUSE1)
  {
+  if (char_presskey)
+  {
+   const INT32 click = char_presskey;
+   M_UpdateCharacterDragTarget();
+   char_presskey = 0;
+   keydown = 0;
+   if (char_dragging)
+   {
+    const fixed_t spacing = CHAR_PORTRAIT_SPACING * FRACUNIT;
+    // Settle on the closest portrait while preserving the on-screen position.
+    const fixed_t half = char_dragtarget < 0 ? -spacing / 2 : spacing / 2;
+    char_dragtarget = ((char_dragtarget + half) / spacing) * spacing;
+   }
+   else
+    M_HandleChoosePlayerMenu(click);
+   return true;
+  }
   M_MenuScrollPointer(ev);
   if (menumouse_dragging) M_MenuMouseSlider(&menumouse_drag);
   menumouse_dragging=false;
@@ -3973,6 +4422,8 @@ static boolean M_MenuMouseInput(event_t *ev, INT32 *key)
   case KEY_MOUSEWHEELUP:
   case KEY_MOUSEWHEELDOWN:
    keydown=0;
+   char_presskey=0;
+   char_dragging=false;
    M_SetMenuMouseNavigation(true);
    if (currentMenu == &MP_ConnectDef)
    {
@@ -4013,6 +4464,15 @@ static boolean M_MenuMouseInput(event_t *ev, INT32 *key)
     }
     if (currentMenu == &MessageDef && currentMenu->menuitems[0].alphaKey == MM_NOTHING)
     { *key=KEY_ENTER; return false; }
+    return true;
+   }
+   if (currentMenu == &SP_PlayerDef
+       && (hit->key == KEY_ENTER || hit->key == KEY_UPARROW || hit->key == KEY_DOWNARROW))
+   {
+    char_presskey=hit->key;
+    char_pressx=menumouse_rawx;
+    char_pressy=menumouse_rawy;
+    char_dragging=false;
     return true;
    }
    M_MenuMouseSelect(hit,true);
@@ -4096,11 +4556,16 @@ boolean M_Responder(event_t *ev)
 	|| gamestate == GS_CREDITS || gamestate == GS_EVALUATION || gamestate == GS_GAMEEND)
 		return false;
 
-	if (gamestate == GS_TITLESCREEN && finalecount < (cv_tutorialprompt.value ? TICRATE : 0))
+	if (gamestate == GS_TITLESCREEN && finalecount < (cv_tutorialprompt.value ? TICRATE : 0)
+		&& !(menuactive && currentMenu == &MessageDef))
 		return false;
 
 	if (CON_Ready() && gamestate != GS_WAITINGPLAYERS)
+	{
+		if (M_CharacterDragActive())
+			M_CancelMenuMouseDrag();
 		return false;
+	}
 
 	if ((ev->type == ev_keydown && ev->key < KEY_MOUSE1) || ev->type == ev_joystick || ev->type == ev_joystick2)
 		M_SetMenuMouseNavigation(false);
@@ -4244,7 +4709,7 @@ boolean M_Responder(event_t *ev)
 
 	if (ch == -1)
 		return false;
-	else if (pointerkey < 0 && ev->type != ev_text && (ch == gamecontrol[GC_SYSTEMMENU][0] || ch == gamecontrol[GC_SYSTEMMENU][1]))
+	else if (pointerkey < 0 && ev->type != ev_text && (G_KeyTriggersControl(ch, GC_SYSTEMMENU)))
 		ch = KEY_ESCAPE;
 
 	// F-Keys
@@ -4300,11 +4765,13 @@ boolean M_Responder(event_t *ev)
 				CV_AddValue(&cv_renderer, 1);
 				return true;
 
+#ifndef __ANDROID__
 			case KEY_F11: // Fullscreen toggle, also processed inside menus
 				CV_SetValue(&cv_fullscreen, !cv_fullscreen.value);
 				return true;
+#endif
 
-			// Spymode on F12 handled in game logic
+			// Viewpoint switching is handled by the game responder.
 
 			case KEY_ESCAPE: // Pop up menu
 				if (chat_on)
@@ -4512,9 +4979,11 @@ boolean M_Responder(event_t *ev)
 			CV_AddValue(&cv_renderer, 1);
 			return true;
 
+#ifndef __ANDROID__
 		case KEY_F11: // Fullscreen toggle, also processed outside menus
 			CV_SetValue(&cv_fullscreen, !cv_fullscreen.value);
 			return true;
+#endif
 
 		default:
 			CON_Responder(ev);
@@ -4596,6 +5065,7 @@ void M_Drawer(void)
 		}
 	}
 
+#ifndef __ANDROID__
 	// focus lost notification goes on top of everything, even the former everything
 	if (window_notinfocus && cv_showfocuslost.value)
 	{
@@ -4605,6 +5075,7 @@ void M_Drawer(void)
 		else
 			V_DrawCenteredString(BASEVIDWIDTH/2, (BASEVIDHEIGHT/2) - (4), V_YELLOWMAP, "Focus Lost");
 	}
+#endif
 }
 
 //
@@ -4627,6 +5098,10 @@ void M_StartControlPanel(void)
 	}
 
 	menuactive = true;
+#ifdef __ANDROID__
+	JNI_SetTouchVisible(true);
+	JNI_SetTouchLayout("MenuNavigation");
+#endif
 	M_ResetMenuMouse();
 
 	if (!Playing())
@@ -4766,6 +5241,11 @@ void M_ClearMenus(boolean callexitmenufunc)
 	if (currentMenu == &MessageDef) // Oh sod off!
 		currentMenu = &MainDef; // Not like it matters
 	menuactive = false;
+#ifdef __ANDROID__
+	JNI_SetTouchVisible(true);
+	JNI_SetTouchLayout(gamestate == GS_LEVEL || gamestate == GS_WAITINGPLAYERS
+		? "Gameplay" : gamestate == GS_TITLESCREEN ? "MenuNavigation" : "FakeNothing");
+#endif
 	hidetitlemap = false;
 	M_ResetMenuMouse();
 
@@ -4864,9 +5344,16 @@ boolean M_MenuMouseVisible(void)
  return M_MenuMouseActive() && menumouse_navigation;
 }
 
+boolean M_ControlBindingActive(void)
+{
+	return menuactive && currentMenu == &MessageDef
+		&& currentMenu->prevMenu == &OP_ChangeControlsDef
+		&& currentMenu->menuitems[0].alphaKey == MM_EVENTHANDLER;
+}
+
 boolean M_MouseNeeded(void)
 {
- return M_MenuMouseActive() || (currentMenu == &MessageDef && currentMenu->prevMenu == &OP_ChangeControlsDef);
+	return M_MenuMouseActive() || M_ControlBindingActive();
 }
 
 //
@@ -4874,6 +5361,9 @@ boolean M_MouseNeeded(void)
 //
 void M_Ticker(void)
 {
+#if defined(HWRENDER) && defined(HAVE_SDL)
+	M_FinishModelDialog();
+#endif
 	// reset input trigger
 	noFurtherInput = false;
 	M_UpdateCompanionAdmin();
@@ -4942,8 +5432,16 @@ void M_Init(void)
 	COM_AddCommand("serverfavorite", Command_ServerFavorite_f, COM_LOCAL);
 	COM_AddCommand("serverbrowserstatus", Command_ServerBrowserStatus_f, COM_LOCAL);
 	COM_AddCommand("manual", Command_Manual_f, COM_LUA);
+#if defined(HWRENDER) && defined(HAVE_SDL)
+	if (!dedicated)
+		COM_AddCommand("modelimport", Command_ImportModels_f, COM_LOCAL);
+#endif
 	COM_AddCommand("easydedicatedhost", Command_EasyDedicatedHost_f, COM_LUA);
 
+#ifdef __ANDROID__
+	CV_RegisterVar(&cv_touchbuttonlook);
+	CV_RegisterVar(&cv_touchbuttonsize);
+#endif
 	CV_RegisterVar(&cv_nextmap);
 	CV_RegisterVar(&cv_newgametype);
 	CV_RegisterVar(&cv_chooseskin);
@@ -4953,6 +5451,7 @@ void M_Init(void)
 		return;
 
 	// Menu hacks
+	CV_RegisterVar(&cv_addonpresetname);
 	CV_RegisterVar(&cv_dummyteam);
 	CV_RegisterVar(&cv_dummyscramble);
 	CV_RegisterVar(&cv_dummyrings);
@@ -5150,8 +5649,18 @@ static void M_DrawSlider(INT32 x, INT32 y, INT32 item)
 
 
 	if (item == itemOn)
-		V_DrawCenteredString(x + 40, y, V_30TRANS,
-			(cv->flags & CV_FLOAT) ? va("%.2f", FIXED_TO_FLOAT(cv->value)) : va("%d", cv->value));
+	{
+		const char *label;
+
+		if (M_VolumeCvar(cv))
+			label = va("%d%%", M_SliderPosition(cv, cv->value, low, high, 100));
+		else if (cv->flags & CV_FLOAT)
+			label = va("%.2f", FIXED_TO_FLOAT(cv->value));
+		else
+			label = va("%d", cv->value);
+
+		V_DrawCenteredString(x + 40, y, V_30TRANS, label);
+	}
 }
 
 //
@@ -5629,7 +6138,7 @@ static INT32 M_OptionMenuOrigin(void)
 	const INT32 selected = 2 * currentMenu->menuitems[itemOn].alphaKey;
 	const INT32 range = max(0, bottom - top - viewport + 1);
 	const INT32 scroll = M_MenuScrollPosition(selected - top - viewport / 2,
-		range, viewport, BASEVIDWIDTH - 9, currentMenu->y, viewport + STRINGHEIGHT, 24);
+		range, viewport, BASEVIDWIDTH - 9, currentMenu->y, viewport + STRINGHEIGHT, 24, false);
 	return currentMenu->y - top - scroll;
 }
 
@@ -6881,10 +7390,9 @@ static void M_DrawLevelPlatterRow(UINT8 row, INT32 y)
 
 		if (!lsrow)
 		{
-			V_DrawCharacter(lsbasex - 10 - (skullAnimCounter/5), y+25,
-				'\x1C' | V_YELLOWMAP, false);
-			V_DrawCharacter(lsbasex+282 + 2 + (skullAnimCounter/5), y+25,
-				'\x1D' | V_YELLOWMAP, false);
+			const INT32 left = lsbasex - 10 - (skullAnimCounter/5);
+			const INT32 right = lsbasex + 282 + 2 + (skullAnimCounter/5);
+			M_DrawCVarArrows(0, y + 25, left, right, left - 2, lsbasex);
 		}
 	}
 	else if (lswide(row))
@@ -7541,6 +8049,8 @@ static void M_MenuMouseAddon(INT32 selected, INT32 depth)
   dir_on[menudepthleft]=(size_t)selected;
 }
 
+#include "m_addonpresets.inc"
+
 static void M_DrawAddons(void)
 {
 	INT32 x, y;
@@ -7556,11 +8066,15 @@ static void M_DrawAddons(void)
 		return;
 	}
 
+	const INT32 messagex = BACK_X + BACK_WIDTH + 4;
 	if (Playing())
-		V_DrawCenteredString(BASEVIDWIDTH/2, 5, warningflags, "Adding files mid-game may cause problems.");
+		V_DrawThinString(messagex, 6, warningflags, "Adding files mid-game may cause problems.");
 	else
-		V_DrawCenteredString(BASEVIDWIDTH/2, 5, 0, LOCATIONSTRING1);
-			// (recommendedflags == V_SKYMAP ? LOCATIONSTRING2 : LOCATIONSTRING1)
+		V_DrawThinString(messagex, 6, 0, LOCATIONSTRING1);
+
+	V_DrawFill(229, 2, 80, 13, 159);
+	V_DrawCenteredThinString(269, 5, V_YELLOWMAP, "Presets [Tab]");
+	M_MenuMouseAdd(0, KEY_TAB, 229, 2, 80, 13, NULL, 0, 0, NULL);
 
 #ifdef ENFORCE_WAD_LIMIT
 	if (numwadfiles <= mainwads+1)
@@ -7597,7 +8111,7 @@ static void M_DrawAddons(void)
 	const INT32 first = max(0, (INT32)dir_on[menudepthleft] - numaddonsshown);
 	const INT32 range = max(0, (INT32)sizedirmenu - addonmenusize);
 	t = (size_t)M_MenuScrollPosition(first, range, addonmenusize,
-		min(BASEVIDWIDTH - 9, x-21 + boxwidth + 2), y-1, min((INT32)m, BASEVIDHEIGHT-y), 3);
+		min(BASEVIDWIDTH - 9, x-21 + boxwidth + 2), y-1, min((INT32)m, BASEVIDHEIGHT-y), 3, true);
 	b = min(sizedirmenu, t + addonmenusize);
 
 #undef boxwidth
@@ -7725,6 +8239,12 @@ static boolean M_ChangeStringAddons(INT32 choice)
 static void M_HandleAddons(INT32 choice)
 {
 	boolean exitmenu = false; // exit to previous menu
+
+	if (choice == KEY_TAB)
+	{
+		M_OpenAddonPresets();
+		return;
+	}
 
 	if (M_ChangeStringAddons(choice))
 	{
@@ -8696,6 +9216,107 @@ static void M_CacheSoundTest(void)
 		buf[6] = (char)('0'+i);
 		st_launchpad[i] = W_CachePatchName(buf, PU_PATCH);
 	}
+}
+
+#ifdef HAVE_AUDIO_OUTPUT_PICKER
+static boolean M_FreeAudioOutputs(void)
+{
+	Z_Free(OP_AudioOutputsDef.menuitems);
+	Z_Free(menu_audio_outputs);
+	OP_AudioOutputsDef.menuitems = NULL;
+	menu_audio_outputs = NULL;
+	return true;
+}
+
+static void M_SelectAudioOutput(INT32 choice)
+{
+	if (moviemode == MM_VIDEO)
+	{
+		M_StartMessage("Stop the Video + Sound recording before changing audio output.", NULL, MM_NOTHING);
+		return;
+	}
+
+	S_SelectAudioOutput(menu_audio_outputs[choice].key);
+	M_OpenAudioOutputs(choice);
+}
+
+static void M_FormatAudioOutputName(audio_output_t *output, INT32 available)
+{
+	size_t length = 0;
+	for (const UINT8 *src = (const UINT8 *)output->name; *src; src++)
+	{
+		if ((*src & 0xc0) == 0x80)
+			continue;
+		if (length == sizeof output->name - sizeof "...")
+			break;
+		output->name[length++] = (*src >= 32 && *src < 127) ? (char)*src : '?';
+	}
+	output->name[length] = '\0';
+
+	if (V_ThinStringWidth(output->name, V_ALLOWLOWERCASE) > available)
+	{
+		do
+			memcpy(output->name + --length, "...", sizeof "...");
+		while (length && V_ThinStringWidth(output->name, V_ALLOWLOWERCASE) > available);
+	}
+}
+
+static void M_OpenAudioOutputs(INT32 choice)
+{
+	const char *active = I_ActiveAudioOutput();
+	const INT32 available = BASEVIDWIDTH - 2 * OP_AudioOutputsDef.x - 43;
+	INT32 count;
+
+	if (currentMenu == &OP_SoundOptionsDef)
+		OP_SoundOptionsDef.lastOn = choice;
+	M_FreeAudioOutputs();
+	count = I_ListAudioOutputs(&menu_audio_outputs);
+	count = min(count, (INT32)(UINT16_MAX / 6));
+	OP_AudioOutputsDef.menuitems = Z_Calloc(count * sizeof (menuitem_t), PU_STATIC, NULL);
+	OP_AudioOutputsDef.numitems = (INT16)count;
+	OP_AudioOutputsDef.lastOn = 0;
+	for (INT32 i = 0; i < count; i++)
+	{
+		audio_output_t *output = &menu_audio_outputs[i];
+		menuitem_t *item = &OP_AudioOutputsDef.menuitems[i];
+		M_FormatAudioOutputName(output, available);
+		*item = (menuitem_t){IT_STRING | IT_CALL, NULL, output->name, M_SelectAudioOutput, (UINT16)(i * 6)};
+		if (!stricmp(output->key, *active ? active : cv_audiooutput.string))
+			OP_AudioOutputsDef.lastOn = (INT16)i;
+	}
+	M_SetupNextMenu(&OP_AudioOutputsDef);
+}
+
+static void M_DrawAudioOutputs(void)
+{
+	const char *active = I_ActiveAudioOutput();
+	const INT32 x = currentMenu->x;
+	const INT32 origin = M_OptionMenuOrigin();
+	const INT32 bottom = M_OptionMenuLastRow();
+
+	V_DrawCenteredString(BASEVIDWIDTH / 2, 12, V_YELLOWMAP, "AUDIO OUTPUT DEVICE");
+	for (INT32 i = 0; i < currentMenu->numitems; i++)
+	{
+		const INT32 y = origin + 2 * currentMenu->menuitems[i].alphaKey;
+		const boolean isActive = !stricmp(menu_audio_outputs[i].key, active);
+		const INT32 color = isActive ? V_GREENMAP : (i == itemOn ? V_YELLOWMAP : 0);
+		if (y < currentMenu->y || y > bottom)
+			continue;
+
+		M_MenuMouseItem(i, x, y, STRINGHEIGHT, false);
+		V_DrawThinString(x, y + 1, color | V_ALLOWLOWERCASE, menu_audio_outputs[i].name);
+		if (isActive)
+			V_DrawRightAlignedThinString(BASEVIDWIDTH - x, y + 1, V_GREENMAP, "ACTIVE");
+		if (i == itemOn)
+			V_DrawScaledPatch(x - 24, y, 0, W_CachePatchName("M_CURSOR", PU_PATCH));
+	}
+}
+#endif
+
+static void M_RestartAudio(INT32 choice)
+{
+	(void)choice;
+	COM_BufAddText("restartaudio\n");
 }
 
 static void M_SoundTest(INT32 choice)
@@ -10110,8 +10731,10 @@ static void M_FirstTimeResponse(INT32 ch)
 {
 	S_StartSound(NULL, sfx_menu1);
 
+#ifndef __ANDROID__
 	if (ch == KEY_ESCAPE)
 		return;
+#endif
 
 	if (ch != 'y' && ch != KEY_ENTER)
 	{
@@ -10135,8 +10758,12 @@ static void M_LoadGame(INT32 choice)
 
 	if (tutorialmap && cv_tutorialprompt.value)
 	{
+#ifdef __ANDROID__
+		M_StartMessage("Play a brief tutorial?\n\nSelect to play or Back to skip.", M_FirstTimeResponse, MM_YESNO);
+#else
 		M_StartMessage("Do you want to \x82play a brief Tutorial\x80?\n\nWe highly recommend this because \nthe controls are slightly different \nfrom other games.\n\nPress the\x82 Y\x80 key or the\x83 A button\x80 to go\nPress the\x82 N\x80 key or the\x83 Y button\x80 to skip\n",
 			M_FirstTimeResponse, MM_YESNO);
+#endif
 		return;
 	}
 
@@ -10323,11 +10950,8 @@ static void M_HandleChoosePlayerMenu(INT32 choice)
 		case KEY_DOWNARROW:
 			if ((selectval = description[char_on].next) != char_on)
 			{
-				S_StartSound(NULL,sfx_s3kb7);
-				char_on = selectval;
+				M_SelectCharacter((INT16)selectval);
 				char_scroll = -charscrollamt;
-				Z_Free(char_notes);
-				char_notes = V_WordWrap(0, 21*8, V_ALLOWLOWERCASE, description[char_on].notes);
 			}
 			else if (!char_scroll)
 			{
@@ -10339,11 +10963,8 @@ static void M_HandleChoosePlayerMenu(INT32 choice)
 		case KEY_UPARROW:
 			if ((selectval = description[char_on].prev) != char_on)
 			{
-				S_StartSound(NULL,sfx_s3kb7);
-				char_on = selectval;
+				M_SelectCharacter((INT16)selectval);
 				char_scroll = charscrollamt;
-				Z_Free(char_notes);
-				char_notes = V_WordWrap(0, 21*8, V_ALLOWLOWERCASE, description[char_on].notes);
 			}
 			else if (!char_scroll)
 			{
@@ -10383,10 +11004,15 @@ static void M_HandleChoosePlayerMenu(INT32 choice)
 // Draw the choose player setup menu, had some fun with player anim
 //define CHOOSEPLAYER_DRAWHEADER
 
+static void M_DrawChoosePlayerPortrait(INT32 x, fixed_t y, INT32 character, INT32 key)
+{
+	V_DrawFixedPatch(x * FRACUNIT, y, FRACUNIT, 0, description[character].charpic, NULL);
+	M_MenuMouseAdd(0, key, x, FixedInt(y), CHAR_PORTRAIT_WIDTH, CHAR_PORTRAIT_SPACING, NULL, 0, 0, NULL);
+}
+
 static void M_DrawSetupChoosePlayerMenu(void)
 {
 	const INT32 my = 16;
-	M_MenuMouseAdd(0,KEY_ENTER,8,32,128,144,NULL,0,0,NULL);
 
 	skin_t *charskin = skins[0];
 	INT32 skinnum = 0;
@@ -10403,10 +11029,12 @@ static void M_DrawSetupChoosePlayerMenu(void)
 	INT32 x, y;
 	INT32 w = (vid.width/vid.dup);
 
-	if (abs(char_scroll) > FRACUNIT/4)
+	if (char_dragging)
+		M_AnimateCharacterDrag();
+	else if (abs(char_scroll) > FRACUNIT/4)
 		char_scroll -= FixedMul((char_scroll>>2), renderdeltatics);
-	else // close enough.
-		char_scroll = 0; // just be exact now.
+	else
+		char_scroll = 0;
 
 	// Get prev character...
 	prev = description[char_on].prev;
@@ -10454,13 +11082,14 @@ static void M_DrawSetupChoosePlayerMenu(void)
 
 	// Character pictures
 	{
+		const fixed_t portrait_y = (my + 16) * FRACUNIT - char_scroll;
+		const fixed_t spacing = CHAR_PORTRAIT_SPACING * FRACUNIT;
 		x = 8;
-		y = (my+16) - FixedInt(char_scroll);
-		V_DrawScaledPatch(x, y, 0, description[char_on].charpic);
+		M_DrawChoosePlayerPortrait(x, portrait_y, char_on, KEY_ENTER);
 		if (prev != -1)
-			V_DrawScaledPatch(x, y - 144, 0, description[prev].charpic);
+			M_DrawChoosePlayerPortrait(x, portrait_y - spacing, prev, KEY_UPARROW);
 		if (next != -1)
-			V_DrawScaledPatch(x, y + 144, 0, description[next].charpic);
+			M_DrawChoosePlayerPortrait(x, portrait_y + spacing, next, KEY_DOWNARROW);
 	}
 
 	// Character description
@@ -10473,7 +11102,9 @@ static void M_DrawSetupChoosePlayerMenu(void)
 
 	// Name tags
 	{
-		INT32 ox, oxsh = FixedInt(FixedMul(BASEVIDWIDTH*FRACUNIT, FixedDiv(char_scroll, 128*FRACUNIT))), txsh;
+		// Keep the name beside the description while the mouse is moving the pictures.
+		const fixed_t name_scroll = char_dragging ? 0 : char_scroll;
+		INT32 ox, oxsh = FixedInt(FixedMul(BASEVIDWIDTH*FRACUNIT, FixedDiv(name_scroll, charscrollamt))), txsh;
 		patch_t *curpatch = NULL, *prevpatch = NULL, *nextpatch = NULL;
 		const char *curtext = NULL, *prevtext = NULL, *nexttext = NULL;
 		UINT16 curtextcolor = 0, prevtextcolor = 0, nexttextcolor = 0;
@@ -10513,10 +11144,10 @@ static void M_DrawSetupChoosePlayerMenu(void)
 				V_DrawScaledPatch(x, y, 0, curpatch);
 		}
 
-		if (char_scroll)
+		if (name_scroll)
 		{
 			// prev
-			if ((prev != -1) && char_scroll < 0)
+			if ((prev != -1) && name_scroll < 0)
 			{
 				prevtext = description[prev].displayname;
 				prevtextcolor = description[prev].tagtextcolor;
@@ -10546,7 +11177,7 @@ static void M_DrawSetupChoosePlayerMenu(void)
 					V_DrawScaledPatch(x, y, 0, prevpatch);
 			}
 			// next
-			else if ((next != -1) && char_scroll > 0)
+			else if ((next != -1) && name_scroll > 0)
 			{
 				nexttext = description[next].displayname;
 				nexttextcolor = description[next].tagtextcolor;
@@ -12221,6 +12852,7 @@ static boolean M_CancelConnect(void)
 {
 	SB_Close();
 	D_CloseConnection();
+	multiplayer = splitscreen;
 	return true;
 }
 
@@ -13061,10 +13693,10 @@ enum { CONNECT_FIELD_INSET = 5, CONNECT_BUTTON_WIDTH = 60, CONNECT_CLEAR_WIDTH =
 static void M_DrawConnectIP(void)
 {
 	INT32 x = currentMenu->x;
-	INT32 y = currentMenu->y + 22;
+	INT32 y = currentMenu->y + MP_MainMenu[mp_main_address].alphaKey;
 	const INT32 boxleft = x + CONNECT_FIELD_INSET;
 	const INT32 boxwidth = BASEVIDWIDTH - 2 * boxleft;
-	M_MenuMouseAdd(2,0,boxleft,y+9,boxwidth,14,NULL,0,0,NULL);
+	M_MenuMouseAdd(mp_main_address,0,boxleft,y+9,boxwidth,14,NULL,0,0,NULL);
 	char drawnstr_buffer[CONNIP_LEN];
 
 	const INT32 maxstrwidth = boxwidth - 5;
@@ -13106,8 +13738,7 @@ static void M_DrawConnectIP(void)
 	}
 
 	// draw text cursor for name
-	if (itemOn == 2 //0
-		&& skullAnimCounter < 4)   //blink cursor
+	if (itemOn == mp_main_address && skullAnimCounter < 4)   //blink cursor
 	{
 		if (drawthin)
 			V_DrawCharacter(x+8+V_ThinStringWidth(drawnstr, V_ALLOWLOWERCASE),y+12,'_',false);
@@ -13131,35 +13762,59 @@ static void M_DrawMPMainMenu(void)
 	INT32 x = currentMenu->x;
 	INT32 y = currentMenu->y;
 
-	// use generic drawer for cursor, items and title
+	MP_MainMenu[mp_main_reconnect].status = CL_LastServer() ? IT_STRING|IT_CALL : IT_GRAYEDOUT;
 	M_DrawGenericMenu();
 
-	V_DrawRightAlignedString(BASEVIDWIDTH-x, y+66,
-		((itemOn == 4) ? V_YELLOWMAP : 0), va("(2-%d players)", MAXPLAYERS));
+	V_DrawRightAlignedString(BASEVIDWIDTH-x, y + MP_MainMenu[mp_main_host].alphaKey,
+		(itemOn == mp_main_host ? V_YELLOWMAP : 0), va("(2-%d players)", MAXPLAYERS));
 
-	V_DrawRightAlignedString(BASEVIDWIDTH-x, y+76,
-		((itemOn == 5) ? V_YELLOWMAP : 0), "(2 players)");
+	V_DrawRightAlignedString(BASEVIDWIDTH-x, y + MP_MainMenu[mp_main_splitscreen].alphaKey,
+		(itemOn == mp_main_splitscreen ? V_YELLOWMAP : 0), "(2 players)");
 
-	V_DrawRightAlignedString(BASEVIDWIDTH-x, y+116,
-		((itemOn == 8) ? V_YELLOWMAP : 0), "(splitscreen)");
+	V_DrawRightAlignedString(BASEVIDWIDTH-x, y + MP_MainMenu[mp_main_player2].alphaKey,
+		(itemOn == mp_main_player2 ? V_YELLOWMAP : 0), "(splitscreen)");
 
 	M_DrawConnectIP();
 
 	const INT32 connectx = BASEVIDWIDTH - x - CONNECT_FIELD_INSET - CONNECT_BUTTON_WIDTH;
 	const INT32 buttony = y + 45;
-	M_MenuMouseButton(2, KEY_ENTER, connectx, buttony, CONNECT_BUTTON_WIDTH, "Connect");
+	M_MenuMouseButton(mp_main_address, KEY_ENTER, connectx, buttony, CONNECT_BUTTON_WIDTH, "Connect");
 	if (*setupm_ip && M_MenuMouseVisible())
 	{
 		const INT32 clearx = connectx - CONNECT_CLEAR_WIDTH - 4;
 		V_DrawFill(clearx, buttony, CONNECT_CLEAR_WIDTH, 12, 159);
 		V_DrawCenteredString(clearx+CONNECT_CLEAR_WIDTH/2, buttony+2, V_YELLOWMAP, "Clear");
-		menumouse_hit_t *hit = M_MenuMouseAdd(2, 0, clearx, buttony, CONNECT_CLEAR_WIDTH, 12,
+		menumouse_hit_t *hit = M_MenuMouseAdd(mp_main_address, 0, clearx, buttony, CONNECT_CLEAR_WIDTH, 12,
 			M_ClearServerAddress, 0, 0, NULL);
 		if (hit) hit->hoverselect = false;
 	}
 }
 
 #undef DOTS
+
+static void M_ReconnectLastServer(INT32 choice)
+{
+	(void)choice;
+	if (CL_QueueReconnect(CL_LastServer()))
+		M_ClearMenus(true);
+}
+
+static char retry_server_address[SERVER_ADDRESS_SIZE];
+
+static void M_RetryServerResponse(INT32 key)
+{
+	if ((key == 'y' || key == KEY_ENTER) && CL_QueueReconnect(retry_server_address))
+		M_ClearMenus(true);
+}
+
+void M_ServerRetryMessage(const char *message, const char *address)
+{
+	strlcpy(retry_server_address, address, sizeof retry_server_address);
+	if (*retry_server_address)
+		M_StartMessage(va("%s\n\nEnter to retry, Esc to cancel", message), M_RetryServerResponse, MM_YESNO);
+	else
+		M_StartMessage(message, NULL, MM_NOTHING);
+}
 
 // Tails 11-19-2002
 static void M_ConnectIP(INT32 choice)
@@ -14525,7 +15180,7 @@ static void M_SetupScreenshotMenu(void)
 
 #ifdef HWRENDER
 	// Hide some options based on render mode
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		item->status = IT_GRAYEDOUT;
 		if ((currentMenu == &OP_ScreenshotOptionsDef) && (itemOn == op_screenshot_colorprofile)) // Can't select that
@@ -14847,7 +15502,8 @@ static void M_DrawControl(void)
 		if (currentMenu->menuitems[finalPage].status != IT_GRAYEDOUT2)
 			iter--;
 	}
-	i = M_MenuScrollPosition(i, finalPage, controlheight, BASEVIDWIDTH - 9, y, controlheight * SMALLLINEHEIGHT, 3);
+	i = M_MenuScrollPosition(i, finalPage, controlheight,
+		BASEVIDWIDTH - 9, y, controlheight * SMALLLINEHEIGHT, 3, false);
 	iter=controlheight;
 	for (max=i; max < currentMenu->numitems && iter; max++)
 		if (currentMenu->menuitems[max].status != IT_GRAYEDOUT2) iter--;
@@ -14922,115 +15578,59 @@ static void M_DrawControl(void)
 #undef controlbuffer
 
 static INT32 controltochange;
-static char controltochangetext[33];
-
 static void M_ChangecontrolResponse(event_t *ev)
 {
-	INT32        control;
-	INT32        found;
-	INT32        ch = ev->key;
-
-	// ESCAPE cancels; dummy out PAUSE
-	if (ch != KEY_ESCAPE && ch != KEY_PAUSE)
+	const INT32 ch = ev->key;
+	if (ev->type != ev_keydown || ch == KEY_NULL)
+		return;
+	if (ch == KEY_ESCAPE)
 	{
-
-		switch (ev->type)
-		{
-			// ignore mouse/joy movements, just get buttons
-			case ev_mouse:
-			case ev_mouseabsolute:
-			case ev_mouse2:
-			case ev_joystick:
-			case ev_joystick2:
-				ch = KEY_NULL;      // no key
-			break;
-
-			// keypad arrows are converted for the menu in cursor arrows
-			// so use the event instead of ch
-			case ev_keydown:
-				ch = ev->key;
-			break;
-
-			default:
-			break;
-		}
-
-		control = controltochange;
-
-		// check if we already entered this key
-		found = -1;
-		if (setupcontrols[control][0] ==ch)
-			found = 0;
-		else if (setupcontrols[control][1] ==ch)
-			found = 1;
-		if (found >= 0)
-		{
-			// replace mouse and joy clicks by double clicks
-			if (ch >= KEY_MOUSE1 && ch <= KEY_MOUSE1+MOUSEBUTTONS)
-				setupcontrols[control][found] = ch-KEY_MOUSE1+KEY_DBLMOUSE1;
-			else if (ch >= KEY_JOY1 && ch <= KEY_JOY1+JOYBUTTONS)
-				setupcontrols[control][found] = ch-KEY_JOY1+KEY_DBLJOY1;
-			else if (ch >= KEY_2MOUSE1 && ch <= KEY_2MOUSE1+MOUSEBUTTONS)
-				setupcontrols[control][found] = ch-KEY_2MOUSE1+KEY_DBL2MOUSE1;
-			else if (ch >= KEY_2JOY1 && ch <= KEY_2JOY1+JOYBUTTONS)
-				setupcontrols[control][found] = ch-KEY_2JOY1+KEY_DBL2JOY1;
-		}
-		else
-		{
-			// check if change key1 or key2, or replace the two by the new
-			found = 0;
-			if (setupcontrols[control][0] == KEY_NULL)
-				found++;
-			if (setupcontrols[control][1] == KEY_NULL)
-				found++;
-			if (found == 2)
-			{
-				found = 0;
-				setupcontrols[control][1] = KEY_NULL;  //replace key 1,clear key2
-			}
-			(void)G_CheckDoubleUsage(ch, true);
-			setupcontrols[control][found] = ch;
-		}
-		S_StartSound(NULL, sfx_strpst);
-	}
-	else if (ch == KEY_PAUSE)
-	{
-		// This buffer assumes a 125-character message plus a 32-character control name (per controltochangetext buffer size)
-		static char tmp[158];
-		menu_t *prev = currentMenu->prevMenu;
-
-		if (controltochange == GC_PAUSE)
-			sprintf(tmp, M_GetText("The \x82Pause Key \x80is enabled, but \nit cannot be used to retry runs \nduring Record Attack. \n\nHit another key for\n%s\nESC for Cancel"),
-				controltochangetext);
-		else
-			sprintf(tmp, M_GetText("The \x82Pause Key \x80is enabled, but \nit is not configurable. \n\nHit another key for\n%s\nESC for Cancel"),
-				controltochangetext);
-
-		M_StartMessage(tmp, M_ChangecontrolResponse, MM_EVENTHANDLER);
-		currentMenu->prevMenu = prev;
-
-		S_StartSound(NULL, sfx_s3k42);
+		S_StartSound(NULL, sfx_skid);
+		M_StopMessage(0);
 		return;
 	}
-	else
-		S_StartSound(NULL, sfx_skid);
 
+	INT32 *keys = setupcontrols[controltochange];
+	const INT32 found = keys[0] == ch ? 0 : (keys[1] == ch ? 1 : -1);
+	if (found >= 0)
+	{
+		// Selecting a bound mouse or gamepad button again enables double-click.
+		if (ch >= KEY_MOUSE1 && ch < KEY_MOUSE1 + MOUSEBUTTONS)
+			keys[found] = ch - KEY_MOUSE1 + KEY_DBLMOUSE1;
+		else if (ch >= KEY_JOY1 && ch < KEY_JOY1 + JOYBUTTONS)
+			keys[found] = ch - KEY_JOY1 + KEY_DBLJOY1;
+		else if (ch >= KEY_2MOUSE1 && ch < KEY_2MOUSE1 + MOUSEBUTTONS)
+			keys[found] = ch - KEY_2MOUSE1 + KEY_DBL2MOUSE1;
+		else if (ch >= KEY_2JOY1 && ch < KEY_2JOY1 + JOYBUTTONS)
+			keys[found] = ch - KEY_2JOY1 + KEY_DBL2JOY1;
+	}
+	else
+	{
+		INT32 slot = 0;
+		if (keys[0] != KEY_NULL)
+		{
+			if (keys[1] == KEY_NULL)
+				slot = 1;
+			else
+				keys[1] = KEY_NULL;
+		}
+		(void)G_CheckDoubleUsage(ch, true);
+		keys[slot] = ch;
+	}
+	S_StartSound(NULL, sfx_strpst);
 	M_StopMessage(0);
 }
 
 static void M_ChangeControl(INT32 choice)
 {
-	// This buffer assumes a 35-character message (per below) plus a max control name limit of 32 chars (per controltochangetext)
-	// If you change the below message, then change the size of this buffer!
-	static char tmp[68];
+	static char tmp[128];
 
 	if (tutorialmode && tutorialgcs) // don't allow control changes if temp control override is active
 		return;
 
 	controltochange = currentMenu->menuitems[choice].alphaKey;
-	sprintf(tmp, M_GetText("Hit the new key for\n%s\nESC for Cancel"),
+	snprintf(tmp, sizeof tmp, M_GetText("Hit the new key for\n%s\nESC for Cancel"),
 		currentMenu->menuitems[choice].text);
-	strlcpy(controltochangetext, currentMenu->menuitems[choice].text, 33);
 
 	M_StartMessage(tmp, M_ChangecontrolResponse, MM_EVENTHANDLER);
 }
@@ -15251,7 +15851,7 @@ static void M_DrawVideoMode(void)
 		V_DrawCenteredString(BASEVIDWIDTH/2, OP_VideoModeDef.y, V_YELLOWMAP, "No resolutions available");
 		return;
 	}
-#ifdef __EMSCRIPTEN__
+#if defined(__ANDROID__) || defined(__EMSCRIPTEN__)
 	V_DrawCenteredString(BASEVIDWIDTH/2, OP_VideoModeDef.y, V_YELLOWMAP, "Choose a resolution");
 #else
 	V_DrawCenteredString(BASEVIDWIDTH/2, OP_VideoModeDef.y, V_YELLOWMAP, "Choose mode, reselect to change default");
@@ -15295,8 +15895,13 @@ static void M_DrawVideoMode(void)
 				vid.width, vid.height));
 		V_DrawFill(52, y, 104, 15, 159);
 		V_DrawFill(164, y, 104, 15, 159);
+#ifdef __ANDROID__
+		V_DrawCenteredString(104, y+4, V_YELLOWMAP, "Keep");
+		V_DrawCenteredString(216, y+4, 0, "Revert");
+#else
 		V_DrawCenteredString(104, y+4, V_YELLOWMAP, "Keep (Enter)");
 		V_DrawCenteredString(216, y+4, 0, "Revert (Esc)");
+#endif
 		M_MenuMouseAdd(0,KEY_ENTER,52,y,104,15,NULL,0,0,NULL);
 		M_MenuMouseAdd(0,KEY_ESCAPE,164,y,104,15,NULL,0,0,NULL);
 		V_DrawCenteredString(BASEVIDWIDTH/2, y+20, 0,
@@ -15311,6 +15916,12 @@ static void M_DrawVideoMode(void)
 			va("Current mode is %c%dx%d",
 				(SCR_IsAspectCorrect(vid.width, vid.height)) ? 0x83 : 0x80,
 				vid.width, vid.height));
+#ifdef __ANDROID__
+		const INT32 defaultMode = VID_GetModeForSize(cv_scr_width.value, cv_scr_height.value);
+		const char *defaultName = defaultMode >= 0 ? VID_GetModeName(defaultMode) : NULL;
+		V_DrawCenteredString(BASEVIDWIDTH/2, OP_VideoModeDef.y + 120, 0,
+			va("Default mode is %s", defaultName ? defaultName : "320x200"));
+#else
 #ifndef __EMSCRIPTEN__
 		V_DrawCenteredString(BASEVIDWIDTH/2, OP_VideoModeDef.y + 116, (cv_fullscreen.value ? 0 : V_TRANSLUCENT),
 			va("Default mode is %c%dx%d",
@@ -15321,10 +15932,11 @@ static void M_DrawVideoMode(void)
 #ifdef __EMSCRIPTEN__
 			va("Default mode is %c%dx%d",
 #else
-			va("Windowed mode is %c%dx%d",
+			va("Windowed default %c%dx%d",
 #endif
 				(SCR_IsAspectCorrect(cv_scr_width_w.value, cv_scr_height_w.value)) ? 0x83 : (!(VID_GetModeForSize(cv_scr_width_w.value, cv_scr_height_w.value)+1) ? 0x85 : 0x80),
 				cv_scr_width_w.value, cv_scr_height_w.value));
+#endif
 
 		V_DrawCenteredString(BASEVIDWIDTH/2, OP_VideoModeDef.y + 138,
 			V_GREENMAP, "Green scales 320x200 evenly");
@@ -15332,7 +15944,7 @@ static void M_DrawVideoMode(void)
 		if (fixedoutput)
 			V_DrawCenteredString(BASEVIDWIDTH/2, OP_VideoModeDef.y + 146,
 				V_AQUAMAP, "* adds black bars");
-#else
+#elif !defined(__ANDROID__)
 		V_DrawCenteredString(BASEVIDWIDTH/2, OP_VideoModeDef.y + 146,
 			V_YELLOWMAP, "Other modes may have visual errors.");
 #endif
@@ -15479,11 +16091,11 @@ static void M_HandleVideoMode(INT32 ch)
 			break;
 
 		case KEY_ENTER:
+			if (setmodeneeded)
+				break;
 			S_StartSound(NULL, sfx_menu1);
 			vidm_testingmode = 0; // stop testing
-#ifdef __EMSCRIPTEN__
 			SCR_SetDefaultMode();
-#endif
 	}
 
 	else switch (ch)
@@ -15557,10 +16169,12 @@ static void M_HandleVideoMode(INT32 ch)
 			CV_AddValue(&cv_renderer, 1);
 			break;
 
+#ifndef __ANDROID__
 		case KEY_F11:
 			S_StartSound(NULL, sfx_menu1);
 			CV_SetValue(&cv_fullscreen, !cv_fullscreen.value);
 			break;
+#endif
 
 		default:
 			break;
@@ -15594,7 +16208,7 @@ static void M_DrawScreenshotMenu(void)
 	}
 
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		const INT32 y = currentMenu->menuitems[op_screenshot_colorprofile].alphaKey*2
 			+ tempcentery;

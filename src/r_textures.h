@@ -61,6 +61,8 @@ typedef struct
 	INT16 width, height;
 	UINT8 flip; // 1 = flipx, 2 = flipy, 3 = both
 	void *flat; // The texture, as a flat.
+	boolean has_png;
+	RGBA_t *rgba;
 
 	// All the patches[patchcount] are drawn back to front into the cached texture.
 	INT16 patchcount;
@@ -92,6 +94,8 @@ void R_ClearTextureNumCache(boolean btell);
 column_t *R_GetColumn(fixed_t tex, INT32 col);
 UINT8 *R_GetSolidTextureColumn(INT32 tex, INT32 col);
 void *R_GetFlat(levelflat_t *levelflat);
+const RGBA_t *R_GetTextureRGBA(INT32 tex);
+const RGBA_t *R_GetTextureColumnRGBA(INT32 tex, INT32 col);
 
 INT32 R_GetTextureNumForFlat(levelflat_t *levelflat);
 

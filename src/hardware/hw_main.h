@@ -71,6 +71,7 @@ void HWR_DrawScreenFinalTexture(int x, int y, int width, int height);
 
 // This stuff is put here so models can use them
 boolean HWR_UseShader(void);
+RGBA_t HWR_ModulatedLight(UINT8 light_level, const extracolormap_t *colormap);
 void HWR_Lighting(FSurfaceInfo *Surface, INT32 light_level, extracolormap_t *colormap);
 UINT8 HWR_FogBlockAlpha(INT32 light, extracolormap_t *colormap); // Let's see if this can work
 
@@ -97,9 +98,11 @@ extern consvar_t cv_glmodellighting;
 extern consvar_t cv_glfiltermode;
 extern consvar_t cv_glspritefiltermode;
 extern consvar_t cv_glanisotropicmode;
+#ifdef HAVE_NATIVE_VULKAN
+extern consvar_t cv_vkanisotropic;
+#endif
 extern consvar_t cv_glsolvetjoin;
 extern consvar_t cv_glshearing;
-extern consvar_t cv_glspritebillboarding;
 extern consvar_t cv_glskydome;
 extern consvar_t cv_glfakecontrast;
 extern consvar_t cv_glvisuportals;

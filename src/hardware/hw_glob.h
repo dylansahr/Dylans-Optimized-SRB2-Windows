@@ -17,6 +17,20 @@
 #include "hw_main.h"
 #include "../m_misc.h"
 #include "../p_setup.h"
+#include "../i_video.h"
+
+static inline UINT32 HWR_TextureHandle(const GLMipmap_t *mipmap)
+{
+#ifdef HAVE_NATIVE_VULKAN
+	if (rendermode == render_vulkan)
+		return mipmap->vulkan_downloaded;
+#endif
+	return mipmap->downloaded;
+}
+
+void HWR_DeleteTextureCopies(GLMipmap_t *mipmap);
+void HWR_InvalidateParkedTexture(GLMipmap_t *mipmap);
+void HWR_ClearTextureUploads(void);
 
 // the original aspect ratio of Doom graphics isn't square
 #define ORIGINAL_ASPECT (320.0f/200.0f)
@@ -94,7 +108,8 @@ typedef struct gl_vissprite_s
 	boolean bbox;
 	boolean rotated;
 	boolean maptilted;
-	FOutVector mapquad[4];
+	boolean rolled;
+	FOutVector spritequad[4];
 
 
 	boolean sortblended;
@@ -112,9 +127,11 @@ typedef struct gl_vissprite_s
 	INT32 dispoffset; // copy of mobj->dispoffset, affects ordering but not drawing
 
 	patch_t *gpatch;
+	lumpnum_t patchlump;
 	mobj_t *mobj; // NOTE: This is a precipmobj_t if precip is true !!! Watch out.
 } gl_vissprite_t;
 
+patch_t *HWR_GetVisSpritePatch(gl_vissprite_t *spr);
 // --------
 // hw_bsp.c
 // --------
@@ -131,7 +148,6 @@ void HWR_FreeExtraSubsectors(void);
 // --------
 RGBA_t *HWR_GetTexturePalette(void);
 
-void HWR_InitMapTextures(void);
 void HWR_LoadMapTextures(size_t pnumtextures);
 boolean HWR_MapTexturesAreCurrent(size_t pnumtextures);
 void HWR_FreeMapTextures(void);
@@ -153,6 +169,10 @@ void HWR_FreeTexture(patch_t *patch);
 void HWR_FreeTextureData(patch_t *patch);
 void HWR_FreeTextureColormaps(patch_t *patch);
 void HWR_ClearAllTextures(void);
+void HWR_ClearTextureCacheForLevelSwitch(void);
+#ifdef HAVE_NATIVE_VULKAN
+void HWR_PreloadVulkanMapTexture(INT32 texturenum, boolean flat);
+#endif
 void HWR_ClearLevelTextures(void);
 void HWR_FreeColormapCache(void);
 void HWR_UnlockCachedPatch(GLPatch_t *gpatch);

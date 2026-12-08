@@ -183,6 +183,7 @@ extern INT32 lastwipetic;
 // But this file seems appropriate
 #define PRELEVELTIME 24 // frames in tics
 
+boolean F_UseSoftwareRGBWipe(void);
 void F_WipeStartScreen(void);
 void F_WipeEndScreen(void);
 void F_RunWipe(UINT8 wipetype, boolean drawMenu);

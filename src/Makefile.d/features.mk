@@ -14,7 +14,7 @@ opts+=-DPARANOIA -DRANGECHECK
 endif
 
 ifndef NOHW
-opts+=-DHWRENDER
+opts+=-DHWRENDER -DZ7_PPMD_SUPPORT -DZ7_EXTRACT_ONLY
 sources+=$(call List,hardware/Sourcefile)
 endif
 

@@ -12,7 +12,7 @@
 #include "../doomdef.h"
 #include "../i_threads.h"
 
-#include <SDL.h>
+#include <SDL3/SDL.h>
 
 typedef void * (*Create_fn)(void);
 
@@ -45,7 +45,13 @@ static I_mutex        i_thread_pool_mutex;
 static I_mutex        i_mutex_pool_mutex;
 static I_mutex        i_cond_pool_mutex;
 
-static SDL_atomic_t   i_threads_running = {1};
+static SDL_AtomicInt   i_threads_running = {1};
+
+static I_mutex render_job_mutex;
+static I_cond render_job_ready, render_job_done;
+static I_render_job_fn render_job;
+static void *render_job_data;
+static INT32 render_job_next, render_job_count, render_job_remaining;
 
 static Link
 Insert_link (
@@ -103,13 +109,13 @@ Identity (
 ){
 	void * id;
 
-	id = SDL_AtomicGetPtr(anchor);
+	id = SDL_GetAtomicPointer(anchor);
 
 	if (! id)
 	{
 		I_lock_mutex(&pool_mutex);
 		{
-			id = SDL_AtomicGetPtr(anchor);
+			id = SDL_GetAtomicPointer(anchor);
 
 			if (! id)
 			{
@@ -120,7 +126,7 @@ Identity (
 
 				Insert_link(pool_anchor, New_link(id));
 
-				SDL_AtomicSetPtr(anchor, id);
+				SDL_SetAtomicPointer(anchor, id);
 			}
 		}
 		I_unlock_mutex(pool_mutex);
@@ -141,15 +147,15 @@ Worker (
 
 
 
-	SDL_SetThreadPriority(SDL_THREAD_PRIORITY_LOW);
+	SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
 
 	(*th->entry)(th->userdata);
 
-	if (SDL_AtomicGet(&i_threads_running))
+	if (SDL_GetAtomicInt(&i_threads_running))
 	{
 		I_lock_mutex(&i_thread_pool_mutex);
 		{
-			if (SDL_AtomicGet(&i_threads_running))
+			if (SDL_GetAtomicInt(&i_threads_running))
 			{
 				SDL_DetachThread(th->thread);
 				Free_link(&i_thread_pool, link);
@@ -182,7 +188,7 @@ I_spawn_thread (
 	{
 		link = Insert_link(&i_thread_pool, New_link(th));
 
-		if (SDL_AtomicGet(&i_threads_running))
+		if (SDL_GetAtomicInt(&i_threads_running))
 		{
 			th->thread = SDL_CreateThread(
 					(SDL_ThreadFunction)Worker,
@@ -200,7 +206,7 @@ I_spawn_thread (
 int
 I_thread_is_stopped (void)
 {
-	return ( ! SDL_AtomicGet(&i_threads_running) );
+	return ( ! SDL_GetAtomicInt(&i_threads_running) );
 }
 
 void
@@ -219,12 +225,87 @@ I_start_threads (void)
 	}
 }
 
+INT32 I_render_thread_count(void)
+{
+	return max(1, min(6, SDL_GetNumLogicalCPUCores()));
+}
+
+// The queue lock is held when this function is called and when it returns.
+static void I_RunNextRenderJob(void)
+{
+	const INT32 job = render_job_next++;
+	I_render_job_fn draw = render_job;
+	void *data = render_job_data;
+	I_unlock_mutex(render_job_mutex);
+
+	draw(data, job);
+
+	I_lock_mutex(&render_job_mutex);
+	if (--render_job_remaining == 0)
+		I_wake_one_cond(&render_job_done);
+}
+
+static void I_RenderWorker(void *unused)
+{
+	(void)unused;
+	SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_NORMAL);
+	I_lock_mutex(&render_job_mutex);
+	for (;;)
+	{
+		while (render_job_next == render_job_count && !I_thread_is_stopped())
+			I_hold_cond(&render_job_ready, render_job_mutex);
+		if (I_thread_is_stopped())
+			break;
+		I_RunNextRenderJob();
+	}
+	I_unlock_mutex(render_job_mutex);
+}
+
+void I_run_render_jobs(I_render_job_fn draw, void *data, INT32 count)
+{
+	static boolean started;
+	const INT32 threads = I_render_thread_count();
+	if (count <= 1 || threads <= 1 || I_thread_is_stopped())
+	{
+		for (INT32 job = 0; job < count; ++job)
+			draw(data, job);
+		return;
+	}
+
+	I_lock_mutex(&render_job_mutex);
+	if (!started)
+	{
+		for (INT32 worker = 1; worker < threads; ++worker)
+			I_spawn_thread("Software renderer", I_RenderWorker, NULL);
+		started = true;
+	}
+
+	render_job = draw;
+	render_job_data = data;
+	render_job_next = 0;
+	render_job_count = render_job_remaining = count;
+	I_wake_all_cond(&render_job_ready);
+
+	while (render_job_next < render_job_count)
+		I_RunNextRenderJob();
+	while (render_job_remaining)
+		I_hold_cond(&render_job_done, render_job_mutex);
+	I_unlock_mutex(render_job_mutex);
+}
+
 void
 I_stop_threads (void)
 {
  Link link, next;
  Thread thread;
- if (!SDL_AtomicCAS(&i_threads_running, 1, 0)) return;
+ if (!SDL_CompareAndSwapAtomicInt(&i_threads_running, 1, 0)) return;
+
+ if (render_job_mutex)
+ {
+  I_lock_mutex(&render_job_mutex);
+  I_wake_all_cond(&render_job_ready);
+  I_unlock_mutex(render_job_mutex);
+ }
 
  I_lock_mutex(&i_thread_pool_mutex);
  for (link = i_thread_pool; link; link = next)
@@ -243,7 +324,7 @@ void
 I_release_thread_sync(void)
 {
  Link link, next;
- if (SDL_AtomicGet(&i_threads_running) || !i_thread_pool_mutex) return;
+ if (SDL_GetAtomicInt(&i_threads_running) || !i_thread_pool_mutex) return;
  for (link = i_mutex_pool; link; link = next)
  {
   next = link->next;
@@ -253,7 +334,7 @@ I_release_thread_sync(void)
  for (link = i_cond_pool; link; link = next)
  {
   next = link->next;
-  SDL_DestroyCond(link->data);
+  SDL_DestroyCondition(link->data);
   free(link);
  }
  SDL_DestroyMutex(i_thread_pool_mutex);
@@ -267,7 +348,7 @@ void
 I_lock_mutex (
 		I_mutex * anchor
 ){
-	SDL_mutex * mutex;
+	SDL_Mutex * mutex;
 
 	mutex = Identity(
 			&i_mutex_pool,
@@ -276,16 +357,18 @@ I_lock_mutex (
 			(Create_fn)SDL_CreateMutex
 	);
 
-	if (SDL_LockMutex(mutex) == -1)
+	if (!mutex)
 		abort();
+	SDL_LockMutex(mutex);
 }
 
 void
 I_unlock_mutex (
 		I_mutex id
 ){
-	if (SDL_UnlockMutex(id) == -1)
+	if (!id)
 		abort();
+	SDL_UnlockMutex(id);
 }
 
 void
@@ -293,49 +376,52 @@ I_hold_cond (
 		I_cond  * cond_anchor,
 		I_mutex   mutex_id
 ){
-	SDL_cond * cond;
+	SDL_Condition * cond;
 
 	cond = Identity(
 			&i_cond_pool,
 			i_cond_pool_mutex,
 			cond_anchor,
-			(Create_fn)SDL_CreateCond
+			(Create_fn)SDL_CreateCondition
 	);
 
-	if (SDL_CondWait(cond, mutex_id) == -1)
+	if (!cond)
 		abort();
+	SDL_WaitCondition(cond, mutex_id);
 }
 
 void
 I_wake_one_cond (
 		I_cond * anchor
 ){
-	SDL_cond * cond;
+	SDL_Condition * cond;
 
 	cond = Identity(
 			&i_cond_pool,
 			i_cond_pool_mutex,
 			anchor,
-			(Create_fn)SDL_CreateCond
+			(Create_fn)SDL_CreateCondition
 	);
 
-	if (SDL_CondSignal(cond) == -1)
+	if (!cond)
 		abort();
+	SDL_SignalCondition(cond);
 }
 
 void
 I_wake_all_cond (
 		I_cond * anchor
 ){
-	SDL_cond * cond;
+	SDL_Condition * cond;
 
 	cond = Identity(
 			&i_cond_pool,
 			i_cond_pool_mutex,
 			anchor,
-			(Create_fn)SDL_CreateCond
+			(Create_fn)SDL_CreateCondition
 	);
 
-	if (SDL_CondBroadcast(cond) == -1)
+	if (!cond)
 		abort();
+	SDL_BroadcastCondition(cond);
 }

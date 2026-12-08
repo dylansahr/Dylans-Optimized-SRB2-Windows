@@ -144,20 +144,56 @@ static void LatLngInit(void)
 
 static boolean latlnginit = false;
 
-model_t *MD3_LoadModel(const char *fileName, int ztag, boolean useFloat)
+model_t *MD3_LoadModel(const void *data, size_t size, int ztag, boolean useFloat)
 {
 	const float WUNITS = 1.0f;
 	model_t *retModel = NULL;
-	md3Frame *frames = NULL;
+	const md3Frame *frames = NULL;
 	char *fname = NULL;
-	md3modelHeader *mdh;
-	long fileLen;
-	long fileReadLen;
-	char *buffer;
-	int surfEnd;
+	const md3modelHeader *mdh = data;
+	const char *buffer = data;
+	size_t surfEnd;
 	int i, t;
-	int matCount;
-	FILE *f;
+	UINT64 triangle_frames = 0;
+	int material_count = 0;
+
+	if (size < sizeof *mdh || memcmp(data, "IDP3", 4) || mdh->version != 15
+		|| mdh->numFrames <= 0 || mdh->numSurfaces <= 0 || mdh->numSurfaces > 256
+		|| !ModelBufferRange(size, mdh->offsetFrames, mdh->numFrames, sizeof *frames)
+		|| mdh->offsetSurfaces < (INT32)sizeof *mdh)
+		return NULL;
+
+	surfEnd = (size_t)mdh->offsetSurfaces;
+	for (i = 0; i < mdh->numSurfaces; i++)
+	{
+		if (surfEnd > size || size - surfEnd < sizeof(md3Surface))
+			return NULL;
+
+		const md3Surface *surface = (const md3Surface *)(buffer + surfEnd);
+		if (memcmp(surface, "IDP3", 4) || surface->numFrames != mdh->numFrames
+			|| surface->offsetEnd < (INT32)sizeof *surface || (size_t)surface->offsetEnd > size - surfEnd
+			|| surface->numVerts <= 0 || surface->numVerts > UINT16_MAX + 1
+			|| surface->numTriangles <= 0 || surface->numShaders < 0 || surface->numShaders > 256)
+			return NULL;
+
+		const size_t surface_size = (size_t)surface->offsetEnd;
+		const size_t vertices = (size_t)surface->numVerts * surface->numFrames;
+		triangle_frames += (UINT64)surface->numFrames * surface->numTriangles;
+		if (triangle_frames > MODEL_MAX_TRIANGLE_FRAMES
+			|| !ModelBufferRange(surface_size, surface->offsetXYZNormal, vertices, sizeof(md3Vertex))
+			|| !ModelBufferRange(surface_size, surface->offsetST, surface->numVerts, sizeof(md3TexCoord))
+			|| !ModelBufferRange(surface_size, surface->offsetTriangles, surface->numTriangles, sizeof(md3Triangle)))
+			return NULL;
+
+		const md3Triangle *triangles = (const md3Triangle *)((const char *)surface + surface->offsetTriangles);
+		for (int tri = 0; tri < surface->numTriangles; tri++)
+			for (int vertex = 0; vertex < 3; vertex++)
+				if ((unsigned)triangles[tri].index[vertex] >= (unsigned)surface->numVerts)
+					return NULL;
+
+		material_count += surface->numShaders;
+		surfEnd += surface_size;
+	}
 
 	if (!latlnginit)
 	{
@@ -165,39 +201,9 @@ model_t *MD3_LoadModel(const char *fileName, int ztag, boolean useFloat)
 		latlnginit = true;
 	}
 
-	f = fopen(fileName, "rb");
-
-	if (!f)
-		return NULL;
-
-	retModel = (model_t*)Z_Calloc(sizeof(model_t), ztag, 0);
-
-	// find length of file
-	fseek(f, 0, SEEK_END);
-	fileLen = ftell(f);
-	fseek(f, 0, SEEK_SET);
-
-	// read in file
-	buffer = malloc(fileLen);
-	fileReadLen = fread(buffer, fileLen, 1, f);
-	fclose(f);
-
-	(void)fileReadLen; // intentionally ignore return value, per buildbot
-
-	// get pointer to file header
-	mdh = (md3modelHeader*)buffer;
-
+	retModel = Z_Calloc(sizeof *retModel, ztag, NULL);
 	retModel->numMeshes = mdh->numSurfaces;
-
-	retModel->numMaterials = 0;
-	surfEnd = 0;
-	for (i = 0; i < mdh->numSurfaces; i++)
-	{
-		md3Surface *mdS = (md3Surface*)&buffer[mdh->offsetSurfaces];
-		surfEnd += mdS->offsetEnd;
-
-		retModel->numMaterials += mdS->numShaders;
-	}
+	retModel->numMaterials = max(material_count, mdh->numSurfaces);
 
 	// Initialize materials
 	if (retModel->numMaterials <= 0) // Always at least one skin, duh
@@ -229,7 +235,7 @@ model_t *MD3_LoadModel(const char *fileName, int ztag, boolean useFloat)
 
 	retModel->meshes = (mesh_t*)Z_Calloc(sizeof(mesh_t)*retModel->numMeshes, ztag, 0);
 
-	frames = (md3Frame*)&buffer[mdh->offsetFrames];
+	frames = (const md3Frame *)(buffer + mdh->offsetFrames);
 	retModel->frameNames = (char*)Z_Calloc(mdh->numFrames*16, ztag, 0);
 	fname = retModel->frameNames;
 	for (i = 0; i < mdh->numFrames; i++)
@@ -239,65 +245,11 @@ model_t *MD3_LoadModel(const char *fileName, int ztag, boolean useFloat)
 		frames++;
 	}
 
-	matCount = 0;
-	for (i = 0, surfEnd = 0; i < mdh->numSurfaces; i++)
+	for (i = 0, surfEnd = mdh->offsetSurfaces; i < mdh->numSurfaces; i++)
 	{
 		int j;
-		md3Shader *mdShader;
-		md3Surface *mdS = (md3Surface*)&buffer[mdh->offsetSurfaces + surfEnd];
-		surfEnd += mdS->offsetEnd;
-
-		mdShader = (md3Shader*)((char*)mdS + mdS->offsetShaders);
-
-		for (j = 0; j < mdS->numShaders; j++, matCount++)
-		{
-			size_t len = strlen(mdShader[j].name);
-			mdShader[j].name[len-1] = 'z';
-			mdShader[j].name[len-2] = 'u';
-			mdShader[j].name[len-3] = 'b';
-
-			// Load material
-/*			retModel->materials[matCount].texture = Texture::ReadTexture(mdShader[j].name, ZT_TEXTURE);
-
-			if (!systemSucks)
-			{
-				// Check for a normal map...??
-				char openfilename[1024];
-				char normalMapName[1024];
-				strcpy(normalMapName, mdShader[j].name);
-				len = strlen(normalMapName);
-				char *ptr = &normalMapName[len];
-				ptr--; // z
-				ptr--; // u
-				ptr--; // b
-				ptr--; // .
-				*ptr++ = '_';
-				*ptr++ = 'n';
-				*ptr++ = '.';
-				*ptr++ = 'b';
-				*ptr++ = 'u';
-				*ptr++ = 'z';
-				*ptr++ = '\0';
-
-				sprintf(openfilename, "%s/%s", "textures", normalMapName);
-				// Convert backslashes to forward slashes
-				for (int k = 0; k < 1024; k++)
-				{
-					if (openfilename[k] == '\0')
-						break;
-
-					if (openfilename[k] == '\\')
-						openfilename[k] = '/';
-				}
-
-				Resource::resource_t *res = Resource::Open(openfilename);
-				if (res)
-				{
-					Resource::Close(res);
-					retModel->materials[matCount].lightmap = Texture::ReadTexture(normalMapName, ZT_TEXTURE);
-				}
-			}*/
-		}
+		const md3Surface *mdS = (const md3Surface *)(buffer + surfEnd);
+		surfEnd += (size_t)mdS->offsetEnd;
 
 		retModel->meshes[i].numFrames = mdS->numFrames;
 		retModel->meshes[i].numTriangles = mdS->numTriangles;
@@ -306,26 +258,26 @@ model_t *MD3_LoadModel(const char *fileName, int ztag, boolean useFloat)
 		{
 			float tempNormal[3];
 			float *uvptr;
-			md3TexCoord *mdST;
+			const md3TexCoord *mdST;
 			unsigned short *indexptr;
-			md3Triangle *mdT;
+			const md3Triangle *mdT;
 
 			retModel->meshes[i].tinyframes = (tinyframe_t*)Z_Calloc(sizeof(tinyframe_t)*mdS->numFrames, ztag, 0);
 			retModel->meshes[i].numVertices = mdS->numVerts;
 			retModel->meshes[i].uvs = (float*)Z_Malloc(sizeof(float)*2*mdS->numVerts, ztag, 0);
+			retModel->meshes[i].indices = Z_Malloc(sizeof(unsigned short) * 3 * mdS->numTriangles, ztag, 0);
 			for (j = 0; j < mdS->numFrames; j++)
 			{
 				short *vertptr;
 				char *normptr;
 				// char *tanptr;
 				int k;
-				md3Vertex *mdV = (md3Vertex*)((char*)mdS + mdS->offsetXYZNormal + (mdS->numVerts*j*sizeof(md3Vertex)));
+				const md3Vertex *mdV = (const md3Vertex *)((const char *)mdS + mdS->offsetXYZNormal + (mdS->numVerts*j*sizeof(md3Vertex)));
 				retModel->meshes[i].tinyframes[j].vertices = (short*)Z_Malloc(sizeof(short)*3*mdS->numVerts, ztag, 0);
 				retModel->meshes[i].tinyframes[j].normals = (char*)Z_Malloc(sizeof(char)*3*mdS->numVerts, ztag, 0);
 
 //				if (retModel->materials[0].lightmap)
 //					retModel->meshes[i].tinyframes[j].tangents = (char*)malloc(sizeof(char));//(char*)Z_Malloc(sizeof(char)*3*mdS->numVerts, ztag);
-				retModel->meshes[i].indices = (unsigned short*)Z_Malloc(sizeof(unsigned short) * 3 * mdS->numTriangles, ztag, 0);
 				vertptr = retModel->meshes[i].tinyframes[j].vertices;
 				normptr = retModel->meshes[i].tinyframes[j].normals;
 
@@ -354,7 +306,7 @@ model_t *MD3_LoadModel(const char *fileName, int ztag, boolean useFloat)
 			}
 
 			uvptr = (float*)retModel->meshes[i].uvs;
-			mdST = (md3TexCoord*)((char*)mdS + mdS->offsetST);
+			mdST = (const md3TexCoord *)((const char *)mdS + mdS->offsetST);
 			for (j = 0; j < mdS->numVerts; j++)
 			{
 				*uvptr = mdST[j].st[0];
@@ -364,7 +316,7 @@ model_t *MD3_LoadModel(const char *fileName, int ztag, boolean useFloat)
 			}
 
 			indexptr = retModel->meshes[i].indices;
-			mdT = (md3Triangle*)((char*)mdS + mdS->offsetTriangles);
+			mdT = (const md3Triangle *)((const char *)mdS + mdS->offsetTriangles);
 			for (j = 0; j < mdS->numTriangles; j++, mdT++)
 			{
 				// Indices
@@ -380,8 +332,8 @@ model_t *MD3_LoadModel(const char *fileName, int ztag, boolean useFloat)
 		{
 			float dataScale = 0.015624f * WUNITS;
 			float tempNormal[3];
-			md3TexCoord *mdST;
-			md3Triangle *mdT;
+			const md3TexCoord *mdST;
+			const md3Triangle *mdT;
 			float *uvptr;
 			int k;
 
@@ -393,7 +345,7 @@ model_t *MD3_LoadModel(const char *fileName, int ztag, boolean useFloat)
 			{
 				float *vertptr;
 				float *normptr;
-				md3Vertex *mdV = (md3Vertex*)((char*)mdS + mdS->offsetXYZNormal + (mdS->numVerts*j*sizeof(md3Vertex)));
+				const md3Vertex *mdV = (const md3Vertex *)((const char *)mdS + mdS->offsetXYZNormal + (mdS->numVerts*j*sizeof(md3Vertex)));
 				retModel->meshes[i].frames[j].vertices = (float*)Z_Malloc(sizeof(float)*3*mdS->numTriangles*3, ztag, 0);
 				retModel->meshes[i].frames[j].normals = (float*)Z_Malloc(sizeof(float)*3*mdS->numTriangles*3, ztag, 0);
 //				if (retModel->materials[i].lightmap)
@@ -402,7 +354,7 @@ model_t *MD3_LoadModel(const char *fileName, int ztag, boolean useFloat)
 				normptr = retModel->meshes[i].frames[j].normals;
 				retModel->meshes[i].frames[j].material = &retModel->materials[i];
 
-				mdT = (md3Triangle*)((char*)mdS + mdS->offsetTriangles);
+				mdT = (const md3Triangle *)((const char *)mdS + mdS->offsetTriangles);
 
 				for (k = 0; k < mdS->numTriangles; k++)
 				{
@@ -458,9 +410,9 @@ model_t *MD3_LoadModel(const char *fileName, int ztag, boolean useFloat)
 				}
 			}
 
-			mdST = (md3TexCoord*)((char*)mdS + mdS->offsetST);
+			mdST = (const md3TexCoord *)((const char *)mdS + mdS->offsetST);
 			uvptr = (float*)retModel->meshes[i].uvs;
-			mdT = (md3Triangle*)((char*)mdS + mdS->offsetTriangles);
+			mdT = (const md3Triangle *)((const char *)mdS + mdS->offsetTriangles);
 
 			for (k = 0; k < mdS->numTriangles; k++)
 			{
@@ -516,7 +468,6 @@ model_t *MD3_LoadModel(const char *fileName, int ztag, boolean useFloat)
 	}*/
 
 
-	free(buffer);
 
 	return retModel;
 }

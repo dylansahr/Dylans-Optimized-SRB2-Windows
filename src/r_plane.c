@@ -17,6 +17,7 @@
 #include "console.h"
 #include "m_easing.h" // For Easing_InOutSine, used in R_UpdatePlaneRipple
 #include "g_game.h"
+#include "f_finale.h"
 #include "p_setup.h" // levelflats
 #include "p_slopes.h"
 #include "r_data.h"
@@ -87,6 +88,23 @@ fixed_t *yslope;
 static INT64 xoffs, yoffs;
 static dvector3_t slope_origin, slope_u, slope_v;
 static dvector3_t slope_lightu, slope_lightv;
+static boolean filter_plane;
+static RGBA_t *title_water_colors;
+static RGBA_t title_water_blend[256 * 256];
+static boolean title_water_ripple, title_water_masked;
+static void R_DrawTitleWaterSpan(void);
+
+boolean R_IsStockTitleMap(void)
+{
+	return gamestate == GS_TITLESCREEN && titlemapinaction && gamemap == 99
+		&& lastloadedmaplumpnum != LUMPERROR && WADFILENUM(lastloadedmaplumpnum) < mainwads;
+}
+
+boolean R_IsTitleWaterPlane(INT32 flatnum)
+{
+	return R_IsStockTitleMap() && flatnum >= 0 && (size_t)flatnum < numlevelflats
+		&& !strnicmp(levelflats[flatnum].name, "GFS_CLD4", 8);
+}
 
 static void CalcSlopePlaneVectors(visplane_t *pl, fixed_t xoff, fixed_t yoff);
 static void CalcSlopeLightVectors(pslope_t *slope, fixed_t xpos, fixed_t ypos, double height, float ang, angle_t plangle);
@@ -135,6 +153,9 @@ static void R_UpdatePlaneRipple(void)
 	planeripple.offset = ((leveltime-1)*140) + ((rendertimefrac*140) / FRACUNIT);
 }
 
+static const RGBA_t *world_flat_rgba;
+static INT32 world_span_type;
+
 static void R_MapPlane(INT32 y, INT32 x1, INT32 x2)
 {
 	fixed_t distance = 0, span;
@@ -151,14 +172,15 @@ static void R_MapPlane(INT32 y, INT32 x1, INT32 x2)
 	// [RH] Notice that I dumped the caching scheme used by Doom.
 	// It did not offer any appreciable speedup.
 	distance = FixedMul(planeheight, yslope[y]);
-	span = abs(centery - y);
+	span = abs(centeryfrac - y * FRACUNIT);
 
-	if (span) // Don't divide by zero
+	if (span) // Keep the texture step and distance on the same fractional horizon.
 	{
-		ds_xstep = FixedMul(planesin, planeheight) / span;
-		ds_ystep = FixedMul(planecos, planeheight) / span;
-		ds_xstep = FixedMul(currentplane->xscale, ds_xstep);
-		ds_ystep = FixedMul(currentplane->yscale, ds_ystep);
+		const fixed_t height = projection == projectiony ? planeheight
+			: FixedMul(planeheight, FixedDiv(projectiony, projection));
+		const fixed_t step = FixedDiv(height, span);
+		ds_xstep = FixedMul(currentplane->xscale, FixedMul(planesin, step));
+		ds_ystep = FixedMul(currentplane->yscale, FixedMul(planecos, step));
 	}
 	else
 		ds_xstep = ds_ystep = FRACUNIT;
@@ -168,8 +190,10 @@ static void R_MapPlane(INT32 y, INT32 x1, INT32 x2)
 	// to step from those to the proper texture coordinate to start drawing at.
 	// That way, the texture coordinate is always calculated by its position
 	// on the screen and not by its position relative to the edge of the visplane.
-	ds_xfrac = xoffs + FixedMul(currentplane->xscale, FixedMul(planecos, distance)) + (x1 - centerx) * ds_xstep;
-	ds_yfrac = yoffs - FixedMul(currentplane->yscale, FixedMul(planesin, distance)) + (x1 - centerx) * ds_ystep;
+	const INT64 projected_u = FixedMul(currentplane->xscale, FixedMul(planecos, distance));
+	const INT64 projected_v = -(INT64)FixedMul(currentplane->yscale, FixedMul(planesin, distance));
+	ds_xfrac = xoffs + projected_u + (x1 - centerx) * ds_xstep;
+	ds_yfrac = yoffs + projected_v + (x1 - centerx) * ds_ystep;
 
 	// Water ripple effect
 	if (planeripple.active)
@@ -200,7 +224,17 @@ static void R_MapPlane(INT32 y, INT32 x1, INT32 x2)
 	ds_x1 = x1;
 	ds_x2 = x2;
 
-	spanfunc();
+	if (spanfunc != R_DrawTitleWaterSpan && R_DrawWorldPlane(world_flat_rgba, world_span_type, false, false, 0))
+		return;
+
+	if (filter_plane)
+	{
+		const INT64 midpoint = (x1 + x2) / 2 - centerx;
+		R_DrawFilteredFlatSpan_8(projected_u + midpoint * ds_xstep,
+			projected_v + midpoint * ds_ystep);
+	}
+	else
+		spanfunc();
 }
 
 static void R_MapTiltedPlane(INT32 y, INT32 x1, INT32 x2)
@@ -239,7 +273,13 @@ static void R_MapTiltedPlane(INT32 y, INT32 x1, INT32 x2)
 	ds_x1 = x1;
 	ds_x2 = x2;
 
-	spanfunc();
+	if (R_DrawWorldPlane(world_flat_rgba, world_span_type, true, false, 0))
+		return;
+
+	if (filter_plane)
+		R_DrawFilteredSlopeSpan_8();
+	else
+		spanfunc();
 }
 
 static void R_MapFogPlane(INT32 y, INT32 x1, INT32 x2)
@@ -294,20 +334,19 @@ static void R_MapTiltedFogPlane(INT32 y, INT32 x1, INT32 x2)
 	spanfunc();
 }
 
-void R_ClearFFloorClips (void)
+static void R_ResetFFloorClipArrays(void)
 {
-	INT32 i, p;
-
-	// opening / clipping determination
-	for (i = 0; i < viewwidth; i++)
+	for (INT32 p = 0; p < MAXFFLOORS; ++p)
 	{
-		for (p = 0; p < MAXFFLOORS; p++)
-		{
-			ffloor[p].f_clip[i] = (INT16)viewheight;
-			ffloor[p].c_clip[i] = -1;
-		}
+		for (INT32 x = 0; x < viewwidth; ++x)
+			ffloor[p].f_clip[x] = (INT16)viewheight;
+		memset(ffloor[p].c_clip, 0xff, viewwidth * sizeof(ffloor[p].c_clip[0]));
 	}
+}
 
+void R_ClearFFloorClips(void)
+{
+	R_ResetFFloorClipArrays();
 	numffloors = 0;
 }
 
@@ -317,7 +356,7 @@ void R_ClearFFloorClips (void)
 //
 void R_ClearPlanes(void)
 {
-	INT32 i, p;
+	INT32 i;
 
 	// opening / clipping determination
 	for (i = 0; i < viewwidth; i++)
@@ -325,12 +364,8 @@ void R_ClearPlanes(void)
 		floorclip[i] = (INT16)viewheight;
 		ceilingclip[i] = -1;
 		frontscale[i] = INT32_MAX;
-		for (p = 0; p < MAXFFLOORS; p++)
-		{
-			ffloor[p].f_clip[i] = (INT16)viewheight;
-			ffloor[p].c_clip[i] = -1;
-		}
 	}
+	R_ResetFFloorClipArrays();
 
 	for (i = 0; i < MAXVISPLANES; i++)
 	for (*freehead = visplanes[i], visplanes[i] = NULL;
@@ -636,11 +671,6 @@ static void R_DrawSkyPlane(visplane_t *pl)
 	colfunc = colfuncs[BASEDRAWFUNC];
 	dc_iscale = skyscale;
 
-
-
-
-	const double scale = (BASEVIDWIDTH / 2.0) * FRACUNIT / projectiony;
-
 	dc_colormap = colormaps;
 	dc_texturemid = skytexturemid;
 	dc_texheight = textureheight[texture]>>FRACBITS;
@@ -649,23 +679,20 @@ static void R_DrawSkyPlane(visplane_t *pl)
 	if (textures[texture]->has_holes)
 		R_MarkViewCutout();
 
-	for (INT32 x = pl->minx; x <= pl->maxx; x++)
+	const INT32 last = min(pl->maxx, viewwidth - 1);
+	for (INT32 x = max(0, pl->minx); x <= last; x++)
 	{
 		dc_yl = pl->top[x];
 		dc_yh = pl->bottom[x];
 
 		if (dc_yl <= dc_yh)
 		{
-			const INT32 angle = (pl->viewangle + textureviewangle[x]) >> ANGLETOSKYSHIFT;
-			const double ray = ((double)centerx-x) / focallengthf;
-
-
-
-			const INT64 skyfracstep = 1 + (INT64)(scale
-				/ sqrt(1.0 + ray*ray) * 4294967296.0);
+			const INT32 angle = (pl->viewangle + skycolumnangle[x]) >> ANGLETOSKYSHIFT;
 			dc_x = x;
 			dc_source = R_GetSolidTextureColumn(texture, -angle); // get negative of angle for each column to display sky correct way round! --Monster Iestyn 27/01/18
-			R_DrawSkyColumn_8(skyfracstep);
+			R_SetWorldColorColumn(R_GetTextureColumnRGBA(texture, -angle), textures[texture]->width);
+			R_DrawSkyColumn_8(skycolumnstep[x]);
+			R_SetWorldColorColumn(NULL, 0);
 		}
 	}
 }
@@ -821,6 +848,20 @@ static void DoSlopeCrossProducts(void)
 	ds_sv.z *= focallengthf;
 	ds_sz.z *= focallengthf;
 
+	if (projectiony != projection)
+	{
+		const double aspect = (double)projection / projectiony;
+		ds_su.y *= aspect;
+		ds_sv.y *= aspect;
+		ds_sz.y *= aspect;
+	}
+
+	// Use the fractional horizon for the source rows used by tilted planes.
+	const double y_offset = (double)centeryfrac / FRACUNIT - centery;
+	ds_su.z += ds_su.y * y_offset;
+	ds_sv.z += ds_sv.y * y_offset;
+	ds_sz.z += ds_sz.y * y_offset;
+
 	if (ds_solidcolor)
 		return;
 
@@ -843,6 +884,9 @@ static void DoSlopeLightCrossProduct(void)
 	DVector3_Cross(&slope_lightv, &slope_lightu, &ds_slopelight);
 
 	ds_slopelight.z *= focallengthf;
+	if (projectiony != projection)
+		ds_slopelight.y *= (double)projection / projectiony;
+	ds_slopelight.z += ds_slopelight.y * ((double)centeryfrac / FRACUNIT - centery);
 }
 
 static void CalcSlopePlaneVectors(visplane_t *pl, fixed_t xoff, fixed_t yoff)
@@ -888,6 +932,56 @@ static inline void R_AdjustSlopeCoordinatesNPO2(vector3_t *origin)
 	yoffs += (origin->y + oy);
 }
 
+// The stock title water is a single translucent plane over the distant scenery.
+static void R_UpdateTitleWaterBlend(UINT8 opacity)
+{
+	static RGBA_t palette[256];
+	static UINT8 last_opacity;
+	if (last_opacity == opacity && !memcmp(palette, pLocalPalette, sizeof palette))
+		return;
+
+	memcpy(palette, pLocalPalette, sizeof palette);
+	last_opacity = opacity;
+	for (INT32 fg = 0; fg < 256; fg++)
+	{
+		RGBA_t front = palette[fg];
+		front.s.alpha = 255;
+		for (INT32 bg = 0; bg < 256; bg++)
+		{
+			RGBA_t back = palette[bg];
+			back.s.alpha = 255;
+			title_water_blend[(fg << 8) | bg].rgba = ASTBlendPixel(back, front, AST_TRANSLUCENT, opacity);
+		}
+	}
+}
+
+static void R_DrawTitleWaterSpan(void)
+{
+	const size_t offset = (size_t)ds_y * vid.width + ds_x1;
+	const UINT8 *background = title_water_ripple ? screens[1] + offset + ds_bgofs * vid.width
+		: screens[0] + offset;
+	UINT8 *dest = screens[0] + offset;
+	RGBA_t *colors = title_water_colors + offset;
+	UINT32 u = (UINT32)ds_xfrac << nflatshiftup;
+	UINT32 v = ((UINT32)ds_yfrac + (title_water_ripple ? ds_waterofs : 0)) << nflatshiftup;
+	const UINT32 ustep = (UINT32)ds_xstep << nflatshiftup;
+	const UINT32 vstep = (UINT32)ds_ystep << nflatshiftup;
+
+	for (INT32 i = 0; i <= ds_x2 - ds_x1; i++, u += ustep, v += vstep)
+	{
+		const UINT8 texel = ds_source[((v >> nflatyshift) & nflatmask) | (u >> nflatxshift)];
+		if (title_water_masked && texel == TRANSPARENTPIXEL)
+			continue;
+
+		const UINT8 bg = background[i];
+		const UINT32 blend = (ds_colormap[texel] << 8) | bg;
+		colors[i] = title_water_blend[blend];
+		// Keep the indexed copy available for classic wipes and effects.
+		dest[i] = title_water_ripple ? ds_colormap[ds_transmap[(texel << 8) | bg]]
+			: ds_transmap[blend];
+	}
+}
+
 void R_DrawSinglePlane(visplane_t *pl)
 {
 	INT32 light = 0;
@@ -909,6 +1003,7 @@ void R_DrawSinglePlane(visplane_t *pl)
 	ds_powersoftwo = ds_solidcolor = ds_fog = false;
 
 	planeripple.active = false;
+	const boolean title_water = pl->ffloor && R_IsTitleWaterPlane(pl->picnum);
 
 	if (pl->polyobj)
 	{
@@ -949,23 +1044,19 @@ void R_DrawSinglePlane(visplane_t *pl)
 				}
 			}
 
-			if (pl->ffloor->fofflags & FOF_TRANSLUCENT)
+			if ((pl->ffloor->fofflags & FOF_TRANSLUCENT)
+				&& (!title_water || cv_titlewaterreflections.value))
 			{
-				spanfunctype = (pl->ffloor->fofflags & FOF_SPLAT) ? SPANDRAWFUNC_TRANSSPLAT : SPANDRAWFUNC_TRANS;
+				if (!R_GetSoftwareFOFBlend(pl->ffloor->blend, pl->ffloor->alpha, &ds_transmap))
+					return;
 
-				// Hacked up support for alpha value in software mode Tails 09-24-2002
-				// ...unhacked by toaster 04-01-2021, re-hacked a little by sphere 19-11-2021
-				{
-					INT32 trans = (10*((256+12) - pl->ffloor->alpha))/255;
-					if (trans >= 10)
-						return; // Don't even draw it
-					if (pl->ffloor->blend) // additive, (reverse) subtractive, modulative
-						ds_transmap = R_GetBlendTable(pl->ffloor->blend, trans);
-					else if (!(ds_transmap = R_GetTranslucencyTable(trans)) || trans == 0)
-						spanfunctype = SPANDRAWFUNC_SPLAT; // Opaque, but allow transparent flat pixels
-				}
+				if (ds_transmap)
+					spanfunctype = (pl->ffloor->fofflags & FOF_SPLAT) ? SPANDRAWFUNC_TRANSSPLAT : SPANDRAWFUNC_TRANS;
+				else
+					spanfunctype = SPANDRAWFUNC_SPLAT;
 
-				if ((spanfunctype == SPANDRAWFUNC_SPLAT) || (pl->extra_colormap && (pl->extra_colormap->flags & CMF_FOG)))
+				if (cv_swlook.value || spanfunctype == SPANDRAWFUNC_SPLAT
+					|| (pl->extra_colormap && (pl->extra_colormap->flags & CMF_FOG)))
 					light = (pl->lightlevel >> LIGHTSEGSHIFT);
 				else // TODO: 2.3: Make transparent FOF planes use light level instead of always being fullbright
 					light = LIGHTLEVELS-1;
@@ -978,7 +1069,7 @@ void R_DrawSinglePlane(visplane_t *pl)
 			}
 			else light = (pl->lightlevel >> LIGHTSEGSHIFT);
 
-			if (pl->ffloor->fofflags & FOF_RIPPLE && !ds_fog)
+			if (cv_swwatereffects.value && (pl->ffloor->fofflags & FOF_RIPPLE) && !ds_fog)
 			{
 				planeripple.active = true;
 
@@ -1006,6 +1097,7 @@ void R_DrawSinglePlane(visplane_t *pl)
 			light = (pl->lightlevel >> LIGHTSEGSHIFT);
 	}
 
+	world_flat_rgba = NULL;
 	if (ds_fog)
 	{
 		// Since all fog planes do is apply a colormap, it's not required
@@ -1021,7 +1113,9 @@ void R_DrawSinglePlane(visplane_t *pl)
 		if (ds_source == NULL)
 			return;
 
-		texture_t *texture = textures[R_GetTextureNumForFlat(levelflat)];
+		const INT32 texnum = R_GetTextureNumForFlat(levelflat);
+		texture_t *texture = textures[texnum];
+		world_flat_rgba = R_GetTextureRGBA(texnum);
 		ds_flatwidth = texture->width;
 		ds_flatheight = texture->height;
 		if (texture->flat_has_holes && !pl->ffloor && !pl->polyobj)
@@ -1139,6 +1233,11 @@ void R_DrawSinglePlane(visplane_t *pl)
 		planezlight = zlight[light];
 	}
 
+	filter_plane = !planeripple.active
+		&& (spanfunctype == BASEDRAWFUNC || spanfunctype == SPANDRAWFUNC_TILTED)
+		&& (cv_swtexturefilter.value || cv_swanisotropic.value);
+
+	world_span_type = spanfunctype;
 	// Set the span drawer
 	if (!ds_powersoftwo)
 	{
@@ -1149,6 +1248,21 @@ void R_DrawSinglePlane(visplane_t *pl)
 	}
 	else
 		spanfunc = spanfuncs[spanfunctype];
+
+	if (title_water && ds_powersoftwo && topleft == screens[0]
+		&& pl->ffloor->blend <= AST_TRANSLUCENT
+		&& (spanfunctype == SPANDRAWFUNC_TRANS || spanfunctype == SPANDRAWFUNC_TRANSSPLAT
+			|| spanfunctype == SPANDRAWFUNC_WATER))
+	{
+		title_water_colors = V_GetSoftwareTitleColors();
+		if (title_water_colors)
+		{
+			R_UpdateTitleWaterBlend((UINT8)min(pl->ffloor->alpha, 255));
+			title_water_ripple = spanfunctype == SPANDRAWFUNC_WATER;
+			title_water_masked = spanfunctype != SPANDRAWFUNC_TRANS;
+			spanfunc = R_DrawTitleWaterSpan;
+		}
+	}
 
 	// set the maximum value for unsigned
 	pl->top[pl->maxx+1] = 0xffff;

@@ -23,6 +23,9 @@
 #include "hw_clip.h"
 
 #include "../i_video.h"
+#ifdef HAVE_NATIVE_VULKAN
+#include "vulkan/vk_driver.h"
+#endif
 #include "../v_video.h"
 #include "../p_local.h"
 #include "../p_setup.h"
@@ -97,7 +100,12 @@ static boolean HWR_FindLinePortalDestination(line_t *start, line_t **result);
 
 static inline boolean HWR_VisuportalsActive(void)
 {
-	return cv_glvisuportals.value && !hwr_portal_pass;
+	const boolean supported = rendermode == render_opengl
+#ifdef HAVE_NATIVE_VULKAN
+		|| (rendermode == render_vulkan && VK_HasVisuportals())
+#endif
+		;
+	return supported && cv_glvisuportals.value && !hwr_portal_pass;
 }
 
 static inline boolean HWR_PortalSurfaceActive(void)
@@ -241,6 +249,7 @@ boolean gl_maploaded = false;
 boolean gl_sessioncommandsadded = false;
 // false if shaders have not been initialized yet, or if shaders are not available
 boolean gl_shadersavailable = false;
+static consvar_t cv_glspritebillboarding;
 
 // Whether the internal state is set to palette rendering or not.
 static boolean gl_palette_rendering_state = false;
@@ -336,6 +345,10 @@ static angle_t HWR_PointToAngleCached(fixed_t x, fixed_t y)
 // Returns true if shaders can be used.
 boolean HWR_UseShader(void)
 {
+#ifdef HAVE_NATIVE_VULKAN
+	if (rendermode == render_vulkan)
+		return cv_glshaders.value != 0;
+#endif
 	return (cv_glshaders.value && gl_shadersavailable);
 }
 
@@ -344,54 +357,35 @@ static boolean HWR_IsWireframeMode(void)
 	return (cv_glwireframe.value && cv_debug);
 }
 
+RGBA_t HWR_ModulatedLight(UINT8 light_level, const extracolormap_t *colormap)
+{
+	const RGBA_t tint = {.rgba = colormap ? (UINT32)colormap->rgba : 0x00000000};
+	const RGBA_t fade = {.rgba = colormap ? (UINT32)colormap->fadergba : 0xFF000000};
+	// Shaderless hardware lighting modulates the original RGB texture.
+	const float tint_strength = (float)(sqrt((float)tint.s.alpha / 10.2) * 48) / 255.0f;
+	const float fade_strength = (float)(sqrt(255 - light_level) * 12) / 255.0f;
+	const float tint_alpha = min(max(tint_strength, 0.0f), 1.0f);
+	const float fade_alpha = min(max(fade_strength, 0.0f), 1.0f);
+	const float red = tint.s.red * tint_alpha + 255.0f * (1.0f - tint_alpha);
+	const float green = tint.s.green * tint_alpha + 255.0f * (1.0f - tint_alpha);
+	const float blue = tint.s.blue * tint_alpha + 255.0f * (1.0f - tint_alpha);
+	return (RGBA_t){.s = {
+		(UINT8)(fade.s.red * fade_alpha + red * (1.0f - fade_alpha)),
+		(UINT8)(fade.s.green * fade_alpha + green * (1.0f - fade_alpha)),
+		(UINT8)(fade.s.blue * fade_alpha + blue * (1.0f - fade_alpha)),
+		255
+	}};
+}
+
 void HWR_Lighting(FSurfaceInfo *Surface, INT32 light_level, extracolormap_t *colormap)
 {
-	RGBA_t poly_color, tint_color, fade_color;
-
-	poly_color.rgba = 0xFFFFFFFF;
-	tint_color.rgba = (colormap != NULL) ? (UINT32)colormap->rgba : 0x00000000;
-	fade_color.rgba = (colormap != NULL) ? (UINT32)colormap->fadergba : 0xFF000000;
-
-
+	RGBA_t poly_color = {.rgba = 0xFFFFFFFF};
+	RGBA_t tint_color = {.rgba = colormap ? (UINT32)colormap->rgba : 0x00000000};
+	RGBA_t fade_color = {.rgba = colormap ? (UINT32)colormap->fadergba : 0xFF000000};
 
 	light_level = min(max(light_level, 0), 255);
-
-	// Crappy backup coloring if you can't do shaders
 	if (!HWR_UseShader())
-	{
-		// be careful, this may get negative for high lightlevel values.
-		float tint_alpha, fade_alpha;
-		float red, green, blue;
-
-		red = (float)poly_color.s.red;
-		green = (float)poly_color.s.green;
-		blue = (float)poly_color.s.blue;
-
-		// 48 is just an arbritrary value that looked relatively okay.
-		tint_alpha = (float)(sqrt((float)tint_color.s.alpha / 10.2) * 48) / 255.0f;
-
-		// 8 is roughly the brightness of the "close" color in Software, and 16 the brightness of the "far" color.
-		// 8 is too bright for dark levels, and 16 is too dark for bright levels.
-		// 12 is the compromise value. It doesn't look especially good anywhere, but it's the most balanced.
-		// (Also, as far as I can tell, fade_color's alpha is actually not used in Software, so we only use light level.)
-		fade_alpha = (float)(sqrt(255-light_level) * 12) / 255.0f;
-
-		// Clamp the alpha values
-		tint_alpha = min(max(tint_alpha, 0.0f), 1.0f);
-		fade_alpha = min(max(fade_alpha, 0.0f), 1.0f);
-
-		red = (tint_color.s.red * tint_alpha) + (red * (1.0f - tint_alpha));
-		green = (tint_color.s.green * tint_alpha) + (green * (1.0f - tint_alpha));
-		blue = (tint_color.s.blue * tint_alpha) + (blue * (1.0f - tint_alpha));
-
-		red = (fade_color.s.red * fade_alpha) + (red * (1.0f - fade_alpha));
-		green = (fade_color.s.green * fade_alpha) + (green * (1.0f - fade_alpha));
-		blue = (fade_color.s.blue * fade_alpha) + (blue * (1.0f - fade_alpha));
-
-		poly_color.s.red = (UINT8)red;
-		poly_color.s.green = (UINT8)green;
-		poly_color.s.blue = (UINT8)blue;
-	}
+		poly_color = HWR_ModulatedLight((UINT8)light_level, colormap);
 
 	V_CubeApply(&tint_color.s.red, &tint_color.s.green, &tint_color.s.blue);
 	V_CubeApply(&fade_color.s.red, &fade_color.s.green, &fade_color.s.blue);
@@ -415,7 +409,7 @@ UINT8 HWR_FogBlockAlpha(INT32 light, extracolormap_t *colormap) // Let's see if 
 
 	realcolor.rgba = (colormap != NULL) ? colormap->rgba : 0x00000000;
 
-	if (cv_glshaders.value && gl_shadersavailable)
+	if (HWR_UseShader())
 	{
 		surfcolor.s.alpha = (255 - light);
 	}
@@ -3146,7 +3140,8 @@ static void HWR_RenderFFloorPlanes(subsector_t *sub, extrasubsector_t *xsub,
 					                       alpha, rover->master->frontsector, PF_Fog|PF_NoTexture,
 										   true, rover->master->frontsector->extra_colormap);
 				}
-				else if ((rover->fofflags & FOF_TRANSLUCENT && !((rover->fofflags & FOF_SPLAT) && rover->alpha >= 255)) || rover->blend) // SoM: Flags are more efficient
+				else if (((rover->fofflags & FOF_TRANSLUCENT && !((rover->fofflags & FOF_SPLAT) && rover->alpha >= 255)) || rover->blend)
+					&& (cv_titlewaterreflections.value || !R_IsTitleWaterPlane(*rover->bottompic)))
 				{
 					light = R_GetPlaneLight(gl_frontsector, centerHeight, viewz < bottomCullHeight ? true : false);
 
@@ -3192,7 +3187,8 @@ static void HWR_RenderFFloorPlanes(subsector_t *sub, extrasubsector_t *xsub,
 					                       alpha, rover->master->frontsector, PF_Fog|PF_NoTexture,
 										   true, rover->master->frontsector->extra_colormap);
 				}
-				else if ((rover->fofflags & FOF_TRANSLUCENT && !((rover->fofflags & FOF_SPLAT) && rover->alpha >= 255)) || rover->blend)
+				else if (((rover->fofflags & FOF_TRANSLUCENT && !((rover->fofflags & FOF_SPLAT) && rover->alpha >= 255)) || rover->blend)
+					&& (cv_titlewaterreflections.value || !R_IsTitleWaterPlane(*rover->toppic)))
 				{
 					light = R_GetPlaneLight(gl_frontsector, centerHeight, viewz < topCullHeight ? true : false);
 
@@ -3532,7 +3528,17 @@ static gl_vissprite_t *HWR_NewVisSprite(void)
 		? &gl_overflowsprite : HWR_GetVisSprite(gl_visspritecount++);
 
 	vis->maptilted = false;
+	vis->rolled = false;
+	vis->gpatch = NULL;
+	vis->patchlump = LUMPERROR;
 	return vis;
+}
+
+patch_t *HWR_GetVisSpritePatch(gl_vissprite_t *spr)
+{
+	if (!spr->gpatch && spr->patchlump != LUMPERROR)
+		spr->gpatch = W_CacheHardwareSprite(spr->patchlump);
+	return spr->gpatch;
 }
 
 // A hack solution for transparent surfaces appearing on top of linkdraw sprites.
@@ -3541,10 +3547,13 @@ static gl_vissprite_t *HWR_NewVisSprite(void)
 // NOTE: This will no longer be necessary once full translucent sorting is implemented, where
 // translucent sprites and surfaces are sorted together.
 
+enum { MAX_SPRITE_LIGHT_VERTICES = 9 };
+
 typedef struct
 {
-	FOutVector verts[4];
+	FOutVector verts[MAX_SPRITE_LIGHT_VERTICES];
 	gl_vissprite_t *spr;
+	FUINT count;
 } zbuffersprite_t;
 
 // this list is used to store data about linkdraw sprites
@@ -3579,15 +3588,16 @@ static UINT32 nestedportal_savedspritecount;
 static boolean hwr_replaying_portal_translucency = false;
 
 // add the necessary data to the list for delayed z-buffer drawing
-static void HWR_LinkDrawHackAdd(FOutVector *verts, gl_vissprite_t *spr)
+static void HWR_LinkDrawHackAdd(const FOutVector *verts, FUINT count, gl_vissprite_t *spr)
 {
 	if (hwr_replaying_portal_translucency)
 		return;
 
 	if (linkdrawcount < MAXVISSPRITES)
 	{
-		memcpy(linkdrawlist[linkdrawcount].verts, verts, sizeof(FOutVector) * 4);
+		memcpy(linkdrawlist[linkdrawcount].verts, verts, sizeof(*verts) * count);
 		linkdrawlist[linkdrawcount].spr = spr;
+		linkdrawlist[linkdrawcount].count = count;
 		linkdrawcount++;
 	}
 }
@@ -3607,7 +3617,8 @@ static void HWR_LinkDrawHackFinish(void)
 	{
 		// draw sprite shape, only to z-buffer
 		HWR_GetSpritePatch(linkdrawlist[i].spr->gpatch);
-		HWR_ProcessPolygon(&surf, linkdrawlist[i].verts, 4, PF_Translucent|PF_Occlude|PF_Invisible, 0, false);
+		HWR_ProcessPolygon(&surf, linkdrawlist[i].verts, linkdrawlist[i].count,
+			PF_Translucent|PF_Occlude|PF_Invisible, 0, false);
 	}
 	// reset list
 	linkdrawcount = 0;
@@ -4092,9 +4103,68 @@ static boolean HWR_ShouldDeferTranslucentSprite(gl_vissprite_t *spr)
 	return HWR_TranslucentFOFSpriteRelation(spr) == HWR_FOFSPRITE_SAME_SIDE;
 }
 
+static float HWR_SpriteLightDistance(const FOutVector *vertex, const lightlist_t *light)
+{
+	return vertex->y - FIXED_TO_FLOAT(P_GetLightZAt(light, FLOAT_TO_FIXED(vertex->x), FLOAT_TO_FIXED(vertex->z)));
+}
+
+static FUINT HWR_ClipSpriteAtLight(const FOutVector *vertices, FUINT count, FOutVector *clipped,
+	const lightlist_t *light, boolean above)
+{
+	const float direction = above ? 1.0f : -1.0f;
+	FUINT kept = 0;
+	boolean inside = false;
+	const FOutVector *previous = &vertices[count - 1];
+	float previousDistance = direction * HWR_SpriteLightDistance(previous, light);
+
+	for (FUINT i = 0; i < count; i++)
+	{
+		const FOutVector *vertex = &vertices[i];
+		const float distance = direction * HWR_SpriteLightDistance(vertex, light);
+
+		if ((previousDistance > 0.0f && distance < 0.0f)
+			|| (previousDistance < 0.0f && distance > 0.0f))
+		{
+			const float fraction = previousDistance / (previousDistance - distance);
+			FOutVector *edge = &clipped[kept++];
+			edge->x = previous->x + (vertex->x - previous->x) * fraction;
+			edge->y = previous->y + (vertex->y - previous->y) * fraction;
+			edge->z = previous->z + (vertex->z - previous->z) * fraction;
+			edge->s = previous->s + (vertex->s - previous->s) * fraction;
+			edge->t = previous->t + (vertex->t - previous->t) * fraction;
+		}
+		if (distance >= 0.0f)
+			clipped[kept++] = *vertex;
+		inside |= distance > 0.0f;
+		previous = vertex;
+		previousDistance = distance;
+	}
+
+	return above || inside ? kept : 0;
+}
+
+static FUINT HWR_ClipRolledSpriteBand(const FOutVector *quad, FOutVector *band, const lightlist_t *list,
+	INT32 index, INT32 lightCount)
+{
+	FOutVector topClipped[MAX_SPRITE_LIGHT_VERTICES];
+	FUINT count = 4;
+
+	if (index > 0)
+	{
+		count = HWR_ClipSpriteAtLight(quad, count, topClipped, &list[index], false);
+		quad = topClipped;
+	}
+	if (count < 3)
+		return 0;
+	if (index + 1 < lightCount)
+		return HWR_ClipSpriteAtLight(quad, count, band, &list[index + 1], true);
+	memcpy(band, quad, count * sizeof(*band));
+	return count;
+}
+
 static void HWR_SplitSprite(gl_vissprite_t *spr)
 {
-	FOutVector wallVerts[4];
+	FOutVector wallVerts[MAX_SPRITE_LIGHT_VERTICES];
 	FOutVector baseWallVerts[4]; // This is what the verts should end up as
 	patch_t *gpatch;
 	FSurfaceInfo Surf;
@@ -4120,7 +4190,7 @@ static void HWR_SplitSprite(gl_vissprite_t *spr)
 	fixed_t temp;
 	fixed_t v1x, v1y, v2x, v2y;
 
-	gpatch = spr->gpatch;
+	gpatch = HWR_GetVisSpritePatch(spr);
 	if (!gpatch)
 		return;
 
@@ -4129,13 +4199,18 @@ static void HWR_SplitSprite(gl_vissprite_t *spr)
 	//Hurdler: 25/04/2000: now support colormap in hardware mode
 	HWR_GetMappedSpritePatch(gpatch, spr->colormap);
 
-	baseWallVerts[0].x = baseWallVerts[3].x = spr->x1;
-	baseWallVerts[2].x = baseWallVerts[1].x = spr->x2;
-	baseWallVerts[0].z = baseWallVerts[3].z = spr->z1;
-	baseWallVerts[1].z = baseWallVerts[2].z = spr->z2;
+	if (spr->rolled)
+		memcpy(baseWallVerts, spr->spritequad, sizeof baseWallVerts);
+	else
+	{
+		baseWallVerts[0].x = baseWallVerts[3].x = spr->x1;
+		baseWallVerts[2].x = baseWallVerts[1].x = spr->x2;
+		baseWallVerts[0].z = baseWallVerts[3].z = spr->z1;
+		baseWallVerts[1].z = baseWallVerts[2].z = spr->z2;
 
-	baseWallVerts[2].y = baseWallVerts[3].y = spr->gzt;
-	baseWallVerts[0].y = baseWallVerts[1].y = spr->gz;
+		baseWallVerts[2].y = baseWallVerts[3].y = spr->gzt;
+		baseWallVerts[0].y = baseWallVerts[1].y = spr->gz;
+	}
 
 	v1x = FLOAT_TO_FIXED(spr->x1);
 	v1y = FLOAT_TO_FIXED(spr->z1);
@@ -4169,20 +4244,22 @@ static void HWR_SplitSprite(gl_vissprite_t *spr)
 	if (spr->dispoffset) {
 		float co = -gl_viewcos*(0.05f*spr->dispoffset);
 		float si = -gl_viewsin*(0.05f*spr->dispoffset);
-		baseWallVerts[0].z = baseWallVerts[3].z = baseWallVerts[0].z+si;
-		baseWallVerts[1].z = baseWallVerts[2].z = baseWallVerts[1].z+si;
-		baseWallVerts[0].x = baseWallVerts[3].x = baseWallVerts[0].x+co;
-		baseWallVerts[1].x = baseWallVerts[2].x = baseWallVerts[1].x+co;
+		for (INT32 vertex = 0; vertex < 4; vertex++)
+		{
+			baseWallVerts[vertex].z += si;
+			baseWallVerts[vertex].x += co;
+		}
 	}
 
 	// Let dispoffset work first since this adjust each vertex
-	HWR_RotateSpritePolyToAim(spr, baseWallVerts, false);
+	if (!spr->rolled)
+		HWR_RotateSpritePolyToAim(spr, baseWallVerts, false);
 
-	realtop = top = baseWallVerts[3].y;
+	realtop = top = spr->rolled ? spr->gzt : baseWallVerts[3].y;
 	realbot = bot = baseWallVerts[0].y;
 	ttop = baseWallVerts[3].t;
 	tbot = baseWallVerts[0].t;
-	tmult = (tbot - ttop) / (top - bot);
+	tmult = spr->rolled ? 0.0f : (tbot - ttop) / (top - bot);
 
 	endrealtop = endtop = baseWallVerts[2].y;
 	endrealbot = endbot = baseWallVerts[1].y;
@@ -4275,7 +4352,8 @@ static void HWR_SplitSprite(gl_vissprite_t *spr)
 
 	for (i = 0; i < sector->numlights; i++)
 	{
-		if (endtop < endrealbot && top < realbot)
+		FUINT count = 4;
+		if (!spr->rolled && endtop < endrealbot && top < realbot)
 			return;
 
 		// even if we aren't changing colormap or lightlevel, we still need to continue drawing down the sprite
@@ -4287,77 +4365,83 @@ static void HWR_SplitSprite(gl_vissprite_t *spr)
 				colormap = *list[i].extra_colormap;
 		}
 
-		if (i + 1 < sector->numlights)
+		if (spr->rolled)
 		{
-			temp = P_GetLightZAt(&list[i+1], v1x, v1y);
-			bheight = FIXED_TO_FLOAT(temp);
-			temp = P_GetLightZAt(&list[i+1], v2x, v2y);
-			endbheight = FIXED_TO_FLOAT(temp);
+			count = HWR_ClipRolledSpriteBand(baseWallVerts, wallVerts, list, i, sector->numlights);
+			if (count < 3)
+				continue;
 		}
 		else
 		{
-			bheight = realbot;
-			endbheight = endrealbot;
-		}
+			if (i + 1 < sector->numlights)
+			{
+				temp = P_GetLightZAt(&list[i+1], v1x, v1y);
+				bheight = FIXED_TO_FLOAT(temp);
+				temp = P_GetLightZAt(&list[i+1], v2x, v2y);
+				endbheight = FIXED_TO_FLOAT(temp);
+			}
+			else
+			{
+				bheight = realbot;
+				endbheight = endrealbot;
+			}
 
-		if (endbheight >= endtop && bheight >= top)
-			continue;
+			if (endbheight >= endtop && bheight >= top)
+				continue;
 
-		bot = bheight;
+			// Keep each light band inside the sprite, including where a slope crosses only one edge.
+			bot = min(max(bheight, realbot), top);
+			endbot = min(max(endbheight, endrealbot), endtop);
 
-		if (bot < realbot)
-			bot = realbot;
+			wallVerts[3].t = ttop + ((realtop - top) * tmult);
+			wallVerts[2].t = ttop + ((endrealtop - endtop) * tmult);
+			wallVerts[0].t = ttop + ((realtop - bot) * tmult);
+			wallVerts[1].t = ttop + ((endrealtop - endbot) * tmult);
 
-		endbot = endbheight;
+			wallVerts[3].y = top;
+			wallVerts[2].y = endtop;
+			wallVerts[0].y = bot;
+			wallVerts[1].y = endbot;
 
-		if (endbot < endrealbot)
-			endbot = endrealbot;
+			// The x and y only need to be adjusted in the case that it's not a papersprite
+			if (cv_glspritebillboarding.value
+				&& spr->mobj && !R_ThingIsPaperSprite(spr->mobj))
+			{
+				// Get the x and z of the vertices so billboarding draws correctly
+				realheight = realbot - realtop;
+				endrealheight = endrealbot - endrealtop;
+				heightmult = (realtop - top) / realheight;
+				wallVerts[3].x = baseWallVerts[3].x + (baseWallVerts[3].x - baseWallVerts[0].x) * heightmult;
+				wallVerts[3].z = baseWallVerts[3].z + (baseWallVerts[3].z - baseWallVerts[0].z) * heightmult;
 
-		wallVerts[3].t = ttop + ((realtop - top) * tmult);
-		wallVerts[2].t = ttop + ((endrealtop - endtop) * tmult);
-		wallVerts[0].t = ttop + ((realtop - bot) * tmult);
-		wallVerts[1].t = ttop + ((endrealtop - endbot) * tmult);
+				heightmult = (endrealtop - endtop) / endrealheight;
+				wallVerts[2].x = baseWallVerts[2].x + (baseWallVerts[2].x - baseWallVerts[1].x) * heightmult;
+				wallVerts[2].z = baseWallVerts[2].z + (baseWallVerts[2].z - baseWallVerts[1].z) * heightmult;
 
-		wallVerts[3].y = top;
-		wallVerts[2].y = endtop;
-		wallVerts[0].y = bot;
-		wallVerts[1].y = endbot;
+				heightmult = (realtop - bot) / realheight;
+				wallVerts[0].x = baseWallVerts[3].x + (baseWallVerts[3].x - baseWallVerts[0].x) * heightmult;
+				wallVerts[0].z = baseWallVerts[3].z + (baseWallVerts[3].z - baseWallVerts[0].z) * heightmult;
 
-		// The x and y only need to be adjusted in the case that it's not a papersprite
-		if (cv_glspritebillboarding.value
-			&& spr->mobj && !R_ThingIsPaperSprite(spr->mobj))
-		{
-			// Get the x and z of the vertices so billboarding draws correctly
-			realheight = realbot - realtop;
-			endrealheight = endrealbot - endrealtop;
-			heightmult = (realtop - top) / realheight;
-			wallVerts[3].x = baseWallVerts[3].x + (baseWallVerts[3].x - baseWallVerts[0].x) * heightmult;
-			wallVerts[3].z = baseWallVerts[3].z + (baseWallVerts[3].z - baseWallVerts[0].z) * heightmult;
+				heightmult = (endrealtop - endbot) / endrealheight;
+				wallVerts[1].x = baseWallVerts[2].x + (baseWallVerts[2].x - baseWallVerts[1].x) * heightmult;
+				wallVerts[1].z = baseWallVerts[2].z + (baseWallVerts[2].z - baseWallVerts[1].z) * heightmult;
+			}
 
-			heightmult = (endrealtop - endtop) / endrealheight;
-			wallVerts[2].x = baseWallVerts[2].x + (baseWallVerts[2].x - baseWallVerts[1].x) * heightmult;
-			wallVerts[2].z = baseWallVerts[2].z + (baseWallVerts[2].z - baseWallVerts[1].z) * heightmult;
-
-			heightmult = (realtop - bot) / realheight;
-			wallVerts[0].x = baseWallVerts[3].x + (baseWallVerts[3].x - baseWallVerts[0].x) * heightmult;
-			wallVerts[0].z = baseWallVerts[3].z + (baseWallVerts[3].z - baseWallVerts[0].z) * heightmult;
-
-			heightmult = (endrealtop - endbot) / endrealheight;
-			wallVerts[1].x = baseWallVerts[2].x + (baseWallVerts[2].x - baseWallVerts[1].x) * heightmult;
-			wallVerts[1].z = baseWallVerts[2].z + (baseWallVerts[2].z - baseWallVerts[1].z) * heightmult;
+			top = bot;
+			endtop = endbot;
 		}
 
 		HWR_Lighting(&Surf, lightlevel, colormap);
 
 		Surf.PolyColor.s.alpha = alpha;
 
-		HWR_ProcessPolygon(&Surf, wallVerts, 4, blend|PF_Modulated, shader, false);
+		HWR_ProcessPolygon(&Surf, wallVerts, count, blend|PF_Modulated, shader, false);
 		if (use_linkdraw_hack && !fof_orders_linkdraw)
-			HWR_LinkDrawHackAdd(wallVerts, spr);
-
-		top = bot;
-		endtop = endbot;
+			HWR_LinkDrawHackAdd(wallVerts, count, spr);
 	}
+
+	if (spr->rolled)
+		return;
 
 	bot = realbot;
 	endbot = endrealbot;
@@ -4381,12 +4465,12 @@ static void HWR_SplitSprite(gl_vissprite_t *spr)
 
 	HWR_ProcessPolygon(&Surf, wallVerts, 4, blend|PF_Modulated, shader, false);
 	if (use_linkdraw_hack && !fof_orders_linkdraw)
-		HWR_LinkDrawHackAdd(wallVerts, spr);
+		HWR_LinkDrawHackAdd(wallVerts, 4, spr);
 }
 
 static void HWR_DrawBoundingBox(gl_vissprite_t *vis)
 {
-	FOutVector v[24];
+	FOutVector v[24] = {0};
 	FSurfaceInfo Surf = {0};
 	RGBA_t *palette = HWR_GetTexturePalette();
 
@@ -4438,17 +4522,34 @@ static void HWR_DrawBoundingBox(gl_vissprite_t *vis)
 //                  : (monsters, bonuses, weapons, lights, ...)
 // Returns          :
 // -----------------+
-static boolean HWR_IsLayeredSignPart(const mobj_t *mobj)
+typedef enum
+{
+	HWR_SIGN_NONE,
+	HWR_SIGN_POST,
+	HWR_SIGN_BOARD,
+	HWR_SIGN_FACE
+} hwr_sign_layer_t;
+
+static hwr_sign_layer_t HWR_SignLayer(const mobj_t *mobj)
 {
 	if (!mobj)
-		return false;
+		return HWR_SIGN_NONE;
 
-	if (mobj->type == MT_SIGN)
-		return mobj->tracer && mobj->tracer->type == MT_OVERLAY;
+	if (mobj->type == MT_SIGN && mobj->tracer && mobj->tracer->type == MT_OVERLAY)
+		return HWR_SIGN_POST;
 
-	return mobj->type == MT_OVERLAY
-		&& mobj->target && mobj->target->type == MT_SIGN
-		&& mobj->target->tracer == mobj;
+	if (mobj->type != MT_OVERLAY || !mobj->target || mobj->target->tracer != mobj)
+		return HWR_SIGN_NONE;
+
+	const mobj_t *target = mobj->target;
+	if (target->type == MT_SIGN)
+		return HWR_SIGN_BOARD;
+
+	if (target->type == MT_OVERLAY && target->target
+		&& target->target->type == MT_SIGN && target->target->tracer == target)
+		return HWR_SIGN_FACE;
+
+	return HWR_SIGN_NONE;
 }
 
 static void HWR_DrawSprite(gl_vissprite_t *spr)
@@ -4470,13 +4571,7 @@ static void HWR_DrawSprite(gl_vissprite_t *spr)
 		return;
 	}
 
-	// cache sprite graphics
-	//12/12/99: Hurdler:
-	//          OK, I don't change anything for MD2 support because I want to be
-	//          sure to do it the right way. So actually, we keep normal sprite
-	//          in memory and we add the md2 model if it exists for that sprite
-
-	gpatch = spr->gpatch;
+	gpatch = HWR_GetVisSpritePatch(spr);
 	if (!gpatch)
 		return;
 
@@ -4597,8 +4692,8 @@ static void HWR_DrawSprite(gl_vissprite_t *spr)
 				wallVerts[i].y = FIXED_TO_FLOAT(spr->gz) + zoffset;
 		}
 	}
-	else if (spr->maptilted)
-		memcpy(wallVerts, spr->mapquad, sizeof wallVerts);
+	else if (spr->maptilted || spr->rolled)
+		memcpy(wallVerts, spr->spritequad, sizeof wallVerts);
 	else
 	{
 		// these were already scaled in HWR_ProjectSprite
@@ -4651,7 +4746,7 @@ static void HWR_DrawSprite(gl_vissprite_t *spr)
 		}
 
 
-		if (!spr->maptilted)
+		if (!(spr->maptilted || spr->rolled))
 			HWR_RotateSpritePolyToAim(spr, wallVerts, false);
 	}
 
@@ -4706,8 +4801,7 @@ static void HWR_DrawSprite(gl_vissprite_t *spr)
 		const boolean linkdraw = (spr->mobj->flags2 & MF2_LINKDRAW) && spr->mobj->tracer;
 		const boolean fof_orders_linkdraw =
 			HWR_TranslucentFOFSpriteRelation(spr) != HWR_FOFSPRITE_UNRELATED;
-		const boolean layered_sign_base = spr->mobj->type == MT_SIGN
-			&& HWR_IsLayeredSignPart(spr->mobj);
+		const boolean layered_sign_base = HWR_SignLayer(spr->mobj) == HWR_SIGN_POST;
 		fixed_t newalpha = HWR_GetSpriteAlpha(spr->mobj);
 
 		// if sprite has linkdraw, then dont write to z-buffer (by not using PF_Occlude)
@@ -4774,7 +4868,7 @@ static void HWR_DrawSprite(gl_vissprite_t *spr)
 
 		HWR_ProcessPolygon(&Surf, wallVerts, 4, blend|PF_Modulated, shader, false);
 		if (use_linkdraw_hack && !fof_orders_linkdraw)
-			HWR_LinkDrawHackAdd(wallVerts, spr);
+			HWR_LinkDrawHackAdd(wallVerts, 4, spr);
 	}
 }
 
@@ -5491,19 +5585,14 @@ static void HWR_CreateDrawNodes(void)
 
 static boolean hwr_depth_only_sprites = false;
 
+static boolean HWR_UseModels(void)
+{
+	return VID_IsHardwareRenderer(rendermode) && cv_glmodels.value;
+}
+
 static boolean HWR_SpriteHasModel(const gl_vissprite_t *spr)
 {
-	if (!cv_glmodels.value || !spr->mobj)
-		return false;
-
-	if (spr->mobj->skin && spr->mobj->sprite == SPR_PLAY)
-	{
-		const md2_t *model = &md2_playermodels[((skin_t *)spr->mobj->skin)->skinnum];
-		return model->found && model->scale >= 0.0f;
-	}
-
-	return md2_models[spr->mobj->sprite].found
-		&& md2_models[spr->mobj->sprite].scale >= 0.0f;
+	return HWR_UseModels() && HWR_ModelForMobj(spr->mobj) != NULL;
 }
 
 static boolean HWR_SpriteCanBatch(const gl_vissprite_t *spr)
@@ -5514,7 +5603,7 @@ static boolean HWR_SpriteCanBatch(const gl_vissprite_t *spr)
 
 
 
-	if (HWR_IsLayeredSignPart(spr->mobj))
+	if (HWR_SignLayer(spr->mobj) != HWR_SIGN_NONE)
 		return false;
 
 
@@ -5554,23 +5643,8 @@ static void HWR_PrepareSpriteShadow(gl_vissprite_t *spr, boolean *skipshadow)
 
 static void HWR_DrawSpriteBody(gl_vissprite_t *spr)
 {
-	if (spr->mobj && spr->mobj->skin && spr->mobj->sprite == SPR_PLAY)
-	{
-		if (!cv_glmodels.value
-		|| !md2_playermodels[((skin_t*)spr->mobj->skin)->skinnum].found
-		|| md2_playermodels[((skin_t*)spr->mobj->skin)->skinnum].scale < 0.0f)
-			HWR_DrawSprite(spr);
-		else if (!HWR_DrawModel(spr))
-			HWR_DrawSprite(spr);
-	}
-	else
-	{
-		if (!cv_glmodels.value || !md2_models[spr->mobj->sprite].found
-		|| md2_models[spr->mobj->sprite].scale < 0.0f)
-			HWR_DrawSprite(spr);
-		else if (!HWR_DrawModel(spr))
-			HWR_DrawSprite(spr);
-	}
+	if (!HWR_UseModels() || !HWR_DrawModel(spr))
+		HWR_DrawSprite(spr);
 }
 
 // added the stransform so they can be switched as drawing happenes so MD2s and sprites are sorted correctly with each other
@@ -5710,7 +5784,7 @@ static void HWR_CapturePortalSprites(portalsavedsprite_t *saved,
 		needscomposite = spr->sortblended || spr->sorttracerblended
 			|| (spr->mobj->flags2 & MF2_LINKDRAW)
 			|| (spr->renderflags & RF_SHADOWEFFECTS)
-			|| HWR_IsLayeredSignPart(spr->mobj);
+			|| HWR_SignLayer(spr->mobj) != HWR_SIGN_NONE;
 		if (!needscomposite)
 			continue;
 
@@ -5843,7 +5917,6 @@ static void HWR_ProjectSprite(mobj_t *thing)
 #ifdef ROTSPRITE
 	spriteinfo_t *sprinfo;
 #endif
-	md2_t *md2;
 	size_t lumpoff;
 	unsigned rot;
 	UINT16 flip;
@@ -5860,15 +5933,15 @@ static void HWR_ProjectSprite(mobj_t *thing)
 	const boolean papersprite = (R_ThingIsPaperSprite(thing) && !splat);
 	float z1, z2;
 	mapspritetilt_t tilt;
-	boolean maptilted;
-	FOutVector mapquad[4];
+	boolean maptilted, rolled = false;
+	FOutVector spritequad[4];
+	patch_t *spritepatch = NULL;
 
 	fixed_t spr_width, spr_height;
 	fixed_t spr_offset, spr_topoffset;
 #ifdef ROTSPRITE
 	patch_t *rotsprite = NULL;
-	INT32 rollangle = 0;
-	angle_t spriterotangle = 0;
+	angle_t spriterotangle;
 #endif
 
 	// uncapped/interpolation
@@ -5900,6 +5973,8 @@ static void HWR_ProjectSprite(mobj_t *thing)
 	}
 
 	dispoffset = thing->dispoffset;
+	if (HWR_SignLayer(thing) == HWR_SIGN_FACE && thing->target->dispoffset < INT32_MAX)
+		dispoffset = max(dispoffset, thing->target->dispoffset + 1);
 
 
 	if (R_UsingFrameInterpolation() && !paused)
@@ -5929,21 +6004,9 @@ static void HWR_ProjectSprite(mobj_t *thing)
 	maptilted = R_GetMapSpriteTilt(thing, &tilt);
 
 
-	if (tz < ZCLIP_PLANE && !(papersprite || splat || maptilted))
-	{
-		if (cv_glmodels.value) //Yellow: Only MD2's dont disappear
-		{
-			if (thing->skin && thing->sprite == SPR_PLAY)
-				md2 = &md2_playermodels[((skin_t *)thing->skin)->skinnum];
-			else
-				md2 = &md2_models[thing->sprite];
-
-			if (!md2->found || md2->scale < 0.0f)
-				return;
-		}
-		else
-			return;
-	}
+	if (tz < ZCLIP_PLANE && !(papersprite || splat || maptilted)
+		&& (!HWR_UseModels() || !HWR_ModelForMobj(thing)))
+		return;
 
 	// The above can stay as it works for cutting sprites that are too close
 	tr_x = FIXED_TO_FLOAT(interp.x);
@@ -6050,20 +6113,13 @@ static void HWR_ProjectSprite(mobj_t *thing)
 #ifdef ROTSPRITE
 	spriterotangle = R_SpriteRotationAngle(&interp);
 
-	if (spriterotangle != 0
-	&& !(splat && !(thing->renderflags & RF_NOSPLATROLLANGLE)))
+	if (papersprite)
+		spriterotangle = InvAngle(spriterotangle);
+	rolled = spriterotangle != 0 && !splat && !maptilted;
+	if (spriterotangle && !rolled && (!splat || (thing->renderflags & RF_NOSPLATROLLANGLE)))
 	{
-		if (papersprite)
-		{
-			// a positive rollangle should should pitch papersprites upwards relative to their facing angle
-			rollangle = R_GetRollAngle(InvAngle(spriterotangle));
-		}
-		else
-		{
-			rollangle = R_GetRollAngle(spriterotangle);
-		}
-
-		rotsprite = Patch_GetRotatedSprite(sprframe, (thing->frame & FF_FRAMEMASK), rot, flip, sprinfo, rollangle);
+		rotsprite = Patch_GetRotatedSprite(sprframe, (thing->frame & FF_FRAMEMASK), rot, flip, sprinfo,
+			R_GetRollAngle(spriterotangle));
 
 		if (rotsprite != NULL)
 		{
@@ -6190,6 +6246,64 @@ static void HWR_ProjectSprite(mobj_t *thing)
 		}
 	}
 
+#ifdef ROTSPRITE
+	if (rolled)
+	{
+		spritepatch = W_CachePatchNum(sprframe->lumppat[rot], PU_SPRITE);
+		INT32 xpivot, ypivot;
+		R_GetSpriteRotationPivot(sprinfo, thing->frame & FF_FRAMEMASK, spritepatch, &xpivot, &ypivot);
+
+		const double width = FIXED_TO_FLOAT(spr_width);
+		const double height = FIXED_TO_FLOAT(spr_height);
+		const double pivotX = flip ? width - xpivot : xpivot;
+		const double pivotY = vflip ? height - ypivot : ypivot;
+		const double radians = (hflip != vflip ? spriterotangle : InvAngle(spriterotangle))
+			* ((double)M_PIl / ANGLE_180);
+		const double cosine = cos(radians);
+		const double sine = sin(radians);
+		const double left = -FIXED_TO_FLOAT(flip ? spr_width - spr_offset : spr_offset) * this_xscale;
+		const float top = gzt;
+		const float base = FIXED_TO_FLOAT(interp.z + (P_MobjFlip(thing) == -1 ? interp.height : 0));
+		const boolean billboard = cv_glspritebillboarding.value && !papersprite;
+		double leftmost = 0, rightmost = 0;
+
+		for (INT32 i = 0; i < 4; i++)
+		{
+			const double dx = (i == 0 || i == 3 ? 0 : width) - pivotX;
+			const double dy = (i < 2 ? height : 0) - pivotY;
+			const double right = left + (pivotX + dx * cosine - dy * sine) * this_xscale;
+			FOutVector *vertex = &spritequad[i];
+			vertex->y = top - (float)((pivotY + dx * sine + dy * cosine) * this_yscale);
+			vertex->x = tr_x - (float)(right * rightcos);
+			vertex->z = tr_y - (float)(right * rightsin);
+
+			if (i == 0 || right < leftmost)
+			{
+				leftmost = right;
+				x1 = vertex->x;
+				z1 = vertex->z;
+			}
+			if (i == 0 || right > rightmost)
+			{
+				rightmost = right;
+				x2 = vertex->x;
+				z2 = vertex->z;
+			}
+
+			if (billboard)
+			{
+				const float relativeY = vertex->y - base;
+				vertex->y = base + relativeY * gl_viewludsin;
+				vertex->x += relativeY * gl_viewludcos * gl_viewcos;
+				vertex->z += relativeY * gl_viewludcos * gl_viewsin;
+			}
+			vertex->s = vertex->t = 0.0f;
+			gz = i == 0 ? vertex->y : min(gz, vertex->y);
+			gzt = i == 0 ? vertex->y : max(gzt, vertex->y);
+		}
+	}
+	else
+#endif
 	if (maptilted)
 	{
 		const float left = -FIXED_TO_FLOAT(flip ? spr_width - spr_offset : spr_offset) * this_xscale;
@@ -6211,12 +6325,12 @@ static void HWR_ProjectSprite(mobj_t *thing)
 				local.y = depth;
 			}
 
-			mapquad[i].x = tr_x - (float)(local.x * rightcos - local.y * rightsin);
-			mapquad[i].z = tr_y - (float)(local.x * rightsin + local.y * rightcos);
-			mapquad[i].y = anchor + (float)local.z;
-			mapquad[i].s = mapquad[i].t = 0.0f;
-			gz = i == 0 ? mapquad[i].y : min(gz, mapquad[i].y);
-			gzt = i == 0 ? mapquad[i].y : max(gzt, mapquad[i].y);
+			spritequad[i].x = tr_x - (float)(local.x * rightcos - local.y * rightsin);
+			spritequad[i].z = tr_y - (float)(local.x * rightsin + local.y * rightcos);
+			spritequad[i].y = anchor + (float)local.z;
+			spritequad[i].s = spritequad[i].t = 0.0f;
+			gz = i == 0 ? spritequad[i].y : min(gz, spritequad[i].y);
+			gzt = i == 0 ? spritequad[i].y : max(gzt, spritequad[i].y);
 		}
 	}
 
@@ -6235,7 +6349,7 @@ static void HWR_ProjectSprite(mobj_t *thing)
 	if (heightsec != -1 && phs != -1) // only clip things which are in special sectors
 	{
 		float top = gzt;
-		float bottom = maptilted ? gz : FIXED_TO_FLOAT(interp.z);
+		float bottom = (maptilted || rolled) ? gz : FIXED_TO_FLOAT(interp.z);
 
 		if (R_ThingIsFloorSprite(thing))
 			top = bottom;
@@ -6292,8 +6406,9 @@ static void HWR_ProjectSprite(mobj_t *thing)
 	// store information in a vissprite
 	vis = HWR_NewVisSprite();
 	vis->maptilted = maptilted;
-	if (maptilted)
-		memcpy(vis->mapquad, mapquad, sizeof mapquad);
+	vis->rolled = rolled;
+	if (maptilted || rolled)
+		memcpy(vis->spritequad, spritequad, sizeof spritequad);
 	vis->x1 = x1;
 	vis->x2 = x2;
 	vis->z1 = z1;
@@ -6326,7 +6441,10 @@ static void HWR_ProjectSprite(mobj_t *thing)
 	}
 	else
 #endif
-		vis->gpatch = (patch_t *)W_CachePatchNum(sprframe->lumppat[rot], PU_SPRITE);
+	{
+		vis->gpatch = spritepatch;
+		vis->patchlump = sprframe->lumppat[rot];
+	}
 
 	vis->mobj = thing;
 
@@ -7796,7 +7914,7 @@ static boolean HWR_RenderPortalSkybox(INT32 viewnumber, player_t *player,
 	HWR_ClearSprites();
 	drawcount = 0;
 
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		const angle_t a1 = gld_FrustumAngle(fpov, gl_aimingangle);
 		gld_clipper_Clear();
@@ -7991,7 +8109,7 @@ static void HWR_RebuildPortalViewDepth(INT32 viewnumber, player_t *player,
 	drawcount = 0;
 	numwalls = numplanes = numpolyplanes = 0;
 
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		const angle_t a1 = gld_FrustumAngle(fpov, gl_aimingangle);
 		gld_clipper_Clear();
@@ -8087,7 +8205,7 @@ static void HWR_RenderPortalBackground(INT32 viewnumber, player_t *player,
 	}
 	hwr_nested_portal_source_line = nested_source;
 
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		angle_t a1 = gld_FrustumAngle(fpov, gl_aimingangle);
 		gld_clipper_Clear();
@@ -8211,7 +8329,7 @@ static void HWR_RebuildMainViewDepth(INT32 viewnumber, player_t *player,
 	drawcount = 0;
 	numwalls = numplanes = numpolyplanes = 0;
 
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		const angle_t a1 = gld_FrustumAngle(fpov, gl_aimingangle);
 		gld_clipper_Clear();
@@ -8265,7 +8383,7 @@ void HWR_RenderSkyboxView(INT32 viewnumber, player_t *player)
 
 	drawcount = 0;
 
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		angle_t a1 = gld_FrustumAngle(fpov, gl_aimingangle);
 		gld_clipper_Clear();
@@ -8411,7 +8529,7 @@ void HWR_RenderPlayerView(INT32 viewnumber, player_t *player)
 
 	drawcount = 0;
 
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		angle_t a1 = gld_FrustumAngle(fpov, gl_aimingangle);
 		gld_clipper_Clear();
@@ -8816,7 +8934,15 @@ consvar_t cv_glmodelinterpolation = CVAR_INIT ("gr_modelinterpolation", "Sometim
 consvar_t cv_glmodellighting = CVAR_INIT ("gr_modellighting", "Off", CV_SAVE|CV_CALL, CV_OnOff, CV_glmodellighting_OnChange);
 
 consvar_t cv_glshearing = CVAR_INIT ("gr_shearing", "Off", CV_SAVE, glshearing_cons_t, NULL);
-consvar_t cv_glspritebillboarding = CVAR_INIT ("gr_spritebillboarding", "Off", CV_SAVE, CV_OnOff, NULL);
+static void CV_glspritebillboarding_OnChange(void);
+static consvar_t cv_glspritebillboarding = CVAR_INIT ("gr_spritebillboarding", "Off",
+	CV_CALL | CV_NOSHOWHELP, CV_OnOff, CV_glspritebillboarding_OnChange);
+
+static void CV_glspritebillboarding_OnChange(void)
+{
+	if (cv_glspritebillboarding.value)
+		CV_StealthSetValue(&cv_glspritebillboarding, 0);
+}
 consvar_t cv_glskydome = CVAR_INIT ("gr_skydome", "On", CV_SAVE, CV_OnOff, NULL);
 consvar_t cv_glfakecontrast = CVAR_INIT ("gr_fakecontrast", "Smooth", CV_SAVE, glfakecontrast_cons_t, NULL);
 consvar_t cv_glvisuportals = CVAR_INIT ("gr_visuportals", "On", CV_SAVE, CV_OnOff, NULL);
@@ -8825,6 +8951,13 @@ consvar_t cv_glslopecontrast = CVAR_INIT ("gr_slopecontrast", "Off", CV_SAVE, CV
 consvar_t cv_glfiltermode = CVAR_INIT ("gr_filtermode", "Nearest", CV_SAVE|CV_CALL, glfiltermode_cons_t, CV_glfiltermode_OnChange);
 consvar_t cv_glspritefiltermode = CVAR_INIT ("gr_spritefiltermode", "Crisp", CV_SAVE|CV_CALL, glspritefiltermode_cons_t, CV_glspritefiltermode_OnChange);
 consvar_t cv_glanisotropicmode = CVAR_INIT ("gr_anisotropicmode", "None", CV_SAVE|CV_CALL, glanisotropicmode_cons_t, CV_glanisotropic_OnChange);
+
+#ifdef HAVE_NATIVE_VULKAN
+static CV_PossibleValue_t vkanisotropic_cons_t[] = {
+	{0, "Off"}, {1, "2x"}, {2, "4x"}, {3, "8x"}, {4, "16x"}, {0, NULL},
+};
+consvar_t cv_vkanisotropic = CVAR_INIT ("vk_anisotropic", "Off", CV_SAVE, vkanisotropic_cons_t, NULL);
+#endif
 
 consvar_t cv_glsolvetjoin = CVAR_INIT ("gr_solvetjoin", "On", 0, CV_OnOff, NULL);
 
@@ -8839,30 +8972,30 @@ static CV_PossibleValue_t glpalettedepth_cons_t[] = {{16, "16 bits"}, {24, "24 b
 consvar_t cv_glpaletterendering = CVAR_INIT ("gr_paletterendering", "On", CV_SAVE|CV_CALL, CV_OnOff, CV_glpaletterendering_OnChange);
 consvar_t cv_glpalettedepth = CVAR_INIT ("gr_palettedepth", "16 bits", CV_SAVE|CV_CALL, glpalettedepth_cons_t, CV_glpalettedepth_OnChange);
 
-#define ONLY_IF_GL_LOADED if (vid.glstate != VID_GL_LIBRARY_LOADED) return;
+#define ONLY_IF_HW_LOADED if (rendermode != render_vulkan && vid.glstate != VID_GL_LIBRARY_LOADED) return;
 consvar_t cv_glwireframe = CVAR_INIT ("gr_wireframe", "Off", 0, CV_OnOff, NULL);
 
 static void CV_glfiltermode_OnChange(void)
 {
-	ONLY_IF_GL_LOADED
+	ONLY_IF_HW_LOADED
 	HWD.pfnSetSpecialState(HWD_SET_TEXTUREFILTERMODE, cv_glfiltermode.value);
 }
 
 static void CV_glspritefiltermode_OnChange(void)
 {
-	ONLY_IF_GL_LOADED
+	ONLY_IF_HW_LOADED
 	HWD.pfnSetSpecialState(HWD_SET_SPRITEFILTERMODE, cv_glspritefiltermode.value);
 }
 
 static void CV_glanisotropic_OnChange(void)
 {
-	ONLY_IF_GL_LOADED
+	ONLY_IF_HW_LOADED
 	HWD.pfnSetSpecialState(HWD_SET_TEXTUREANISOTROPICMODE, cv_glanisotropicmode.value);
 }
 
 static void CV_glmodellighting_OnChange(void)
 {
-	ONLY_IF_GL_LOADED
+	ONLY_IF_HW_LOADED
 	// if shaders have been compiled, then they now need to be recompiled.
 	if (gl_shadersavailable)
 		HWR_CompileShaders();
@@ -8870,8 +9003,10 @@ static void CV_glmodellighting_OnChange(void)
 
 static void CV_glpaletterendering_OnChange(void)
 {
-	ONLY_IF_GL_LOADED
-	if (gl_shadersavailable)
+	ONLY_IF_HW_LOADED
+	if (rendermode == render_vulkan)
+		HWR_TogglePaletteRendering();
+	else if (gl_shadersavailable)
 	{
 		HWR_CompileShaders();
 		HWR_TogglePaletteRendering();
@@ -8880,7 +9015,7 @@ static void CV_glpaletterendering_OnChange(void)
 
 static void CV_glpalettedepth_OnChange(void)
 {
-	ONLY_IF_GL_LOADED
+	ONLY_IF_HW_LOADED
 	// refresh the screen palette
 	if (HWR_ShouldUsePaletteRendering())
 		HWR_SetPalette(pLocalPalette);
@@ -8888,7 +9023,7 @@ static void CV_glpalettedepth_OnChange(void)
 
 static void CV_glshaders_OnChange(void)
 {
-	ONLY_IF_GL_LOADED
+	ONLY_IF_HW_LOADED
 	HWR_SetShaderState();
 	if (cv_glpaletterendering.value)
 	{
@@ -8899,7 +9034,7 @@ static void CV_glshaders_OnChange(void)
 
 static void CV_gltruecolorpngs_OnChange(void)
 {
-	ONLY_IF_GL_LOADED
+	ONLY_IF_HW_LOADED
 
 	HWR_ClearTextCache();
 	if (cv_gltruecolorpngs.value && HWR_ShouldUsePaletteRendering())
@@ -8931,6 +9066,9 @@ void HWR_AddCommands(void)
 	CV_RegisterVar(&cv_glfiltermode);
 	CV_RegisterVar(&cv_glspritefiltermode);
 	CV_RegisterVar(&cv_glanisotropicmode);
+#ifdef HAVE_NATIVE_VULKAN
+	CV_RegisterVar(&cv_vkanisotropic);
+#endif
 	CV_RegisterVar(&cv_glsolvetjoin);
 
 	CV_RegisterVar(&cv_glbatching);
@@ -8948,6 +9086,9 @@ void HWR_AddCommands(void)
 // --------------------------------------------------------------------------
 void HWR_Startup(void)
 {
+	static boolean opengl_initialized;
+	static boolean opengl_shaders;
+
 	if (!gl_init)
 	{
 		CONS_Printf("HWR_Startup()...\n");
@@ -8955,19 +9096,39 @@ void HWR_Startup(void)
 		textureformat = patchformat = GL_TEXFMT_RGBA;
 
 		HWR_InitPolyPool();
-		HWR_InitMapTextures();
 		HWR_InitModels();
 #ifdef ALAM_LIGHTING
 		HWR_InitLight();
 #endif
 
-		gl_shadersavailable = HWR_InitShaders();
+		gl_init = true;
+	}
+
+	if (rendermode == render_vulkan)
+	{
+		gl_shadersavailable = false;
+		HWR_SetShaderState();
+		HWR_TogglePaletteRendering();
+		return;
+	}
+
+	if (!opengl_initialized)
+	{
+		opengl_shaders = HWR_InitShaders();
+		opengl_initialized = true;
+		gl_shadersavailable = opengl_shaders;
 		HWR_SetShaderState();
 		HWR_LoadAllCustomShaders();
 		HWR_TogglePaletteRendering();
 	}
-
-	gl_init = true;
+	else if (opengl_shaders && !gl_shadersavailable)
+	{
+		gl_shadersavailable = true;
+		HWR_CompileShaders();
+		HWR_SetShaderState();
+		HWR_LoadAllCustomShaders();
+		HWR_TogglePaletteRendering();
+	}
 }
 
 // --------------------------------------------------------------------------
@@ -8975,6 +9136,9 @@ void HWR_Startup(void)
 // --------------------------------------------------------------------------
 void HWR_Switch(void)
 {
+	if (HWR_ShouldUsePaletteRendering())
+		HWR_SetMapPalette();
+
 	// Set special states from CVARs
 	HWD.pfnSetSpecialState(HWD_SET_MULTISAMPLE, cv_glmsaa.value != 0);
 	HWD.pfnSetSpecialState(HWD_SET_TEXTUREFILTERMODE, cv_glfiltermode.value);
@@ -8988,7 +9152,7 @@ void HWR_Switch(void)
 	// Create plane polygons
 	if (!gl_maploaded && (gamestate == GS_LEVEL || (gamestate == GS_TITLESCREEN && titlemapinaction)))
 	{
-		HWR_ClearAllTextures();
+		HWR_ClearTextureCacheForLevelSwitch();
 		HWR_LoadLevel();
 	}
 }
@@ -9247,7 +9411,8 @@ void HWR_DoWipe(UINT8 wipenum, UINT8 scrnnum)
 		return;
 
 	HWR_GetFadeMask(wipelumpnum);
-	if (wipestyle == WIPESTYLE_COLORMAP && HWR_UseShader())
+	// Vulkan's wipe shader is independent of the world lighting shaders.
+	if (wipestyle == WIPESTYLE_COLORMAP && (rendermode == render_vulkan || HWR_UseShader()))
 	{
 		FSurfaceInfo surf = {0};
 		FBITFIELD polyflags = PF_Modulated|PF_NoDepthTest;

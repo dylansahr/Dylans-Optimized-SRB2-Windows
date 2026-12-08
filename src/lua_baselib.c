@@ -11,6 +11,9 @@
 /// \brief basic functions for Lua scripting
 
 #include "doomdef.h"
+#ifdef __ANDROID__
+#include "jni_android.h"
+#endif
 #include "fastcmp.h"
 #include "p_local.h"
 #include "p_setup.h" // So we can have P_SetupLevelSky
@@ -3277,15 +3280,22 @@ static int GetValidSoundOrigin(lua_State *L, void **origin)
 	return LUA_ErrInvalid(L, "mobj_t/sector_t");
 }
 
+static sfxenum_t CheckStartSoundId(lua_State *L)
+{
+	if (lua_isnil(L, 2))
+		luaL_argerror(L, 2, "undefined sound effect. Check freeslot and the sound name");
+	const lua_Integer sound_id = luaL_checkinteger(L, 2);
+	if (sound_id < 0 || sound_id >= NUMSFX)
+		luaL_error(L, "sfx %d out of range (0 - %d)", (int)sound_id, NUMSFX-1);
+	return (sfxenum_t)sound_id;
+}
+
 static int lib_sStartSound(lua_State *L)
 {
 	void *origin = NULL;
-	sfxenum_t sound_id = luaL_checkinteger(L, 2);
+	const sfxenum_t sound_id = CheckStartSoundId(L);
 	player_t *player = NULL;
 	//NOHUD
-
-	if (sound_id >= NUMSFX)
-		return luaL_error(L, "sfx %d out of range (0 - %d)", sound_id, NUMSFX-1);
 
 	if (!lua_isnone(L, 3) && lua_isuserdata(L, 3))
 	{
@@ -3312,13 +3322,11 @@ static int lib_sStartSound(lua_State *L)
 static int lib_sStartSoundAtVolume(lua_State *L)
 {
 	void *origin = NULL;
-	sfxenum_t sound_id = luaL_checkinteger(L, 2);
+	const sfxenum_t sound_id = CheckStartSoundId(L);
 	INT32 volume = (INT32)luaL_checkinteger(L, 3);
 	player_t *player = NULL;
 	//NOHUD
 
-	if (sound_id >= NUMSFX)
-		return luaL_error(L, "sfx %d out of range (0 - %d)", sound_id, NUMSFX-1);
 	if (!lua_isnone(L, 4) && lua_isuserdata(L, 4))
 	{
 		player = *((player_t **)luaL_checkudata(L, 4, META_PLAYER));
@@ -3505,6 +3513,57 @@ static int lib_sFadeMusic(lua_State *L)
 		lua_pushnil(L);
 	return 1;
 }
+
+#if defined(HAVE_SDL) && defined(HAVE_MIXER) && SOUND == SOUND_MIXER
+static int lib_sLoadMusicLayerBank(lua_State *L)
+{
+	const char *names[MUSIC_LAYER_COUNT];
+	UINT32 offsets[MUSIC_LAYER_COUNT];
+	INT32 i;
+	NOHUD
+	luaL_checktype(L, 1, LUA_TTABLE);
+	luaL_checktype(L, 2, LUA_TTABLE);
+	for (i = 0; i < MUSIC_LAYER_COUNT; i++)
+	{
+		lua_Integer offset;
+		lua_rawgeti(L, 1, i + 1);
+		luaL_checktype(L, -1, LUA_TSTRING);
+		names[i] = lua_tostring(L, -1);
+		lua_pop(L, 1);
+		lua_rawgeti(L, 2, i + 1);
+		offset = luaL_checkinteger(L, -1);
+		if (offset < 0 || offset > 44100)
+			return luaL_argerror(L, 2, "expected offsets in audio frames between 0 and 44100");
+		offsets[i] = (UINT32)offset;
+		lua_pop(L, 1);
+	}
+	lua_pushinteger(L, I_LoadMusicLayerBank(names, offsets));
+	return 1;
+}
+
+static int lib_sSetMusicLayerGains(lua_State *L)
+{
+	const INT32 bank = (INT32)luaL_checkinteger(L, 1);
+	fixed_t gains[MUSIC_LAYER_COUNT], remaining = FRACUNIT;
+	INT32 i;
+	NOHUD
+	for (i = 0; i < MUSIC_LAYER_COUNT; i++)
+	{
+		const fixed_t gain = luaL_checkfixed(L, i + 2);
+		gains[i] = min(remaining, max(0, gain));
+		remaining -= gains[i];
+	}
+	I_SetMusicLayerGains(bank, gains);
+	return 0;
+}
+
+static int lib_sClearMusicLayers(lua_State *L)
+{
+	NOHUD
+	I_ClearMusicLayers();
+	return 0;
+}
+#endif
 
 static int lib_sFadeOutStopMusic(lua_State *L)
 {
@@ -4370,6 +4429,59 @@ static int lib_getTimeMicros(lua_State *L)
 	return 1;
 }
 
+#ifdef __ANDROID__
+static int lib_jniSetTouchLayout(lua_State *L) {
+	const char *layoutName = luaL_checkstring(L, 1);
+	if (layoutName == NULL)
+		return luaL_error(L,
+			  "JNI_SetTouchLayout needs to have a string."
+		);
+	JNI_SetTouchLayout(layoutName);
+	return 0;
+}
+static int lib_jniSetTouchVisible(lua_State *L) {
+	const boolean visible = luaL_checkboolean(L, 1);
+	if (!lua_isboolean(L, 1))
+		return luaL_error(L,
+			  "JNI_SetTouchVisible needs to have a boolean."
+		);
+	JNI_SetTouchVisible(visible);
+	return 0;
+}
+static int lib_jniGetTouchLayout(lua_State *L) {
+	lua_pushstring(L, JNI_GetTouchLayout());
+	return 1;
+}
+static int lib_jniGetTouchVisible(lua_State *L) {
+	lua_pushboolean(L, JNI_GetTouchVisible());
+	return 1;
+}
+static int lib_jniSetLetterboxBorder(lua_State *L) {
+	const char * pngGraphic = luaL_checkstring(L, 1);
+	if (pngGraphic == NULL)
+		return luaL_error(L,"JNI_SetLetterboxBorder needs to have a graphic name.");
+	if (JNI_SetLetterboxBorder(pngGraphic) == false)
+		return luaL_error(L, "JNI_SetLetterboxBorder graphic not valid.");
+	return 1;
+}
+static int lib_jniPreloadLetterboxBorder(lua_State *L) {
+	const char * pngGraphic = luaL_checkstring(L, 1);
+	if (pngGraphic == NULL)
+		return luaL_error(L,"JNI_ResetLetterboxBorder needs to have a graphic name.");
+	JNI_ResetLetterboxBorder(pngGraphic);
+	return 1;
+}
+static int lib_jniGetLetterboxBorder(lua_State *L) {
+	lua_pushstring(L, JNI_GetLetterboxBorder());
+	return 1;
+}
+static int lib_jniResetLetterboxBorder(lua_State *L)
+{
+	JNI_ResetLetterboxBorder();
+	return 0;
+}
+#endif
+
 static luaL_Reg lib[] = {
 	{"print", lib_print},
 	{"chatprint", lib_chatprint},
@@ -4629,6 +4741,11 @@ static luaL_Reg lib[] = {
 	{"S_SetInternalMusicVolume", lib_sSetInternalMusicVolume},
 	{"S_StopFadingMusic",lib_sStopFadingMusic},
 	{"S_FadeMusic",lib_sFadeMusic},
+#if defined(HAVE_SDL) && defined(HAVE_MIXER) && SOUND == SOUND_MIXER
+	{"S_LoadMusicLayerBank",lib_sLoadMusicLayerBank},
+	{"S_SetMusicLayerGains",lib_sSetMusicLayerGains},
+	{"S_ClearMusicLayers",lib_sClearMusicLayers},
+#endif
 	{"S_FadeOutStopMusic",lib_sFadeOutStopMusic},
 	{"S_GetMusicLength",lib_sGetMusicLength},
 	{"S_GetMusicPosition",lib_sGetMusicPosition},
@@ -4678,6 +4795,16 @@ static luaL_Reg lib[] = {
 	{"G_TicsToMilliseconds",lib_gTicsToMilliseconds},
 
 	{"getTimeMicros",lib_getTimeMicros},
+#ifdef __ANDROID__
+	{"JNI_SetTouchLayout",lib_jniSetTouchLayout},
+	{"JNI_SetTouchVisible",lib_jniSetTouchVisible},
+	{"JNI_GetTouchLayout",lib_jniGetTouchLayout},
+	{"JNI_GetTouchVisible",lib_jniGetTouchVisible},
+	{"JNI_SetLetterboxBorder",lib_jniSetLetterboxBorder},
+	{"JNI_GetLetterboxBorder",lib_jniGetLetterboxBorder},
+	{"JNI_PreloadLetterboxBorder",lib_jniPreloadLetterboxBorder},
+	{"JNI_ResetLetterboxBorder",lib_jniResetLetterboxBorder},
+#endif
 
 	{NULL, NULL}
 };

@@ -100,7 +100,7 @@ void HWR_DrawStretchyFixedPatch(patch_t *gpatch, fixed_t x, fixed_t y, fixed_t p
 	UINT8 opacity = 0xFF;
 	GLPatch_t *hwrPatch;
 	GLPatch_t atlasPatch = {0};
-	text_glyph_t *glyph = HWR_TextGlyph(gpatch, colormap);
+	text_glyph_t *glyph;
 
 //  3--2
 //  | /|
@@ -110,22 +110,6 @@ void HWR_DrawStretchyFixedPatch(patch_t *gpatch, fixed_t x, fixed_t y, fixed_t p
 
 	UINT8 perplayershuffle = 0;
 
-	// make patch ready in hardware cache
-	if (glyph)
-	{
-		atlasPatch.max_s = atlasPatch.max_t = 1.0f;
-		hwrPatch = &atlasPatch;
-	}
-	else
-	{
-		HWR_FlushTextBatch();
-		if (!colormap)
-			HWR_GetPatch(gpatch);
-		else
-			HWR_GetMappedPatch(gpatch, colormap);
-
-		hwrPatch = ((GLPatch_t *)gpatch->hardware);
-	}
 
 	if (alphalevel)
 	{
@@ -299,6 +283,29 @@ void HWR_DrawStretchyFixedPatch(patch_t *gpatch, fixed_t x, fixed_t y, fixed_t p
 
 	cx = HWR_AlignPatchAxis(cx, fscalew * dup, (option & V_FLIP) != 0);
 	cy = HWR_AlignPatchAxis(cy, fscaleh * dup, false);
+	if (fwidth >= 0.0 && fheight >= 0.0
+		&& (cx >= vid.width || cy >= vid.height || cx + fwidth <= 0 || cy + fheight <= 0))
+		return;
+
+	glyph = HWR_TextGlyph(gpatch, colormap);
+	// make patch ready in hardware cache
+	if (glyph)
+	{
+		atlasPatch.max_s = atlasPatch.max_t = 1.0f;
+		hwrPatch = &atlasPatch;
+	}
+	else
+	{
+		HWR_FlushTextBatch();
+		if (!colormap)
+			HWR_GetPatch(gpatch);
+		else
+			HWR_GetMappedPatch(gpatch, colormap);
+
+		hwrPatch = ((GLPatch_t *)gpatch->hardware);
+	}
+
+
 	// positions of the cx, cy, are between 0 and vid.width/vid.height now, we need them to be between -1 and 1
 	cx = -1 + (cx / (vid.width/2.0));
 	cy = 1 - (cy / (vid.height/2.0));

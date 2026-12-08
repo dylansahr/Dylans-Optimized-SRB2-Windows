@@ -17,6 +17,12 @@
 #include "d_clisrv.h"
 
 #define MAXSERVERLIST (MAXNETNODES-1)
+#define SERVER_ADDRESS_SIZE 96
+
+void CL_RegisterReconnect(void);
+const char *CL_LastServer(void);
+void CL_CopyServerAddress(char address[SERVER_ADDRESS_SIZE]);
+boolean CL_QueueReconnect(const char *address);
 
 typedef struct
 {

@@ -39,6 +39,9 @@
 
 #ifdef HWRENDER
 #include "hardware/hw_glob.h" // HWR_ClearLightTables
+#ifdef HAVE_NATIVE_VULKAN
+#include "hardware/vulkan/vk_driver.h"
+#endif
 #endif
 
 //
@@ -1270,7 +1273,7 @@ static void R_PrecacheSpriteLump(lumpnum_t lump)
 	const precise_t started = I_GetPreciseTime();
 	char operation[96];
 	patch_t *cachedpatch = W_CachePatchNum(lump, PU_SPRITE);
-	if (rendermode == render_opengl && vid.glstate == VID_GL_LIBRARY_LOADED)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		HWR_GetPatch(cachedpatch);
 		snprintf(operation, sizeof operation, "OpenGL sprite upload %.8s",
@@ -2086,6 +2089,55 @@ static void R_PrewarmInitialSoftwareLevelGraphics(void)
 	}
 }
 
+#ifdef HAVE_NATIVE_VULKAN
+#define SOFTWARE_VULKAN_PRELOAD_MAX_PIXELS (256u * 1024u)
+#define SOFTWARE_VULKAN_PRELOAD_MAX_TEXTURES 32u
+#define SOFTWARE_VULKAN_PRELOAD_BUDGET_MS 12u
+
+static void R_PrewarmSoftwareVulkanTexture(INT32 tex, boolean flat)
+{
+	if (tex <= 0 || tex >= numtextures)
+		return;
+	const texture_t *definition = textures[tex];
+	if (!definition || definition->width <= 0 || definition->height <= 0
+	|| (size_t)definition->width * definition->height > SOFTWARE_VULKAN_PRELOAD_MAX_PIXELS)
+		return;
+	if (flat ? !definition->flat : !texturecache[tex] || definition->patchcount > 4)
+		return;
+
+	HWR_PreloadVulkanMapTexture(tex, flat);
+}
+
+void R_PreloadSoftwareVulkanTextures(void)
+{
+	if ((!leveltexturepriority_count && !levelflatpriority_count) || !VK_BeginSoftwareLevelPreload())
+		return;
+
+	const precise_t started = I_GetPreciseTime();
+	const precise_t deadline = started + SOFTWARE_VULKAN_PRELOAD_BUDGET_MS * I_GetPrecisePrecision() / 1000;
+	const size_t limit = min(SOFTWARE_VULKAN_PRELOAD_MAX_TEXTURES,
+		max(leveltexturepriority_count, levelflatpriority_count));
+
+	for (size_t i = 0; i < limit && VK_LevelPreloadHasBudget() && I_GetPreciseTime() < deadline; ++i)
+	{
+		if (i < leveltexturepriority_count)
+			R_PrewarmSoftwareVulkanTexture(leveltexturepriority[i], false);
+
+		if (i < levelflatpriority_count && VK_LevelPreloadHasBudget() && I_GetPreciseTime() < deadline)
+		{
+			levelflat_t *flat = &levelflats[levelflatpriority[i]];
+			if (flat->type != LEVELFLAT_NONE && flat->texture_id >= 0 && flat->texture_id < numtextures)
+				R_PrewarmSoftwareVulkanTexture(R_GetTextureNumForFlat(flat), true);
+		}
+	}
+
+	VK_EndLevelTexturePreload();
+	if (getenv("SRB2_VK_TEXTURE_PROFILE"))
+		I_OutputMsg("Software map prepared Vulkan textures in %.1f ms.\n",
+			(I_GetPreciseTime() - started) * (1000.0 / I_GetPrecisePrecision()));
+}
+#endif
+
 #ifdef HWRENDER
 static boolean R_PrewarmLevelTextureBounded(INT32 texture, size_t maxpixels,
 	size_t *remaining, boolean retire_oversize)
@@ -2366,8 +2418,7 @@ void R_ContinueLevelWipePrecache(void)
 	const precise_t budget = I_GetPrecisePrecision() / 250;
 	UINT8 warmed;
 
-	if (!netgame || rendermode != render_opengl
-	|| vid.glstate != VID_GL_LIBRARY_LOADED)
+	if (!netgame || !VID_IsHardwareRenderer(rendermode))
 		return;
 
 
@@ -2420,7 +2471,7 @@ void R_ContinueLevelSpritePrecache(boolean blocking_warmup)
 	if (rendermode == render_soft)
 		hardware = false;
 #ifdef HWRENDER
-	else if (rendermode == render_opengl && vid.glstate == VID_GL_LIBRARY_LOADED)
+	else if (VID_IsHardwareRenderer(rendermode))
 		hardware = true;
 #endif
 	else
@@ -2567,7 +2618,7 @@ void R_ContinueLevelSpritePrecache(boolean blocking_warmup)
 	}
 }
 
-void R_PrecacheLevel(void)
+void R_PrecacheLevel(boolean warm_graphics)
 {
 	UINT8 *texturepresent;
 	UINT8 *textureanimationframes = NULL;
@@ -2613,7 +2664,7 @@ void R_PrecacheLevel(void)
 
 	if (rendermode == render_soft
 #ifdef HWRENDER
-	|| (rendermode == render_opengl && vid.glstate == VID_GL_LIBRARY_LOADED)
+	|| (VID_IsHardwareRenderer(rendermode))
 #endif
 	)
 	{
@@ -2675,7 +2726,7 @@ void R_PrecacheLevel(void)
 
 
 #ifdef HWRENDER
-	if (rendermode == render_opengl && vid.glstate == VID_GL_LIBRARY_LOADED)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		textureanimationframes = malloc((size_t)numtextures
 			* sizeof (*textureanimationframes));
@@ -2717,11 +2768,13 @@ void R_PrecacheLevel(void)
 			if (levelflats[j].type != LEVELFLAT_NONE)
 				levelflatprecachepresent[j] = true;
 		R_BuildLevelGraphicPriorities(NULL);
-		R_PrewarmInitialSoftwareLevelGraphics();
+		if (warm_graphics)
+		{
+			R_PrewarmInitialSoftwareLevelGraphics();
 #if defined(_WIN32) && !defined(DEDICATED)
-		I_ReportHitch("initial Software level graphics preload",
-			preload_started, 25);
+			I_ReportHitch("initial Software level graphics preload", preload_started, 25);
 #endif
+		}
 	}
 #ifdef HWRENDER
 	else
@@ -2743,10 +2796,13 @@ void R_PrecacheLevel(void)
 		free(textureanimationframes);
 		textureanimationframes = NULL;
 
-		preload_started = I_GetPreciseTime();
-		R_PrewarmInitialLevelGraphics();
-		I_ReportHitch("initial OpenGL level graphics preload",
-			preload_started, 25);
+		if (warm_graphics)
+		{
+			preload_started = I_GetPreciseTime();
+			R_PrewarmInitialLevelGraphics();
+			I_ReportHitch(va("initial %s level graphics preload", VID_RendererName(rendermode)),
+				preload_started, 25);
+		}
 	}
 #endif
 	}
@@ -2763,7 +2819,7 @@ void R_PrecacheLevel(void)
 
 	if (rendermode == render_soft
 #ifdef HWRENDER
-	|| (rendermode == render_opengl && vid.glstate == VID_GL_LIBRARY_LOADED)
+	|| (VID_IsHardwareRenderer(rendermode))
 #endif
 	)
 	{

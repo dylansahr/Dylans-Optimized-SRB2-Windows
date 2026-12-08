@@ -22,6 +22,7 @@
 #include <stdarg.h>
 #include <math.h>
 #include "../../r_local.h" // For rendertimefrac, used for the leveltime shader uniform
+#include "../../i_video.h"
 #include "r_opengl.h"
 #include "r_vbo.h"
 #include "../hw_shaders.h"
@@ -140,6 +141,7 @@ static GLint sprite_mag_filter = GL_NEAREST;
 static GLint anisotropic_filter = 0;
 static boolean model_lighting = false;
 boolean supportMipMap = false;
+boolean supportNPOT = false;
 
 const GLubyte *gl_version = NULL;
 const GLubyte *gl_renderer = NULL;
@@ -170,7 +172,8 @@ static GLuint screenTextures[NUMSCREENTEXTURES] = {0};
 
 
 static GLuint softwareFrameTexture = 0;
-static GLint softwareFrameTextureSize = 0;
+static GLint softwareFrameWidth, softwareFrameHeight;
+static GLint softwareFrameFilter;
 static boolean softwareFrameRGBA;
 
 // shortcut for ((float)1/i)
@@ -287,7 +290,6 @@ FUNCPRINTF static void GL_MSG_Error(const char *format, ...)
 /* 1.0 functions */
 /* Miscellaneous */
 #define pglClearColor glClearColor
-//glClear
 #define pglColorMask glColorMask
 #define pglAlphaFunc glAlphaFunc
 #define pglBlendFunc glBlendFunc
@@ -297,9 +299,7 @@ FUNCPRINTF static void GL_MSG_Error(const char *format, ...)
 #define pglEnable glEnable
 #define pglDisable glDisable
 #define pglGetFloatv glGetFloatv
-//glGetIntegerv
-//glGetString
-#define pglHint glHint
+#define pglPolygonMode glPolygonMode
 
 /* Depth Buffer */
 #define pglClearDepth glClearDepth
@@ -347,6 +347,7 @@ FUNCPRINTF static void GL_MSG_Error(const char *format, ...)
 /* Texture mapping */
 #define pglTexEnvi glTexEnvi
 #define pglTexParameteri glTexParameteri
+#define pglTexImage1D glTexImage1D
 #define pglTexImage2D glTexImage2D
 #define pglTexSubImage2D glTexSubImage2D
 
@@ -491,6 +492,47 @@ typedef void (APIENTRY * PFNglCopyTexSubImage2D) (GLenum target, GLint level, GL
 static PFNglCopyTexSubImage2D pglCopyTexSubImage2D;
 #endif
 
+#if defined(__ANDROID__) && !defined(STATIC_OPENGL)
+
+
+typedef void (APIENTRY * PFNglClearDepthfAndroid) (GLclampf depth);
+typedef void (APIENTRY * PFNglDepthRangefAndroid) (GLclampf near_val, GLclampf far_val);
+typedef void (APIENTRY * PFNglColor4fAndroid) (GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha);
+typedef void (APIENTRY * PFNglMaterialfAndroid) (GLenum face, GLenum pname, GLfloat param);
+
+static PFNglClearDepthfAndroid pglClearDepthfAndroid;
+static PFNglDepthRangefAndroid pglDepthRangefAndroid;
+static PFNglColor4fAndroid pglColor4fAndroid;
+static PFNglMaterialfAndroid pglMaterialfAndroid;
+
+static void APIENTRY AndroidClearDepth(GLclampd depth)
+{
+	pglClearDepthfAndroid((GLclampf)depth);
+}
+
+static void APIENTRY AndroidDepthRange(GLclampd near_val, GLclampd far_val)
+{
+	pglDepthRangefAndroid((GLclampf)near_val, (GLclampf)far_val);
+}
+
+static void APIENTRY AndroidColor4ubv(const GLubyte *v)
+{
+	pglColor4fAndroid(v[0] / 255.0f, v[1] / 255.0f, v[2] / 255.0f, v[3] / 255.0f);
+}
+
+static void APIENTRY AndroidMateriali(GLint face, GLenum pname, GLint param)
+{
+	if (pglMaterialfAndroid)
+		pglMaterialfAndroid((GLenum)face, pname, (GLfloat)param);
+}
+
+static void APIENTRY AndroidPolygonMode(GLenum face, GLenum mode)
+{
+	(void)face;
+	(void)mode;
+}
+#endif
+
 /* 1.2 functions for 3D textures */
 typedef void (APIENTRY * PFNglTexImage3D) (GLenum target, GLint level, GLint internalFormat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, const GLvoid *pixels);
 static PFNglTexImage3D pglTexImage3D;
@@ -580,12 +622,15 @@ boolean SetupGLfunc(void)
 	GETOPENGLFUNC(pglGetFloatv, glGetFloatv)
 	GETOPENGLFUNC(pglGetIntegerv, glGetIntegerv)
 	GETOPENGLFUNC(pglGetString, glGetString)
+#ifndef __ANDROID__
 	GETOPENGLFUNC(pglPolygonMode, glPolygonMode)
-
 	GETOPENGLFUNC(pglClearDepth, glClearDepth)
+#endif
 	GETOPENGLFUNC(pglDepthFunc, glDepthFunc)
 	GETOPENGLFUNC(pglDepthMask, glDepthMask)
+#ifndef __ANDROID__
 	GETOPENGLFUNC(pglDepthRange, glDepthRange)
+#endif
 	GETOPENGLFUNC(pglClearStencil, glClearStencil)
 	GETOPENGLFUNC(pglStencilFunc, glStencilFunc)
 	GETOPENGLFUNC(pglStencilMask, glStencilMask)
@@ -601,7 +646,9 @@ boolean SetupGLfunc(void)
 	GETOPENGLFUNC(pglScalef, glScalef)
 	GETOPENGLFUNC(pglTranslatef, glTranslatef)
 
+#ifndef __ANDROID__
 	GETOPENGLFUNC(pglColor4ubv, glColor4ubv)
+#endif
 
 	GETOPENGLFUNC(pglVertexPointer, glVertexPointer)
 	GETOPENGLFUNC(pglNormalPointer, glNormalPointer)
@@ -616,17 +663,38 @@ boolean SetupGLfunc(void)
 	GETOPENGLFUNC(pglLightfv, glLightfv)
 	GETOPENGLFUNC(pglLightModelfv, glLightModelfv)
 	GETOPENGLFUNC(pglMaterialfv, glMaterialfv)
+#ifndef __ANDROID__
 	GETOPENGLFUNC(pglMateriali, glMateriali)
+#endif
 
 	GETOPENGLFUNC(pglPixelStorei, glPixelStorei)
 	GETOPENGLFUNC(pglReadPixels, glReadPixels)
 
 	GETOPENGLFUNC(pglTexEnvi, glTexEnvi)
 	GETOPENGLFUNC(pglTexParameteri, glTexParameteri)
+#ifndef __ANDROID__
 	GETOPENGLFUNC(pglTexImage1D, glTexImage1D)
+#endif
 	GETOPENGLFUNC(pglTexImage2D, glTexImage2D)
 	GETOPENGLFUNC(pglTexSubImage2D, glTexSubImage2D)
+#ifndef __ANDROID__
 	GETOPENGLFUNC(pglGetTexImage, glGetTexImage)
+#endif
+
+#ifdef __ANDROID__
+	pglClearDepthfAndroid = GetGLFunc("glClearDepthf");
+	pglDepthRangefAndroid = GetGLFunc("glDepthRangef");
+	pglColor4fAndroid = GetGLFunc("glColor4f");
+	pglMaterialfAndroid = GetGLFunc("glMaterialf");
+	if (pglClearDepthfAndroid)
+		pglClearDepth = AndroidClearDepth;
+	if (pglDepthRangefAndroid)
+		pglDepthRange = AndroidDepthRange;
+	if (pglColor4fAndroid)
+		pglColor4ubv = AndroidColor4ubv;
+	pglMateriali = AndroidMateriali;
+	pglPolygonMode = AndroidPolygonMode;
+#endif
 
 	GETOPENGLFUNC(pglGenTextures, glGenTextures)
 	GETOPENGLFUNC(pglDeleteTextures, glDeleteTextures)
@@ -767,6 +835,7 @@ void SetupGLFunc4(void)
 
 	/* 1.2 funcs */
 	pglTexImage3D = GetGLFunc("glTexImage3D");
+
 	/* 1.3 funcs */
 	pglActiveTexture = GetGLFunc("glActiveTexture");
 	pglMultiTexCoord2f = GetGLFunc("glMultiTexCoord2f");
@@ -809,7 +878,10 @@ void SetupGLFunc4(void)
 
 EXPORT boolean HWRAPI(InitShaders) (void)
 {
-#ifdef GL_SHADERS
+#if defined(__ANDROID__)
+
+	return false;
+#elif defined(GL_SHADERS)
 	if (!pglUseProgram)
 		return false;
 
@@ -1283,6 +1355,42 @@ void SetStates(void)
 // -----------------+
 // DeleteTexture    : Deletes a texture from the GPU and frees its data
 // -----------------+
+static boolean texture_cache_parked;
+static GLuint *retired_textures;
+static size_t retired_count, retired_capacity;
+
+static void DeleteTextureNames(GLsizei count, const GLuint *names)
+{
+	if (!texture_cache_parked)
+	{
+		pglDeleteTextures(count, names);
+		return;
+	}
+	const size_t needed = retired_count + (size_t)count;
+	if (needed > retired_capacity)
+	{
+		retired_capacity = max(needed, max(256, retired_capacity * 2));
+		GLuint *new_names = realloc(retired_textures, retired_capacity * sizeof *new_names);
+		if (!new_names)
+			I_Error("Could not queue OpenGL texture deletions");
+		retired_textures = new_names;
+	}
+	memcpy(retired_textures + retired_count, names, (size_t)count * sizeof *names);
+	retired_count = needed;
+}
+
+void GL_ParkTextureCache(boolean parked)
+{
+	texture_cache_parked = parked;
+	if (parked || !retired_count)
+		return;
+	for (size_t i = 0; i < retired_count; i += 256)
+		pglDeleteTextures((GLsizei)min(256, retired_count - i), retired_textures + i);
+	free(retired_textures);
+	retired_textures = NULL;
+	retired_count = retired_capacity = 0;
+}
+
 EXPORT void HWRAPI(DeleteTexture) (GLMipmap_t *pTexInfo)
 {
 	FTextureInfo *entry;
@@ -1292,7 +1400,8 @@ EXPORT void HWRAPI(DeleteTexture) (GLMipmap_t *pTexInfo)
 		return;
 
 	downloaded = pTexInfo->downloaded;
-	pglDeleteTextures(1, (GLuint *)&pTexInfo->downloaded);
+	const GLuint name = downloaded;
+	DeleteTextureNames(1, &name);
 	if (tex_downloaded == downloaded)
 		tex_downloaded = 0;
 	entry = FindTextureCacheEntry(downloaded);
@@ -1328,7 +1437,7 @@ void Flush(void)
 			pTexInfo->downloaded = 0;
 			if (delete_count == (GLsizei)(sizeof delete_batch / sizeof delete_batch[0]))
 			{
-				pglDeleteTextures(delete_count, delete_batch);
+				DeleteTextureNames(delete_count, delete_batch);
 				delete_count = 0;
 			}
 		}
@@ -1340,7 +1449,7 @@ void Flush(void)
 		free(pTexInfo);
 	}
 	if (delete_count)
-		pglDeleteTextures(delete_count, delete_batch);
+		DeleteTextureNames(delete_count, delete_batch);
 
 	TexCacheTail = TexCacheHead = NULL; //Hurdler: well, TexCacheHead is already NULL
 	tex_downloaded = 0;
@@ -1580,8 +1689,12 @@ static void Clamp2D(GLenum pname)
 
 static void SetBlendEquation(GLenum mode)
 {
+#ifdef __ANDROID__
+	(void)mode;
+#else
 	if (pglBlendEquation)
 		pglBlendEquation(mode);
+#endif
 }
 
 static void SetBlendMode(FBITFIELD flags)
@@ -2024,9 +2137,10 @@ EXPORT void HWRAPI(UpdateTexture) (GLMipmap_t *pTexInfo)
 	}
 	else
 	{
+		const GLint internal_format = pTexInfo->truecolor_png ? GL_RGBA8 : textureformatGL;
 		if (activeMipMap)
 		{
-			pglTexImage2D(GL_TEXTURE_2D, 0, textureformatGL, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, ptex);
+			pglTexImage2D(GL_TEXTURE_2D, 0, internal_format, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, ptex);
 			// Control the mipmap level of detail
 			pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_LOD, 0); // the lower the number, the higer the detail
 			if ((pTexInfo->flags & TF_TRANSPARENT) && !(pTexInfo->flags & TF_SPRITE))
@@ -2039,7 +2153,7 @@ EXPORT void HWRAPI(UpdateTexture) (GLMipmap_t *pTexInfo)
 			if (update)
 				pglTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, ptex);
 			else
-				pglTexImage2D(GL_TEXTURE_2D, 0, textureformatGL, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, ptex);
+				pglTexImage2D(GL_TEXTURE_2D, 0, internal_format, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, ptex);
 		}
 	}
 
@@ -2057,7 +2171,8 @@ EXPORT void HWRAPI(UpdateTexture) (GLMipmap_t *pTexInfo)
 		Clamp2D(GL_TEXTURE_WRAP_T);
 
 	if (maximumAnisotropy)
-		pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, anisotropic_filter);
+		pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT,
+			(pTexInfo->flags & TF_SPRITE) ? 1 : anisotropic_filter);
 }
 
 // -----------------+
@@ -2564,6 +2679,9 @@ EXPORT void HWRAPI(RenderSkyDome) (gl_sky_t *sky)
 
 	pglRotatef(270.0f, 0.0f, 1.0f, 0.0f);
 
+
+
+
 	for (j = 0; j < 2; j++)
 	{
 		for (i = 0; i < sky->loopcount; i++)
@@ -2664,6 +2782,8 @@ static void ApplyCachedAnisotropy(void)
 
 	for (entry = TexCacheHead; entry; entry = entry->next)
 	{
+		if (entry->texture->flags & TF_SPRITE)
+			continue;
 		pglBindTexture(GL_TEXTURE_2D, entry->downloaded);
 		pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, anisotropic_filter);
 	}
@@ -2684,26 +2804,35 @@ EXPORT void HWRAPI(SetSpecialState) (hwdspecialstate_t IdState, INT32 Value)
 			break;
 
 		case HWD_SET_TEXTUREFILTERMODE:
-			ConfigureFilterMode(Value, &min_filter, &mag_filter, &MipMap);
-
-
-
-
-
-
-			Flush();
-			break;
-
 		case HWD_SET_SPRITEFILTERMODE:
-			ConfigureFilterMode(Value, &sprite_min_filter, &sprite_mag_filter, &SpriteMipMap);
-			Flush();
+		{
+			const boolean sprite = IdState == HWD_SET_SPRITEFILTERMODE;
+			GLint *current_min = sprite ? &sprite_min_filter : &min_filter;
+			GLint *current_mag = sprite ? &sprite_mag_filter : &mag_filter;
+			GLboolean *current_mip = sprite ? &SpriteMipMap : &MipMap;
+			GLint new_min, new_mag;
+			GLboolean new_mip;
+			ConfigureFilterMode(Value, &new_min, &new_mag, &new_mip);
+			if (*current_min != new_min || *current_mag != new_mag || *current_mip != new_mip)
+			{
+				*current_min = new_min;
+				*current_mag = new_mag;
+				*current_mip = new_mip;
+				Flush();
+			}
 			break;
+		}
 
 		case HWD_SET_TEXTUREANISOTROPICMODE:
-
-			anisotropic_filter = Value ? min(Value,maximumAnisotropy) : 1;
-			ApplyCachedAnisotropy();
+		{
+			const GLint new_filter = Value ? min(Value, maximumAnisotropy) : 1;
+			if (anisotropic_filter != new_filter)
+			{
+				anisotropic_filter = new_filter;
+				ApplyCachedAnisotropy();
+			}
 			break;
+		}
 
 		case HWD_SET_WIREFRAME:
 			pglPolygonMode(GL_FRONT_AND_BACK, Value ? GL_LINE : GL_FILL);
@@ -2894,8 +3023,10 @@ static void AllocLerpTinyBuffer(size_t size)
 
 static void CreateModelVBO(mesh_t *mesh, mdlframe_t *frame)
 {
-	int bufferSize = sizeof(vbo64_t)*mesh->numTriangles * 3;
-	vbo64_t *buffer = (vbo64_t*)malloc(bufferSize);
+	const size_t bufferSize = sizeof(vbo64_t) * (size_t)mesh->numTriangles * 3;
+	vbo64_t *buffer = malloc(bufferSize);
+	if (!buffer)
+		return;
 	vbo64_t *bufPtr = buffer;
 
 	float *vertPtr = frame->vertices;
@@ -2962,8 +3093,10 @@ static void CreateModelVBO(mesh_t *mesh, mdlframe_t *frame)
 
 static void CreateModelVBOTiny(mesh_t *mesh, tinyframe_t *frame)
 {
-	int bufferSize = sizeof(vbotiny_t)*mesh->numTriangles * 3;
-	vbotiny_t *buffer = (vbotiny_t*)malloc(bufferSize);
+	const size_t bufferSize = sizeof(vbotiny_t) * (size_t)mesh->numVertices;
+	vbotiny_t *buffer = malloc(bufferSize);
+	if (!buffer)
+		return;
 	vbotiny_t *bufPtr = buffer;
 
 	short *vertPtr = frame->vertices;
@@ -3005,41 +3138,33 @@ static void CreateModelVBOTiny(mesh_t *mesh, tinyframe_t *frame)
 	pglBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
-EXPORT void HWRAPI(CreateModelVBOs) (model_t *model)
+void GL_DeleteModelBuffers(model_t *model)
 {
-	int i;
-	for (i = 0; i < model->numMeshes; i++)
+	if (!pglDeleteBuffers)
+		return;
+
+	for (int i = 0; i < model->numMeshes; i++)
 	{
 		mesh_t *mesh = &model->meshes[i];
-
-		if (mesh->frames)
+		for (int j = 0; j < mesh->numFrames; j++)
 		{
-			int j;
-			for (j = 0; j < model->meshes[i].numFrames; j++)
-			{
-				mdlframe_t *frame = &mesh->frames[j];
-				if (frame->vboID)
-					pglDeleteBuffers(1, &frame->vboID);
-				frame->vboID = 0;
-				CreateModelVBO(mesh, frame);
-			}
-		}
-		else if (mesh->tinyframes)
-		{
-			int j;
-			for (j = 0; j < model->meshes[i].numFrames; j++)
-			{
-				tinyframe_t *frame = &mesh->tinyframes[j];
-				if (frame->vboID)
-					pglDeleteBuffers(1, &frame->vboID);
-				frame->vboID = 0;
-				CreateModelVBOTiny(mesh, frame);
-			}
+			GLuint *id = mesh->frames ? &mesh->frames[j].vboID : &mesh->tinyframes[j].vboID;
+			if (*id)
+				pglDeleteBuffers(1, id);
+			*id = 0;
 		}
 	}
 }
 
+EXPORT void HWRAPI(CreateModelVBOs) (model_t *model)
+{
+	// DrawModel creates each buffer when its animation frame is first used.
+	GL_DeleteModelBuffers(model);
+}
+
 #define BUFFER_OFFSET(i) ((void*)(i))
+
+#include "../hw_modelinterp.h"
 
 static void DrawModelEx(model_t *model, INT32 frameIndex, float duration, float tics, INT32 nextFrameIndex, FTransform *pos, float hscale, float vscale, UINT8 flipped, UINT8 hflipped, FSurfaceInfo *Surface)
 {
@@ -3206,18 +3331,22 @@ static void DrawModelEx(model_t *model, INT32 frameIndex, float duration, float 
 	for (i = 0; i < model->numMeshes; i++)
 	{
 		mesh_t *mesh = &model->meshes[i];
+		const boolean interpolate = nextFrameIndex >= 0 && pol > 0.0f
+			&& R_ModelMeshCanBlend(mesh, frameIndex % mesh->numFrames, nextFrameIndex % mesh->numFrames);
 
 		if (useTinyFrames)
 		{
 			tinyframe_t *frame = &mesh->tinyframes[frameIndex % mesh->numFrames];
 			tinyframe_t *nextframe = NULL;
 
-			if (nextFrameIndex != -1)
+			if (interpolate)
 				nextframe = &mesh->tinyframes[nextFrameIndex % mesh->numFrames];
 
 			if (!nextframe || fpclassify(pol) == FP_ZERO)
 			{
-				if (useVBO)
+				if (useVBO && !frame->vboID)
+					CreateModelVBOTiny(mesh, frame);
+				if (useVBO && frame->vboID)
 				{
 					pglBindBuffer(GL_ARRAY_BUFFER, frame->vboID);
 					pglVertexPointer(3, GL_SHORT, sizeof(vbotiny_t), BUFFER_OFFSET(0));
@@ -3285,12 +3414,14 @@ static void DrawModelEx(model_t *model, INT32 frameIndex, float duration, float 
 			mdlframe_t *frame = &mesh->frames[frameIndex % mesh->numFrames];
 			mdlframe_t *nextframe = NULL;
 
-			if (nextFrameIndex != -1)
+			if (interpolate)
 				nextframe = &mesh->frames[nextFrameIndex % mesh->numFrames];
 
 			if (!nextframe || fpclassify(pol) == FP_ZERO)
 			{
-				if (useVBO)
+				if (useVBO && !frame->vboID)
+					CreateModelVBO(mesh, frame);
+				if (useVBO && frame->vboID)
 				{
 					pglBindBuffer(GL_ARRAY_BUFFER, frame->vboID);
 					pglVertexPointer(3, GL_FLOAT, sizeof(vbo64_t), BUFFER_OFFSET(0));
@@ -3828,40 +3959,51 @@ void OglDestroySoftwareFrame(void)
 
 	pglDeleteTextures(1, &softwareFrameTexture);
 	softwareFrameTexture = 0;
-	softwareFrameTextureSize = 0;
+	softwareFrameWidth = softwareFrameHeight = 0;
+	softwareFrameFilter = 0;
 }
 
 void OglRenderSoftwareFrame(const void *pixels, INT32 width, INT32 height, boolean rgba,
 	INT32 outputx, INT32 outputy, INT32 outputwidth, INT32 outputheight)
 {
-	INT32 texsize = 512;
-	float xfix, yfix;
+	INT32 texwidth = width, texheight = height;
 	const float verts[12] = {-1, -1, 1, -1, 1, 1, 1, 1, 1, 1, -1, 1};
-	float texcoords[8];
 	FRGBAFloat clearColour;
 
 	if (!pixels || width <= 0 || height <= 0 || outputwidth <= 0 || outputheight <= 0)
 		return;
 
-	while (texsize < width || texsize < height)
-		texsize <<= 1;
+	if (!supportNPOT)
+	{
+		INT32 texsize = 512;
+		while (texsize < width || texsize < height)
+			texsize <<= 1;
+		texwidth = texheight = texsize;
+	}
 
 	if (!softwareFrameTexture)
 		pglGenTextures(1, &softwareFrameTexture);
 
 	pglActiveTexture(GL_TEXTURE0);
 	pglBindTexture(GL_TEXTURE_2D, softwareFrameTexture);
-	pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-	pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	Clamp2D(GL_TEXTURE_WRAP_S);
-	Clamp2D(GL_TEXTURE_WRAP_T);
+	const GLint filter = supportNPOT && VID_IsFractionalScale(width, height, outputwidth, outputheight)
+		? GL_LINEAR : GL_NEAREST;
+	if (softwareFrameFilter != filter)
+	{
+		pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+		pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+		Clamp2D(GL_TEXTURE_WRAP_S);
+		Clamp2D(GL_TEXTURE_WRAP_T);
+		softwareFrameFilter = filter;
+	}
 
 	const GLenum format = rgba ? GL_RGBA : GL_RGB;
 	const GLenum type = rgba ? GL_UNSIGNED_BYTE : GL_UNSIGNED_SHORT_5_6_5;
-	if (softwareFrameTextureSize != texsize || (rgba && !softwareFrameRGBA))
+	if (softwareFrameWidth != texwidth || softwareFrameHeight != texheight || (rgba && !softwareFrameRGBA))
 	{
-		pglTexImage2D(GL_TEXTURE_2D, 0, format, texsize, texsize, 0, format, type, NULL);
-		softwareFrameTextureSize = texsize;
+		pglTexImage2D(GL_TEXTURE_2D, 0, format, texwidth, texheight, 0, format, type, NULL);
+		softwareFrameWidth = texwidth;
+		softwareFrameHeight = texheight;
 		softwareFrameRGBA = rgba;
 	}
 
@@ -3892,14 +4034,9 @@ void OglRenderSoftwareFrame(const void *pixels, INT32 width, INT32 height, boole
 	pglLoadIdentity();
 	pglViewport(outputx, outputy, outputwidth, outputheight);
 
-	xfix = (float)width / (float)texsize;
-	yfix = (float)height / (float)texsize;
-
-
-	texcoords[0] = 0.0f; texcoords[1] = yfix;
-	texcoords[2] = 0.0f; texcoords[3] = 0.0f;
-	texcoords[4] = xfix; texcoords[5] = 0.0f;
-	texcoords[6] = xfix; texcoords[7] = yfix;
+	const float xfix = (float)width / texwidth;
+	const float yfix = (float)height / texheight;
+	const float texcoords[8] = {0, yfix, 0, 0, xfix, 0, xfix, yfix};
 
 	clearColour.red = clearColour.green = clearColour.blue = 0.0f;
 	clearColour.alpha = 1.0f;

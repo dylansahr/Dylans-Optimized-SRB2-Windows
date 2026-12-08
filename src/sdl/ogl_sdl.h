@@ -21,12 +21,16 @@
 
 boolean OglSdlSurface(INT32 w, INT32 h);
 void OglSdlReleaseRenderTarget(void);
+void OglSdlParkTextureCache(boolean parked);
 
+int OglSdlGetSwapInterval(void);
 void OglSdlSetVSync(INT32 mode, boolean report);
 boolean OglSdlCompositorProvidesPacing(void);
 void OglSdlFinishUpdate(INT32 vidwait);
 void OglSdlPresentSoftware(const void *pixels, INT32 width, INT32 height, INT32 vidwait, boolean rgba);
 void OglSdlDestroySoftwarePresenter(void);
+struct model_s;
+void OglSdlDeleteModelBuffers(struct model_s *model);
 
 extern SDL_Renderer *renderer;
 extern SDL_GLContext sdlglcontext;

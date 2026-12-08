@@ -60,7 +60,7 @@
 
 #ifdef HAVE_SDL
 #include "sdl/hwsym_sdl.h"
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
 #ifndef _LARGEFILE64_SOURCE
 typedef off_t off64_t;
 #endif
@@ -199,6 +199,7 @@ static char movie_ffmpeg_path[MAX_PATH];
 static HANDLE movie_ffmpeg_process = NULL;
 static HANDLE movie_ffmpeg_input = NULL;
 static boolean movie_async_recording = false;
+static boolean movie_finishing = false;
 static boolean movie_capture_gif = false;
 static boolean movie_capture_failed = false;
 #define MOVIE_FRAME_QUEUE_SIZE 6
@@ -207,6 +208,7 @@ typedef struct
 	UINT8 *pixels;
 	UINT32 repeats;
 	boolean indexed;
+	boolean scaled;
 	UINT8 palette[768];
 } movie_frame_slot_t;
 static const UINT8 *M_PrepareMovieFrame(const movie_frame_slot_t *slot);
@@ -614,8 +616,8 @@ void M_FirstLoadConfig(void)
 {
 	// configfile is initialised by d_main when searching for the wad?
 
-	// check for a custom config file
-	if (M_CheckParm("-config") && M_IsNextParm())
+	const boolean customconfig = M_CheckParm("-config") && M_IsNextParm();
+	if (customconfig)
 	{
 		strcpy(configfile, M_GetNextParm());
 		CONS_Printf(M_GetText("config file: %s\n"), configfile);
@@ -636,7 +638,10 @@ void M_FirstLoadConfig(void)
 	CV_InitFilterVar();
 
 	// load config, make sure those commands doesnt require the screen...
-	COM_BufInsertText(va("exec \"%s\"\n", configfile));
+#if defined(_WIN32) && defined(HAVE_SDL)
+	if (!I_OptimizedInstallDirectory() || customconfig || FIL_FileOK(configfile))
+#endif
+		COM_BufInsertText(va("exec \"%s\"\n", configfile));
 	// no COM_BufExecute() needed; that does it right away
 
 	// don't filter anymore vars and don't let this convsvar be changed
@@ -925,18 +930,7 @@ static void M_CapturePNGText(pngtextsnapshot_t *snapshot, PNG_CONST png_byte mov
 		"Unknown");
 #endif
 
-	switch (rendermode)
-	{
-		case render_soft:
-			snprintf(snapshot->text[7], sizeof snapshot->text[7], "Software");
-			break;
-		case render_opengl:
-			snprintf(snapshot->text[7], sizeof snapshot->text[7], "OpenGL");
-			break;
-		default: // Just in case
-			snprintf(snapshot->text[7], sizeof snapshot->text[7], "None");
-			break;
-	}
+	snprintf(snapshot->text[7], sizeof snapshot->text[7], "%s", VID_RendererName(rendermode));
 	snprintf(snapshot->text[8], sizeof snapshot->text[8], "%s", comprevision);
 	snprintf(snapshot->text[9], sizeof snapshot->text[9], "%s", compdate);
 	snprintf(snapshot->text[10], sizeof snapshot->text[10], "%s", comptime);
@@ -1310,6 +1304,7 @@ typedef struct
 	char frames[MAX_WADPATH];
 	char audio[MAX_WADPATH];
 	char output[MAX_WADPATH];
+	char ffmpeg[MAX_PATH];
 	boolean gif;
 	boolean audio_enabled;
 	UINT64 timeline_frames;
@@ -1318,7 +1313,7 @@ typedef struct
 	UINT32 capture_skips;
 } movie_encode_job_t;
 
-static boolean M_StartHiddenProcessAndWait(char *commandline)
+static boolean M_StartHiddenProcessAndWait(const char *program, char *commandline)
 {
 	STARTUPINFOA startup;
 	PROCESS_INFORMATION process;
@@ -1326,8 +1321,8 @@ static boolean M_StartHiddenProcessAndWait(char *commandline)
 	memset(&startup, 0, sizeof startup);
 	startup.cb = sizeof startup;
 	memset(&process, 0, sizeof process);
-	if (!CreateProcessA(movie_ffmpeg_path, commandline, NULL, NULL, FALSE,
-		CREATE_NO_WINDOW, NULL, NULL, &startup, &process))
+	if (!CreateProcessA(program, commandline, NULL, NULL, FALSE,
+		CREATE_NO_WINDOW|BELOW_NORMAL_PRIORITY_CLASS, NULL, NULL, &startup, &process))
 		return false;
 	CloseHandle(process.hThread);
 	WaitForSingleObject(process.hProcess, INFINITE);
@@ -1363,13 +1358,23 @@ static void M_WaitForMovieEncode(void *userdata)
 
 	if (capture_exit == 0 && job->gif)
 	{
+		// A single split filter graph can buffer every video frame until the
+		// global palette is ready. Separate passes keep memory bounded.
+		char palette[MAX_WADPATH + sizeof "-palette.png"];
+		snprintf(palette, sizeof palette, "%s-palette.png", job->frames);
 		snprintf(commandline, sizeof commandline,
 			"\"%s\" -y -hide_banner -loglevel error -i \"%s\" "
-			"-filter_complex \"[0:v]split[a][b];[a]palettegen=stats_mode=diff[p];"
-			"[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle\" "
-			"-loop 0 \"%s\"",
-			movie_ffmpeg_path, job->frames, job->output);
-		finalized = M_StartHiddenProcessAndWait(commandline);
+			"-vf palettegen=stats_mode=diff -frames:v 1 -update 1 \"%s\"",
+			job->ffmpeg, job->frames, palette);
+		if (M_StartHiddenProcessAndWait(job->ffmpeg, commandline))
+		{
+			snprintf(commandline, sizeof commandline,
+				"\"%s\" -y -hide_banner -loglevel error -i \"%s\" -i \"%s\" "
+				"-filter_complex \"[0:v][1:v]paletteuse=dither=sierra2_4a:diff_mode=rectangle\" "
+				"-loop 0 \"%s\"", job->ffmpeg, job->frames, palette, job->output);
+			finalized = M_StartHiddenProcessAndWait(job->ffmpeg, commandline);
+		}
+		remove(palette);
 	}
 
 	if (finalized)
@@ -1475,8 +1480,9 @@ static boolean M_CaptureMovieFrame(movie_frame_slot_t *slot)
 {
 	if (vid.width != movie_capture_source_width || vid.height != movie_capture_source_height)
 		return false;
+	slot->scaled = false;
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		slot->indexed = false;
 		return HWR_ReadScreenshot(slot->pixels);
@@ -1485,11 +1491,17 @@ static boolean M_CaptureMovieFrame(movie_frame_slot_t *slot)
 	if (V_HasSoftwareColors())
 	{
 		slot->indexed = false;
-		V_ReadSoftwareRGB(slot->pixels, cv_screenshot_colorprofile.value != 0);
+		if (movie_capture_xmap)
+		{
+			V_ReadScaledSoftwareRGB(slot->pixels, cv_screenshot_colorprofile.value != 0,
+				movie_capture_width, movie_capture_height, movie_capture_xmap, movie_capture_ymap);
+			slot->scaled = true;
+		}
+		else
+			V_ReadSoftwareRGB(slot->pixels, cv_screenshot_colorprofile.value != 0);
 		return true;
 	}
-	I_ReadScreen(screens[2]);
-	memcpy(slot->pixels, screens[2], (size_t)vid.width * vid.height);
+	I_ReadScreen(slot->pixels);
 	M_CreateScreenShotPalette();
 	memcpy(slot->palette, screenshot_palette, sizeof slot->palette);
 	slot->indexed = true;
@@ -1498,8 +1510,8 @@ static boolean M_CaptureMovieFrame(movie_frame_slot_t *slot)
 
 static const UINT8 *M_PrepareMovieFrame(const movie_frame_slot_t *slot)
 {
-	if (!slot->indexed && movie_capture_width == movie_capture_source_width
-	&& movie_capture_height == movie_capture_source_height) return slot->pixels;
+	if (!slot->indexed && (slot->scaled || !movie_capture_xmap))
+		return slot->pixels;
 	for (INT32 y = 0; y < movie_capture_height; ++y)
 	{
 		const INT32 sy = movie_capture_ymap ? movie_capture_ymap[y] : y;
@@ -1561,8 +1573,12 @@ static moviemode_t M_StartMovieCapture(const char *pathname, boolean gif)
 	const char *freename;
 	char basename[13];
 	boolean queue_initialized = false, reserved = false;
-	if (gif && !SearchPathA(NULL, "ffmpeg.exe", NULL, sizeof movie_ffmpeg_path, movie_ffmpeg_path, NULL))
-		return MM_OFF;
+	if (gif)
+	{
+		const DWORD found = SearchPathA(NULL, "ffmpeg.exe", NULL, sizeof movie_ffmpeg_path, movie_ffmpeg_path, NULL);
+		if (!found || found >= sizeof movie_ffmpeg_path)
+			return MM_OFF;
+	}
 	if (!(freename = Newsnapshotfile(pathname, gif ? "gif" : "mp4")))
 	{ CONS_Alert(CONS_ERROR, "Couldn't reserve a recording filename in %s\n", pathname); return MM_OFF; }
 	strlcpy(basename, freename, sizeof basename); basename[8] = '\0';
@@ -1748,6 +1764,13 @@ void M_StartMovie(void)
 
 	if (moviemode)
 		return;
+#ifdef _WIN32
+	if (movie_finishing)
+	{
+		CONS_Printf("The previous recording is still finishing.\n");
+		return;
+	}
+#endif
 
 	if (cv_movie_option.value == 0)
 		strcpy(pathname, usehome ? srb2home : srb2path);
@@ -1933,19 +1956,14 @@ void M_SaveFrame(void)
 #endif
 }
 
-void M_StopMovie(void)
+void M_PollMovieCapture(void)
 {
-#if NUMSCREENS > 2
-#ifdef _WIN32
-	if (movie_async_recording)
+#if NUMSCREENS > 2 && defined(_WIN32)
+	if (movie_finishing && WaitForSingleObject(movie_frame_writer_thread, 0) == WAIT_OBJECT_0)
 	{
 		movie_encode_job_t *job;
-		if (movie_video_recording)
-			I_StopMovieAudioCapture();
-		movie_video_recording = false;
-		movie_frame_writer_stop = true;
-		SetEvent(movie_frame_queue_event);
-		WaitForSingleObject(movie_frame_writer_thread, INFINITE);
+		movie_finishing = false;
+		movie_async_recording = false;
 		CloseHandle(movie_frame_writer_thread); movie_frame_writer_thread = NULL;
 		CloseHandle(movie_frame_queue_event); movie_frame_queue_event = NULL;
 		DeleteCriticalSection(&movie_frame_queue_lock);
@@ -1960,8 +1978,6 @@ void M_StopMovie(void)
 			remove(movie_video_audio);
 			remove(movie_video_output);
 			movie_native_recording = movie_native_audio = movie_native_pending = false;
-			movie_async_recording = false;
-			moviemode = MM_OFF;
 			CONS_Printf("Recording cancelled before the first frame.\n");
 			return;
 		}
@@ -1975,6 +1991,7 @@ void M_StopMovie(void)
 			strlcpy(job->frames, movie_video_frames, sizeof job->frames);
 			strlcpy(job->audio, movie_video_audio, sizeof job->audio);
 			strlcpy(job->output, movie_video_output, sizeof job->output);
+			strlcpy(job->ffmpeg, movie_ffmpeg_path, sizeof job->ffmpeg);
 			job->gif = movie_capture_gif;
 			job->audio_enabled = movie_native_recording && movie_native_audio;
 			job->timeline_frames = movie_frames_scheduled;
@@ -1998,8 +2015,24 @@ void M_StopMovie(void)
 		}
 		movie_ffmpeg_process = NULL;
 		movie_native_recording = movie_native_audio = movie_native_pending = false;
-		movie_async_recording = movie_capture_gif = false;
+		movie_capture_gif = false;
+	}
+#endif
+}
+
+void M_StopMovie(void)
+{
+#if NUMSCREENS > 2
+#ifdef _WIN32
+	if (movie_async_recording && !movie_finishing)
+	{
+		if (movie_video_recording)
+			I_StopMovieAudioCapture();
+		movie_video_recording = false;
+		movie_frame_writer_stop = true;
+		movie_finishing = true;
 		moviemode = MM_OFF;
+		SetEvent(movie_frame_queue_event);
 		CONS_Printf(M_GetText("Movie mode disabled.\n"));
 		return;
 	}
@@ -2041,6 +2074,19 @@ void M_StopMovie(void)
 #endif
 }
 
+void M_FinishMoviesOnExit(void)
+{
+	if (moviemode != MM_OFF)
+		M_StopMovie();
+#if NUMSCREENS > 2 && defined(_WIN32)
+	if (movie_finishing)
+	{
+		WaitForSingleObject(movie_frame_writer_thread, INFINITE);
+		M_PollMovieCapture();
+	}
+#endif
+}
+
 // ==========================================================================
 //                            SCREEN SHOTS
 // ==========================================================================
@@ -2068,7 +2114,7 @@ static void PNG_file_warn(png_structp PNG, png_const_charp pngtext)
 
 static boolean M_SavePNGConfigured(const char *filename, void *data, int width, int height,
 	const UINT8 *palette, pngtextsnapshot_t *snapshot, INT32 compression_level,
-	INT32 memory_level, INT32 strategy, INT32 window_bits)
+	INT32 memory_level, INT32 strategy, INT32 window_bits, boolean single_screenshot)
 {
 	png_structp png_ptr;
 	png_infop png_info_ptr;
@@ -2127,13 +2173,17 @@ static boolean M_SavePNGConfigured(const char *filename, void *data, int width, 
 	png_set_user_limits(png_ptr, MAXVIDWIDTH, MAXVIDHEIGHT);
 #endif
 
-	//png_set_filter(png_ptr, 0, PNG_ALL_FILTERS);
+	// Limit the search effort for single captures while keeping the PNG lossless.
+	if (single_screenshot)
+		compression_level -= min(3, max(0, compression_level - 3));
 
 	png_set_compression_level(png_ptr, compression_level);
 	png_set_compression_mem_level(png_ptr, memory_level);
 	png_set_compression_window_bits(png_ptr, window_bits);
 
 	M_PNGhdr(png_ptr, png_info_ptr, width, height, PLTE);
+	if (single_screenshot && strategy == Z_DEFAULT_STRATEGY)
+		png_set_filter(png_ptr, PNG_FILTER_TYPE_BASE, PNG_FILTER_NONE);
 	png_set_compression_strategy(png_ptr, strategy);
 
 #ifdef PNG_TEXT_SUPPORTED
@@ -2159,7 +2209,7 @@ boolean M_SavePNG(const char *filename, void *data, int width, int height, const
 	M_CapturePNGText(&snapshot, false);
 	return M_SavePNGConfigured(filename, data, width, height, palette, &snapshot,
 		cv_zlib_level.value, cv_zlib_memory.value,
-		cv_zlib_strategy.value, cv_zlib_window_bits.value);
+		cv_zlib_strategy.value, cv_zlib_window_bits.value, moviemode != MM_SCREENSHOT);
 }
 
 #ifdef HAVE_THREADS
@@ -2199,7 +2249,7 @@ static void M_AsyncScreenshotWorker(void *userdata)
 	asyncscreenshot_t *job = (asyncscreenshot_t *)userdata;
 	boolean result = M_SavePNGConfigured(job->filename, job->pixels, job->width, job->height,
 		job->paletted ? job->palette : NULL, &job->metadata,
-		job->compression_level, job->memory_level, job->strategy, job->window_bits);
+		job->compression_level, job->memory_level, job->strategy, job->window_bits, true);
 
 	I_lock_mutex(&asyncscreenshot_mutex);
 	job->result = result;
@@ -2408,6 +2458,7 @@ void M_DoScreenShot(void)
 #if NUMSCREENS > 2
 	const char *freename = NULL;
 	char pathname[MAX_WADPATH];
+	char filename[MAX_WADPATH + 16];
 	boolean ret = false;
 	UINT8 *linear = NULL;
 
@@ -2447,12 +2498,15 @@ void M_DoScreenShot(void)
 #else
 	if (rendermode == render_soft)
 		freename = Newsnapshotfile(pathname,"pcx");
-	else if (rendermode == render_opengl)
+	else if (VID_IsHardwareRenderer(rendermode))
 		freename = Newsnapshotfile(pathname,"tga");
 #endif
 
 	if (!freename)
 		goto failure;
+
+	// PNG metadata also uses va(), so keep a stable filename through the write.
+	snprintf(filename, sizeof filename, pandf, pathname, freename);
 
 #ifdef USE_PNG
 	const boolean software_rgb = V_HasSoftwareColors();
@@ -2482,16 +2536,13 @@ void M_DoScreenShot(void)
 			}
 		}
 #ifdef HWRENDER
-		else if (rendermode == render_opengl)
+		else if (VID_IsHardwareRenderer(rendermode))
 			linear = HWR_GetScreenshot();
 #endif
 		if (!linear)
 			goto failure;
-		if (M_StartAsyncScreenshot(va(pandf,pathname,freename), pathname, freename, linear, paletted))
-		{
-			CONS_Printf(M_GetText("Screen shot captured. Saving %s...\n"), freename);
+		if (M_StartAsyncScreenshot(filename, pathname, freename, linear, paletted))
 			return;
-		}
 		free(linear);
 		linear = NULL;
 		goto failure;
@@ -2507,25 +2558,25 @@ void M_DoScreenShot(void)
 
 	// save the pcx file
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
-		ret = HWR_Screenshot(va(pandf,pathname,freename));
+	if (VID_IsHardwareRenderer(rendermode))
+		ret = HWR_Screenshot(filename);
 	else
 #endif
 	{
 #ifdef USE_PNG
 		if (software_rgb)
 		{
-			ret = M_SavePNG(va(pandf,pathname,freename), linear, vid.width, vid.height, NULL);
+			ret = M_SavePNG(filename, linear, vid.width, vid.height, NULL);
 			free(linear);
 		}
 		else
 		{
 			M_CreateScreenShotPalette();
-			ret = M_SavePNG(va(pandf,pathname,freename), linear, vid.width, vid.height, screenshot_palette);
+			ret = M_SavePNG(filename, linear, vid.width, vid.height, screenshot_palette);
 		}
 #else
 		M_CreateScreenShotPalette();
-		ret = WritePCXfile(va(pandf,pathname,freename), linear, vid.width, vid.height, screenshot_palette);
+		ret = WritePCXfile(filename, linear, vid.width, vid.height, screenshot_palette);
 #endif
 	}
 
@@ -2551,7 +2602,8 @@ failure:
 boolean M_ScreenshotResponder(event_t *ev)
 {
 	INT32 ch = -1;
-	if (dedicated || ev->type != ev_keydown)
+	if (dedicated || ev->type != ev_keydown || ev->key == KEY_NULL
+		|| M_ControlBindingActive())
 		return false;
 
 	ch = ev->key;
@@ -2559,9 +2611,9 @@ boolean M_ScreenshotResponder(event_t *ev)
 	if (ch >= KEY_MOUSE1 && menuactive) // If it's not a keyboard key, then don't allow it in the menus!
 		return false;
 
-	if (ch == KEY_F8 || ch == gamecontrol[GC_SCREENSHOT][0] || ch == gamecontrol[GC_SCREENSHOT][1]) // remappable F8
+	if (G_KeyTriggersControl(ch, GC_SCREENSHOT))
 		M_ScreenShot();
-	else if (ch == KEY_F9 || ch == gamecontrol[GC_RECORDGIF][0] || ch == gamecontrol[GC_RECORDGIF][1]) // remappable F9
+	else if (G_KeyTriggersControl(ch, GC_RECORDGIF))
 		((moviemode) ? M_StopMovie : M_StartMovie)();
 	else
 		return false;

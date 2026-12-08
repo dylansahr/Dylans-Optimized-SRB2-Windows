@@ -190,6 +190,50 @@ static void add_hook(hook_t *map)
 	map->ids[map->numHooks++] = nextid;
 }
 
+static void warn_generic_mobj_hook(lua_State *L, int hook_type)
+{
+	lua_Debug caller;
+	int level = 1;
+	const char *name = mobjHookNames[hook_type];
+	const char *message = "without a specific object type is deprecated. "
+		"Pass an MT_* type as the third argument to addHook.";
+
+	switch (hook_type)
+	{
+		case MOBJ_HOOK(MobjThinker):
+		case MOBJ_HOOK(MobjCollide):
+		case MOBJ_HOOK(MobjLineCollide):
+		case MOBJ_HOOK(MobjMoveCollide):
+		case MOBJ_HOOK(MobjFuse):
+		case MOBJ_HOOK(BossThinker):
+		case MOBJ_HOOK(MobjMoveBlocked):
+		case MOBJ_HOOK(FollowMobj):
+			break;
+		default:
+			return;
+	}
+
+	while (lua_getstack(L, level++, &caller))
+	{
+		if (!lua_getinfo(L, "Sl", &caller) || caller.source[0] != '@')
+			continue;
+
+		const char *source = caller.source + 1;
+		// Trim the directory of the add-on and keep the path inside the archive.
+		for (const char *p = source; *p && *p != '|'; ++p)
+			if (*p == '/' || *p == '\\')
+				source = p + 1;
+
+		if (caller.currentline > 0)
+			CONS_Alert(CONS_WARNING, "%s:%d: %s %s\n", source, caller.currentline, name, message);
+		else
+			CONS_Alert(CONS_WARNING, "%s: %s %s\n", source, name, message);
+		return;
+	}
+
+	CONS_Alert(CONS_WARNING, "%s %s\n", name, message);
+}
+
 static void add_mobj_hook(lua_State *L, int hook_type)
 {
 	mobjtype_t   mobj_type = luaL_optnumber(L, 3, MT_NULL);
@@ -197,6 +241,8 @@ static void add_mobj_hook(lua_State *L, int hook_type)
 	luaL_argcheck(L, mobj_type < NUMMOBJTYPES, 3, "invalid mobjtype_t");
 
 	add_hook(&mobjHookIds[mobj_type][hook_type]);
+	if (mobj_type == MT_NULL)
+		warn_generic_mobj_hook(L, hook_type);
 }
 
 static void add_hud_hook(lua_State *L, int idx)
@@ -591,29 +637,6 @@ static int call_string_hooks(Hook_State *hook)
 	return calls;
 }
 
-static int call_mobj_type_hooks(Hook_State *hook, mobjtype_t mobj_type)
-{
-	int numCalls = call_mapped(hook, &mobjHookIds[mobj_type][hook->hook_type]);
-
-	if (numCalls > 0 && mobj_type == MT_NULL && (
-		   hook->hook_type == MOBJ_HOOK(MobjThinker    )
-		|| hook->hook_type == MOBJ_HOOK(MobjCollide    )
-		|| hook->hook_type == MOBJ_HOOK(MobjLineCollide)
-		|| hook->hook_type == MOBJ_HOOK(MobjMoveCollide)
-		|| hook->hook_type == MOBJ_HOOK(MobjFuse       )
-		|| hook->hook_type == MOBJ_HOOK(MobjThinker    )
-		|| hook->hook_type == MOBJ_HOOK(BossThinker    )
-		|| hook->hook_type == MOBJ_HOOK(MobjMoveBlocked)
-		|| hook->hook_type == MOBJ_HOOK(FollowMobj     )
-	))
-		LUA_UsageWarning(L, va(
-			"%s hooks not attached to a specific mobj type are deprecated and will be removed.",
-			mobjHookNames[hook->hook_type])
-		);
-
-	return numCalls;
-}
-
 static void call_hud_hooks
 (
 		Hook_State * hook,
@@ -643,10 +666,10 @@ static int call_hooks
 	else if (hook->mobj_type > 0)
 	{
 		/* call generic mobj hooks first */
-		calls += call_mobj_type_hooks(hook, MT_NULL);
+		calls += call_mapped(hook, &mobjHookIds[MT_NULL][hook->hook_type]);
 
 		if (hook->mobj_type < NUMMOBJTYPES)
-			calls += call_mobj_type_hooks(hook, hook->mobj_type);
+			calls += call_mapped(hook, &mobjHookIds[hook->mobj_type][hook->hook_type]);
 
 		ps_lua_mobjhooks.value.i += calls;
 	}
@@ -1423,3 +1446,32 @@ int LUA_HookPlayerCanEnterSpinGaps(player_t *player)
 	}
 	return hook.status;
 }
+
+#ifdef __ANDROID__
+
+int LUA_HookTouchDown(int id, float x, float y)
+{
+	Hook_State hook;
+	if (prepare_hook(&hook, 0, HOOK(TouchDown)))
+	{
+		lua_pushinteger(gL, id);
+		lua_pushnumber(gL, x);
+		lua_pushnumber(gL, y);
+		call_hooks(&hook, 1, res_true);
+	}
+	return hook.status;
+}
+
+int LUA_HookTouchUp(int id, float x, float y)
+{
+	Hook_State hook;
+	if (prepare_hook(&hook, 0, HOOK(TouchUp)))
+	{
+		lua_pushinteger(gL, id);
+		lua_pushnumber(gL, x);
+		lua_pushnumber(gL, y);
+		call_hooks(&hook, 1, res_true);
+	}
+	return hook.status;
+}
+#endif

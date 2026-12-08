@@ -357,17 +357,10 @@ INT32 HW3S_I_StartSound(const void *origin_p, source3D_data_t *source_parm, chan
 	if (sound_disabled)
 		return -1;
 
+	sfx_id = S_ResolveMobjSound(origin, sfx_id);
+	if (!S_EnsureSoundLoaded(sfx_id, true))
+		return -1;
 	sfx = &S_sfx[sfx_id];
-
-	if (sfx->skinsound!=-1 && origin && origin->skin)
-	{
-		// it redirect player sound to the sound in the skin table
-		sfx_id = ((skin_t *)origin->skin)->soundsid[sfx->skinsound];
-		sfx    = &S_sfx[sfx_id];
-	}
-
-	if (!sfx->data)
-		sfx->data = HW3S_GetSfx(sfx);
 
 	// judgecutor 08-16-2002
 	// Sound pitching for both Doom and Heretic
@@ -949,7 +942,7 @@ void *HW3S_GetSfx(sfxinfo_t *sfx)
 	sfx_data_t      sfx_data;
 
 	if (sfx->lumpnum == LUMPERROR)
-		sfx->lumpnum = S_GetSfxLumpNum (sfx);
+		return NULL;
 
 	sfx_data.length = W_LumpLength(sfx->lumpnum);
 	sfx_data.data = Z_Malloc(sfx_data.length, PU_SOUND, &sfx->data);

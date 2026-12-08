@@ -14,6 +14,7 @@
 #include "doomdef.h"
 #include "r_local.h"
 #include "r_sky.h"
+#include "v_video.h"
 
 #include "r_portal.h"
 
@@ -179,6 +180,7 @@ static void R_Render2sidedMultiPatchColumn(column_t *column, unsigned lengthcol)
 		dc_source = column->pixels + post->data_offset;
 		dc_postlength = post->length;
 
+		V_ClearSoftwareTitleColumn(topleft, dc_x, dc_yl, dc_yh);
 		if (colfunc == colfuncs[BASEDRAWFUNC])
 			(colfuncs[COLDRAWFUNC_TWOSMULTIPATCH])();
 		else if (colfunc == colfuncs[COLDRAWFUNC_FUZZY])
@@ -592,6 +594,7 @@ void R_RenderMaskedSegRange(drawseg_t *ds, INT32 x1, INT32 x2)
 
 				// draw the texture
 				col = R_GetColumn(texnum, maskedtexturecol[dc_x] >> FRACBITS);
+			R_SetWorldColorColumn(R_GetTextureColumnRGBA(texnum, maskedtexturecol[dc_x] >> FRACBITS), textures[texnum]->width);
 
 				for (i = 0; i < dc_numlights; i++)
 				{
@@ -667,12 +670,14 @@ void R_RenderMaskedSegRange(drawseg_t *ds, INT32 x1, INT32 x2)
 
 			// draw the texture
 			col = R_GetColumn(texnum, maskedtexturecol[dc_x] >> FRACBITS);
+			R_SetWorldColorColumn(R_GetTextureColumnRGBA(texnum, maskedtexturecol[dc_x] >> FRACBITS), textures[texnum]->width);
 			colfunc_2s(col, lengthcol);
 
 			spryscale += rw_scalestep;
 		}
 	}
 	colfunc = colfuncs[BASEDRAWFUNC];
+	R_SetWorldColorColumn(NULL, 0);
 }
 
 // Loop through R_DrawMaskedColumn calls
@@ -830,19 +835,9 @@ void R_RenderThickSideRange(drawseg_t *ds, INT32 x1, INT32 x2, ffloor_t *pfloor)
 
 	if (pfloor->fofflags & FOF_TRANSLUCENT)
 	{
-		fuzzy = true;
-
-		// Hacked up support for alpha value in software mode Tails 09-24-2002
-		// ...unhacked by toaster 04-01-2021, re-hacked a little by sphere 19-11-2021
-		{
-			INT32 trans = (10*((256+12) - pfloor->alpha))/255;
-			if (trans >= 10)
-				return; // Don't even draw it
-			if (pfloor->blend) // additive, (reverse) subtractive, modulative
-				dc_transmap = R_GetBlendTable(pfloor->blend, trans);
-			else if (!(dc_transmap = R_GetTranslucencyTable(trans)) || trans == 0)
-				fuzzy = false; // Opaque
-		}
+		if (!R_GetSoftwareFOFBlend(pfloor->blend, pfloor->alpha, &dc_transmap))
+			return;
+		fuzzy = dc_transmap != NULL;
 	}
 	else if (pfloor->fofflags & FOF_FOG)
 	{
@@ -1123,6 +1118,7 @@ void R_RenderThickSideRange(drawseg_t *ds, INT32 x1, INT32 x2, ffloor_t *pfloor)
 
 		// Get data for the column
 		col = R_GetColumn(texnum, ((thicksidecol[dc_x] + wall_offsetx) >> FRACBITS));
+			R_SetWorldColorColumn(R_GetTextureColumnRGBA(texnum, ((thicksidecol[dc_x] + wall_offsetx) >> FRACBITS)), textures[texnum]->width);
 
 		spryscale = DoubleToFixed(yscale);
 
@@ -1291,6 +1287,7 @@ void R_RenderThickSideRange(drawseg_t *ds, INT32 x1, INT32 x2, ffloor_t *pfloor)
 
 #undef CLAMPMAX
 #undef CLAMPMIN
+	R_SetWorldColorColumn(NULL, 0);
 }
 
 // R_ExpandPlaneY
@@ -1346,16 +1343,29 @@ static void (*R_GetWallDrawer(INT32 tex))(void)
 	return dc_numlights ? R_DrawMaskedWallColumnShadowed_8 : colfuncs[COLDRAWFUNC_TWOSMULTIPATCH];
 }
 
-static void R_DrawWallTexture(INT32 tex, INT32 col, boolean flipped, void (*draw)(void))
+static void R_DrawWallTexture(INT32 tex, fixed_t coordinate, boolean flipped, void (*draw)(void))
 {
 	if (!draw)
 		return;
 
-	dc_source = R_GetSolidTextureColumn(tex, col);
+	const RGBA_t *rgba = R_GetTextureColumnRGBA(tex, coordinate >> FRACBITS);
+	if (!rgba && cv_swtexturefilter.value && !textures[tex]->transparency)
+	{
+		R_DrawFilteredWall_8(tex, coordinate, flipped);
+		return;
+	}
+
+	dc_source = R_GetSolidTextureColumn(tex, coordinate >> FRACBITS);
+	const INT32 stride = textures[tex]->width;
+	if (rgba && flipped)
+		R_SetWorldColorColumn(rgba + (size_t)(dc_texheight - 1) * stride, -stride);
+	else
+		R_SetWorldColorColumn(rgba, stride);
 	if (flipped)
 		R_DrawFlippedPost(dc_source, dc_texheight, draw);
 	else
 		draw();
+	R_SetWorldColorColumn(NULL, 0);
 }
 
 static fixed_t R_WallTextureTangent(angle_t angle)
@@ -1658,7 +1668,7 @@ static void R_RenderSegLoop (void)
 				dc_texturemid = rw_midtexturemid;
 				dc_texheight = textureheight[midtexture]>>FRACBITS;
 				dc_iscale = FixedMul(0xffffffffu / (unsigned)rw_scale, midscaley);
-				R_DrawWallTexture(midtexture, offset >> FRACBITS, flipmiddle, drawmiddle);
+				R_DrawWallTexture(midtexture, offset, flipmiddle, drawmiddle);
 
 				// dont draw anything more for this column, since
 				// a midtexture blocks the view
@@ -1712,7 +1722,7 @@ static void R_RenderSegLoop (void)
 						dc_texturemid = rw_toptexturemid;
 						dc_texheight = textureheight[toptexture]>>FRACBITS;
 						dc_iscale = FixedMul(0xffffffffu / (unsigned)rw_scale, topscaley);
-						R_DrawWallTexture(toptexture, offset >> FRACBITS, fliptop, drawtop);
+						R_DrawWallTexture(toptexture, offset, fliptop, drawtop);
 						ceilingclip[rw_x] = (INT16)mid;
 					}
 					else if (!rw_ceilingmarked) // entirely off top of screen
@@ -1759,7 +1769,7 @@ static void R_RenderSegLoop (void)
 						dc_texturemid = rw_bottomtexturemid;
 						dc_texheight = textureheight[bottomtexture]>>FRACBITS;
 						dc_iscale = FixedMul(0xffffffffu / (unsigned)rw_scale, bottomscaley);
-						R_DrawWallTexture(bottomtexture, offset >> FRACBITS, flipbottom, drawbottom);
+						R_DrawWallTexture(bottomtexture, offset, flipbottom, drawbottom);
 						floorclip[rw_x] = (INT16)mid;
 					}
 					else if (!rw_floormarked)  // entirely off bottom of screen
@@ -1938,6 +1948,13 @@ static void R_AllocTextureColumnTables(size_t range)
 // killough 5/2/98: reformatted, cleaned up
 //
 // note: THIS IS USED ONLY FOR WALLS!
+static fixed_t R_MinWallScale(void)
+{
+	// The steep camera tiles can have a subpixel vertical focal length.
+	// The normal scale floor would move distant wall edges into those views.
+	return projectiony != projection ? 2 : 256;
+}
+
 static fixed_t R_ScaleFromGlobalAngle(angle_t visangle)
 {
 	angle_t anglea = ANGLE_90 + (visangle-viewangle);
@@ -1951,9 +1968,7 @@ static fixed_t R_ScaleFromGlobalAngle(angle_t visangle)
 		num = FixedDiv(num, den);
 		if (num > 64*FRACUNIT)
 			return 64*FRACUNIT;
-		if (num < 256)
-			return 256;
-		return num;
+		return max(num, R_MinWallScale());
 	}
 	return 64*FRACUNIT;
 }
@@ -1968,8 +1983,8 @@ static fixed_t R_WallScaleAtX(INT32 x)
 			* denominator / rw_normaldistance;
 		if (scale >= 64.0*FRACUNIT)
 			return 64*FRACUNIT;
-		if (scale <= 256.0)
-			return 256;
+		if (scale <= R_MinWallScale())
+			return R_MinWallScale();
 		return (fixed_t)llround(scale);
 	}
 	return R_ScaleFromGlobalAngle(viewangle + textureviewangle[x]);

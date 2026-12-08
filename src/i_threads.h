@@ -37,5 +37,13 @@ void      I_hold_cond       (I_cond *, I_mutex);
 void      I_wake_one_cond   (I_cond *);
 void      I_wake_all_cond   (I_cond *);
 
+#ifdef HAVE_SDL
+typedef void (*I_render_job_fn)(void *data, INT32 job);
+INT32 I_render_thread_count(void);
+
+// Called by the render thread. Returns after all jobs have finished.
+void I_run_render_jobs(I_render_job_fn draw, void *data, INT32 count);
+#endif
+
 #endif/*I_THREADS_H*/
 #endif/*HAVE_THREADS*/

@@ -68,9 +68,10 @@ const char *VID_GetModeName(INT32 modenum)
 
 void I_UpdateNoBlit(void){}
 
-void I_FinishUpdate(void) {
+boolean I_FinishUpdate(void) {
   LOGD("FRAME!");
   (*jni_env)->CallVoidMethod(jni_env, androidVideo, videoFrameCB);
+  return true;
 }
 
 void I_UpdateNoVsync(void) {}

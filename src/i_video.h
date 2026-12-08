@@ -29,8 +29,39 @@ typedef enum
 	render_opengl = 2,
 
 	/// Dedicated
-	render_none = 3  // for dedicated server
+	render_none = 3,
+
+	/// Native Vulkan
+	render_vulkan = 4
 } rendermode_t;
+
+#if defined(_WIN32) && defined(HAVE_SDL) && defined(HWRENDER) && !defined(DEDICATED)
+#define HAVE_NATIVE_VULKAN
+#endif
+
+static inline boolean VID_IsHardwareRenderer(rendermode_t mode)
+{
+	return mode == render_opengl || mode == render_vulkan;
+}
+
+// At a whole-number scale, nearest sampling gives every source pixel equal coverage.
+static inline boolean VID_IsFractionalScale(INT32 source_width, INT32 source_height,
+	INT32 width, INT32 height)
+{
+	return source_width > 0 && source_height > 0 && width > 0 && height > 0
+		&& (width % source_width != 0 || height % source_height != 0);
+}
+
+static inline const char *VID_RendererName(rendermode_t mode)
+{
+	switch (mode)
+	{
+		case render_soft: return "Software";
+		case render_opengl: return "OpenGL";
+		case render_vulkan: return "Vulkan";
+		default: return "None";
+	}
+}
 
 /**	\brief current render mode
 */
@@ -99,6 +130,10 @@ boolean VID_CheckRenderer(void);
 */
 void VID_StartupOpenGL(void);
 
+#ifdef HAVE_NATIVE_VULKAN
+void VID_PreloadVulkan(void);
+#endif
+
 /**	\brief Checks if OpenGL loaded
 */
 void VID_CheckGLLoaded(rendermode_t oldrender);
@@ -123,7 +158,7 @@ void I_UpdateNoBlit(void);
 
 /**	\brief Update video system with updating frame
 */
-void I_FinishUpdate(void);
+boolean I_FinishUpdate(void);
 
 /**	\brief I_FinishUpdate(), but vsync disabled
 */

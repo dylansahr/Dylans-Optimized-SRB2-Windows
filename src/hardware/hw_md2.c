@@ -28,11 +28,13 @@
 #include "hw_drv.h"
 #include "hw_light.h"
 #include "hw_md2.h"
+#include "hw_glob.h"
 #include "../d_main.h"
 #include "../r_bsp.h"
 #include "../r_fps.h"
 #include "../r_main.h"
 #include "../m_misc.h"
+#include "../md5.h"
 #include "../w_wad.h"
 #include "../z_zone.h"
 #include "../r_state.h"
@@ -139,7 +141,38 @@ static inline void md2_printModelInfo (model_t *model)
 #endif
 }
 
+static UINT8 *R_ReadArchiveModelImage(UINT16 wad, const char *name, const char *extension, size_t *size);
+static UINT16 R_FindModelLump(UINT16 wad, const char *name);
+static UINT16 R_FindModelImageLump(UINT16 wad, const char *name, const char *extension);
+
 #ifdef HAVE_PNG
+#ifndef NO_PNG_LUMPS
+static GLTextureFormat_t R_DecodeArchiveModelPNG(UINT16 wad, const char *name,
+	UINT8 *png, size_t size, int *w, int *h, void **data, INT32 tag)
+{
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+	decoded_png_t image;
+	const UINT16 lump = R_FindModelImageLump(wad, name, ".png");
+	if (lump != INT16_MAX && W_TakePrecachedPNG(((lumpnum_t)wad << 16) | lump, &image))
+	{
+		*w = image.width;
+		*h = image.height;
+		*data = Picture_ConvertDecodedPNG(&image, PICFMT_FLAT32, NULL, 0, NULL);
+	}
+	else
+#else
+	(void)wad;
+	(void)name;
+#endif
+		*data = Picture_PNGConvert(png, PICFMT_FLAT32, w, h, NULL, NULL, size, NULL, 0);
+	if (!*data)
+		return 0;
+	Z_SetUser(*data, data);
+	Z_ChangeTag(*data, tag);
+	return GL_TEXFMT_RGBA;
+}
+#endif
+
 static void PNG_error(png_structp PNG, png_const_charp pngtext)
 {
 	CONS_Debug(DBG_RENDER, "libpng error at %p: %s", PNG, pngtext);
@@ -151,8 +184,24 @@ static void PNG_warn(png_structp PNG, png_const_charp pngtext)
 	CONS_Debug(DBG_RENDER, "libpng warning at %p: %s", PNG, pngtext);
 }
 
-static GLTextureFormat_t PNG_Load(const char *filename, int *w, int *h, GLPatch_t *grpatch)
+static GLTextureFormat_t PNG_Load(UINT16 wad, const char *filename, int *w, int *h, void **data, INT32 tag)
 {
+#ifndef NO_PNG_LUMPS
+	if (wad != UINT16_MAX)
+	{
+		size_t size;
+		UINT8 *png = R_ReadArchiveModelImage(wad, filename, ".png", &size);
+		if (!png)
+			return 0;
+		const GLTextureFormat_t format = R_DecodeArchiveModelPNG(wad, filename, png, size, w, h, data, tag);
+		free(png);
+		return format;
+	}
+#else
+	if (wad != UINT16_MAX)
+		return 0;
+#endif
+
 	png_structp png_ptr;
 	png_infop png_info_ptr;
 	png_uint_32 width, height;
@@ -205,7 +254,7 @@ static GLTextureFormat_t PNG_Load(const char *filename, int *w, int *h, GLPatch_
 		//CONS_Debug(DBG_RENDER, "libpng load error on %s\n", filename);
 		png_destroy_read_struct(&png_ptr, &png_info_ptr, NULL);
 		fclose(png_FILE);
-		Z_Free(grpatch->mipmap->data);
+		Z_Free(*data);
 		return 0;
 	}
 #ifdef USE_FAR_KEYWORD
@@ -250,7 +299,7 @@ static GLTextureFormat_t PNG_Load(const char *filename, int *w, int *h, GLPatch_
 
 	{
 		png_uint_32 i, pitch = png_get_rowbytes(png_ptr, png_info_ptr);
-		png_bytep PNG_image = Z_Malloc(pitch*height, PU_HWRMODELTEXTURE, &grpatch->mipmap->data);
+		png_bytep PNG_image = Z_Malloc(pitch*height, tag, data);
 		png_bytepp row_pointers = png_malloc(png_ptr, height * sizeof (png_bytep));
 		for (i = 0; i < height; i++)
 			row_pointers[i] = PNG_image + i*pitch;
@@ -289,9 +338,60 @@ typedef struct
 	UINT8 filler[54];
 } PcxHeader;
 
-static GLTextureFormat_t PCX_Load(const char *filename, int *w, int *h,
-	GLPatch_t *grpatch)
+static GLTextureFormat_t R_LoadArchivePCX(UINT16 wad, const char *filename, int *w, int *h, void **data, INT32 tag)
 {
+	size_t bytes;
+	UINT8 *file = R_ReadArchiveModelImage(wad, filename, ".pcx", &bytes);
+	if (!file)
+		return 0;
+
+	GLTextureFormat_t format = 0;
+	PcxHeader header;
+	if (bytes <= sizeof header + 768)
+		goto done;
+
+	memcpy(&header, file, sizeof header);
+	*w = header.xmax - header.xmin + 1;
+	*h = header.ymax - header.ymin + 1;
+	if (header.bitsPerPixel != 8 || *w <= 0 || *h <= 0 || *w > MAX_PNG_DIMENSIONS
+		|| *h > MAX_PNG_DIMENSIONS || (UINT64)*w * *h > MAX_PNG_PIXELS)
+		goto done;
+
+	const UINT8 *palette = file + bytes - 768;
+	const UINT8 *read = file + sizeof header;
+	const size_t count = (size_t)*w * *h;
+	RGBA_t *image = Z_Malloc(count * sizeof *image, tag, data);
+	size_t out = 0;
+	while (out < count && read < palette)
+	{
+		UINT8 index = *read++;
+		size_t reps = 1;
+		if (index >= 192)
+		{
+			reps = index - 192;
+			if (read >= palette || !reps || reps > count - out)
+				break;
+			index = *read++;
+		}
+		const UINT8 *rgb = palette + index * 3;
+		const RGBA_t color = { .s = {rgb[0], rgb[1], rgb[2], 255} };
+		while (reps--)
+			image[out++] = color;
+	}
+	if (out == count)
+		format = GL_TEXFMT_RGBA;
+	else
+		Z_Free(image);
+done:
+	free(file);
+	return format;
+}
+
+static GLTextureFormat_t PCX_Load(UINT16 wad, const char *filename, int *w, int *h, void **data, INT32 tag)
+{
+	if (wad != UINT16_MAX)
+		return R_LoadArchivePCX(wad, filename, w, h, data, tag);
+
 	PcxHeader header;
 #define PALSIZE 768
 	UINT8 palette[PALSIZE];
@@ -320,17 +420,20 @@ static GLTextureFormat_t PCX_Load(const char *filename, int *w, int *h,
 		return 0;
 	}
 
-	if (header.bitsPerPixel != 8)
+	*w = header.xmax - header.xmin + 1;
+	*h = header.ymax - header.ymin + 1;
+	if (header.bitsPerPixel != 8 || *w <= 0 || *h <= 0
+		|| *w > MAX_PNG_DIMENSIONS || *h > MAX_PNG_DIMENSIONS
+		|| (UINT64)*w * (UINT64)*h > MAX_PNG_PIXELS
+		|| fseek(file, -PALSIZE, SEEK_END) != 0)
 	{
 		fclose(file);
 		return 0;
 	}
 
-	fseek(file, -PALSIZE, SEEK_END);
-
-	pw = *w = header.xmax - header.xmin + 1;
-	ph = *h = header.ymax - header.ymin + 1;
-	image = Z_Malloc(pw*ph*4, PU_HWRMODELTEXTURE, &grpatch->mipmap->data);
+	pw = (size_t)*w;
+	ph = (size_t)*h;
+	image = Z_Malloc(pw * ph * sizeof *image, tag, data);
 
 	if (fread(palette, sizeof (UINT8), PALSIZE, file) != PALSIZE)
 	{
@@ -353,6 +456,13 @@ static GLTextureFormat_t PCX_Load(const char *filename, int *w, int *h,
 		{
 			rep = 1;
 		}
+		if (ch == EOF || rep <= 0 || (size_t)rep > size - ptr)
+		{
+			Z_Free(image);
+			fclose(file);
+			return 0;
+		}
+
 		while (rep--)
 		{
 			pal = palette + ch*3;
@@ -370,11 +480,86 @@ static GLTextureFormat_t PCX_Load(const char *filename, int *w, int *h,
 // -----------------+
 // md2_loadTexture  : Download a pcx or png texture for models
 // -----------------+
+typedef struct shared_model_texture_s
+{
+	struct shared_model_texture_s *next;
+	patch_t *patch;
+	UINT8 *png;
+	size_t size;
+	UINT16 wad;
+	UINT32 references;
+	UINT8 digest[16];
+} shared_model_texture_t;
+
+static shared_model_texture_t *shared_model_textures;
+
+static void md2_releaseTexture(md2_t *model)
+{
+	shared_model_texture_t *shared = model->shared_texture;
+	if (shared)
+	{
+		if (--shared->references)
+			return;
+		shared_model_texture_t **link = &shared_model_textures;
+		while (*link != shared)
+			link = &(*link)->next;
+		*link = shared->next;
+		free(shared->png);
+		free(shared);
+	}
+	if (model->grpatch)
+		Patch_Free(model->grpatch);
+}
+
+#if defined(HAVE_PNG) && !defined(NO_PNG_LUMPS)
+static UINT8 *md2_findShareablePNG(md2_t *model, size_t *size, UINT8 digest[16])
+{
+	if (model->grpatch || model->wad == UINT16_MAX)
+		return NULL;
+
+	// A base patch's color variants depend on its blend mask. Only share
+	// unblended textures, and confirm that their archived bytes match.
+	char mask[MODEL_PATH_SIZE + 16];
+	strlcpy(mask, model->filename, sizeof mask);
+	FIL_ForceExtension(mask, "_blend.png");
+	if (R_FindModelLump(model->wad, mask) != INT16_MAX)
+		return NULL;
+	FIL_ForceExtension(mask, ".pcx");
+	if (R_FindModelLump(model->wad, mask) != INT16_MAX)
+		return NULL;
+
+	UINT8 *png = R_ReadArchiveModelImage(model->wad, model->filename, ".png", size);
+	if (!png)
+		return NULL;
+	md5_buffer((const char *)png, *size, digest);
+	for (shared_model_texture_t *shared = shared_model_textures; shared; shared = shared->next)
+	{
+		if (shared->wad == model->wad && shared->size == *size
+			&& !memcmp(shared->digest, digest, sizeof shared->digest)
+			&& !memcmp(shared->png, png, *size))
+		{
+			shared->references++;
+			model->shared_texture = shared;
+			model->grpatch = shared->patch;
+			model->noblendfile = true;
+			free(png);
+			return NULL;
+		}
+	}
+	return png;
+}
+#endif
+
 static void md2_loadTexture(md2_t *model)
 {
 	patch_t *patch;
 	GLPatch_t *grPatch;
 	const char *filename = model->filename;
+#if defined(HAVE_PNG) && !defined(NO_PNG_LUMPS)
+	UINT8 digest[16];
+	size_t png_size = 0;
+	UINT8 *png = md2_findShareablePNG(model, &png_size, digest);
+#endif
 
 	if (model->grpatch)
 		patch = model->grpatch;
@@ -382,29 +567,56 @@ static void md2_loadTexture(md2_t *model)
 		model->grpatch = patch = Patch_Create(0, 0);
 
 	grPatch = (GLPatch_t *)Patch_AllocateHardwarePatch(patch);
-	if (grPatch->mipmap->data)
+	if (grPatch->mipmap->data && !model->shared_texture)
 		Z_Free(grPatch->mipmap->data);
 
 
 
 	grPatch = (GLPatch_t *)Patch_AllocateHardwarePatch(patch);
 
-	if (!grPatch->mipmap->downloaded && !grPatch->mipmap->data)
+	if (!HWR_TextureHandle(grPatch->mipmap) && !grPatch->mipmap->data)
 	{
 		int w = 0, h = 0;
 
 #ifdef HAVE_PNG
-		grPatch->mipmap->format = PNG_Load(filename, &w, &h, grPatch);
+#ifndef NO_PNG_LUMPS
+		if (model->shared_texture)
+		{
+			shared_model_texture_t *shared = model->shared_texture;
+			grPatch->mipmap->format = R_DecodeArchiveModelPNG(model->wad, filename,
+				shared->png, shared->size, &w, &h,
+				&grPatch->mipmap->data, PU_HWRMODELTEXTURE);
+		}
+		else if (png)
+		{
+			grPatch->mipmap->format = R_DecodeArchiveModelPNG(model->wad, filename,
+				png, png_size, &w, &h,
+				&grPatch->mipmap->data, PU_HWRMODELTEXTURE);
+			shared_model_texture_t *shared = grPatch->mipmap->format ? malloc(sizeof *shared) : NULL;
+			if (shared)
+			{
+				*shared = (shared_model_texture_t){.next = shared_model_textures, .patch = patch,
+					.png = png, .size = png_size, .wad = model->wad, .references = 1};
+				memcpy(shared->digest, digest, sizeof shared->digest);
+				shared_model_textures = model->shared_texture = shared;
+				model->noblendfile = true;
+			}
+			else
+				free(png);
+		}
+		else
+#endif
+			grPatch->mipmap->format = PNG_Load(model->wad, filename, &w, &h, &grPatch->mipmap->data, PU_HWRMODELTEXTURE);
 		if (grPatch->mipmap->format == 0)
 #endif
-		grPatch->mipmap->format = PCX_Load(filename, &w, &h, grPatch);
+		grPatch->mipmap->format = PCX_Load(model->wad, filename, &w, &h, &grPatch->mipmap->data, PU_HWRMODELTEXTURE);
 		if (grPatch->mipmap->format == 0)
 		{
 			model->notexturefile = true; // mark it so its not searched for again repeatedly
 			return;
 		}
 
-		grPatch->mipmap->downloaded = 0;
+		HWR_DeleteTextureCopies(grPatch->mipmap);
 		grPatch->mipmap->flags = 0;
 
 		patch->width = (INT16)w;
@@ -414,18 +626,7 @@ static void md2_loadTexture(md2_t *model)
 
 		// for palette rendering, color cube is applied in post-processing instead of here
 		if (!HWR_ShouldUsePaletteRendering())
-		{
-			UINT32 size;
-			RGBA_t *image;
-			// Lactozilla: Apply colour cube
-			image = grPatch->mipmap->data;
-			size = w*h;
-			while (size--)
-			{
-				V_CubeApply(&image->s.red, &image->s.green, &image->s.blue);
-				image++;
-			}
-		}
+			V_CubeApplyPixels(grPatch->mipmap->data, (size_t)w * h);
 	}
 	HWD.pfnSetTexture(grPatch->mipmap);
 }
@@ -453,14 +654,14 @@ static void md2_loadBlendTexture(md2_t *model)
 
 	grPatch = (GLPatch_t *)Patch_AllocateHardwarePatch(patch);
 
-	if (!grPatch->mipmap->downloaded && !grPatch->mipmap->data)
+	if (!HWR_TextureHandle(grPatch->mipmap) && !grPatch->mipmap->data)
 	{
 		int w = 0, h = 0;
 #ifdef HAVE_PNG
-		grPatch->mipmap->format = PNG_Load(filename, &w, &h, grPatch);
+		grPatch->mipmap->format = PNG_Load(model->wad, filename, &w, &h, &grPatch->mipmap->data, PU_HWRMODELTEXTURE);
 		if (grPatch->mipmap->format == 0)
 #endif
-		grPatch->mipmap->format = PCX_Load(filename, &w, &h, grPatch);
+		grPatch->mipmap->format = PCX_Load(model->wad, filename, &w, &h, &grPatch->mipmap->data, PU_HWRMODELTEXTURE);
 		if (grPatch->mipmap->format == 0)
 		{
 			model->noblendfile = true; // mark it so its not searched for again repeatedly
@@ -468,7 +669,7 @@ static void md2_loadBlendTexture(md2_t *model)
 			return;
 		}
 
-		grPatch->mipmap->downloaded = 0;
+		HWR_DeleteTextureCopies(grPatch->mipmap);
 		grPatch->mipmap->flags = 0;
 
 		patch->width = (INT16)w;
@@ -481,125 +682,35 @@ static void md2_loadBlendTexture(md2_t *model)
 	Z_Free(filename);
 }
 
-// Don't spam the console, or the OS with fopen requests!
-static boolean nomd2s = false;
+#include "hw_modeldefs.inc"
+#ifdef HAVE_SDL
+#include "SDL3/SDL.h"
+#include "model7z.h"
+#include "hw_modelimport.inc"
+#endif
 
-void HWR_InitModels(void)
+md2_t *HWR_ModelForMobj(const mobj_t *mobj)
 {
-	size_t i;
+	md2_t *model;
 
-	for (i = 0; i < NUMSPRITES; i++)
+	if (!mobj)
+		return NULL;
+
+	if (mobj->skin && mobj->sprite == SPR_PLAY)
 	{
-		md2_models[i].scale = -1.0f;
-		md2_models[i].model = NULL;
-		md2_models[i].grpatch = NULL;
-		md2_models[i].notexturefile = false;
-		md2_models[i].noblendfile = false;
-		md2_models[i].found = false;
-		md2_models[i].error = false;
+		const size_t skin = ((const skin_t *)mobj->skin)->skinnum;
+		if (skin >= md2_numplayermodels)
+			return NULL;
+		model = &md2_playermodels[skin];
+	}
+	else
+	{
+		if ((unsigned)mobj->sprite >= NUMSPRITES)
+			return NULL;
+		model = &md2_models[mobj->sprite];
 	}
 
-	if (numsprites && numskins)
-		HWR_LoadModels();
-}
-
-void HWR_LoadModels(void)
-{
-	size_t i;
-	INT32 s;
-	FILE *f;
-
-	char name[26], filename[32];
-	// name[24] is used to check for names in the models.dat file that match with sprites or player skins
-	// sprite names are always 4 characters long, and names is for player skins can be up to 19 characters long
-	// PLAYERMODELPREFIX is 6 characters long
-	float scale, offset;
-	size_t prefixlen;
-
-	if (nomd2s)
-		return;
-
-	// realloc player models table
-	if (numskins != (INT32)md2_numplayermodels)
-	{
-		md2_numplayermodels = (size_t)numskins;
-		md2_playermodels = Z_Realloc(md2_playermodels, sizeof(md2_t) * md2_numplayermodels, PU_STATIC, NULL);
-
-		for (s = 0; s < numskins; s++)
-		{
-			md2_playermodels[s].scale = -1.0f;
-			md2_playermodels[s].model = NULL;
-			md2_playermodels[s].grpatch = NULL;
-			md2_playermodels[s].notexturefile = false;
-			md2_playermodels[s].noblendfile = false;
-			md2_playermodels[s].found = false;
-			md2_playermodels[s].error = false;
-		}
-	}
-
-	// read the models.dat file
-	//Filename checking fixed ~Monster Iestyn and Golden
-	f = fopen(va("%s"PATHSEP"%s", srb2home, "models.dat"), "rt");
-
-	if (!f)
-	{
-		f = fopen(va("%s"PATHSEP"%s", srb2path, "models.dat"), "rt");
-		if (!f)
-		{
-			CONS_Printf("%s %s\n", M_GetText("Error while loading models.dat:"), strerror(errno));
-			nomd2s = true;
-			return;
-		}
-	}
-
-	// length of the player model prefix
-	prefixlen = strlen(PLAYERMODELPREFIX);
-
-	while (fscanf(f, "%25s %31s %f %f", name, filename, &scale, &offset) == 4)
-	{
-		char *skinname = name;
-		size_t len = strlen(name);
-
-		// Check for the player model prefix.
-		if (!strnicmp(name, PLAYERMODELPREFIX, prefixlen) && (len > prefixlen))
-		{
-			skinname += prefixlen;
-			goto addskinmodel;
-		}
-
-		// Add sprite models.
-		for (i = 0; i < numsprites; i++)
-		{
-			if (stricmp(name, sprnames[i]) == 0)
-			{
-				md2_models[i].scale = scale;
-				md2_models[i].offset = offset;
-				md2_models[i].found = true;
-				strcpy(md2_models[i].filename, filename);
-				goto modelfound;
-			}
-		}
-
-addskinmodel:
-		// Add player models.
-		for (s = 0; s < numskins; s++)
-		{
-			if (stricmp(skinname, skins[s]->name) == 0)
-			{
-				md2_playermodels[s].scale = scale;
-				md2_playermodels[s].offset = offset;
-				md2_playermodels[s].found = true;
-				strcpy(md2_playermodels[s].filename, filename);
-				goto modelfound;
-			}
-		}
-
-modelfound:
-		// Move on to the next line...
-		continue;
-	}
-
-	fclose(f);
+	return model->found && model->scale >= 0.0f ? model : NULL;
 }
 
 // Define for getting accurate color brightness readings according to how the human eye sees them.
@@ -610,45 +721,15 @@ modelfound:
 #define SETBRIGHTNESS(brightness,r,g,b) \
 	brightness = (UINT8)(((1063*(UINT16)(r))/5000) + ((3576*(UINT16)(g))/5000) + ((361*(UINT16)(b))/5000))
 
-static void HWR_CreateBlendedTexture(patch_t *gpatch, patch_t *blendgpatch, GLMipmap_t *grMipmap, INT32 skinnum, skincolornum_t color)
+#define MODEL_PALETTE_COLOR(index) (palette[(index) & 0xFF])
+static void R_BlendModelPixels(const RGBA_t *image, const RGBA_t *blendimage, RGBA_t *cur,
+	UINT32 size, INT32 skinnum, skincolornum_t color, const RGBA_t *palette)
 {
-	GLPatch_t *hwrPatch = gpatch->hardware;
-	GLPatch_t *hwrBlendPatch = blendgpatch->hardware;
-	UINT16 w = gpatch->width, h = gpatch->height;
-	UINT32 size = w*h;
-	RGBA_t *image, *blendimage, *cur, blendcolor;
-	UINT16 translation[16]; // First the color index
-	UINT8 cutoff[16]; // Brightness cutoff before using the next color
+	RGBA_t blendcolor = palette[0];
+	UINT16 translation[16] = {0};
+	UINT8 cutoff[16] = {0};
 	UINT8 translen = 0;
 	UINT8 i;
-
-	blendcolor = V_GetColor(0); // initialize
-	memset(translation, 0, sizeof(translation));
-	memset(cutoff, 0, sizeof(cutoff));
-
-	if (grMipmap->width == 0)
-	{
-		grMipmap->width = gpatch->width;
-		grMipmap->height = gpatch->height;
-
-		// no wrap around, no chroma key
-		grMipmap->flags = 0;
-
-		// setup the texture info
-		grMipmap->format = GL_TEXFMT_RGBA;
-	}
-
-	if (grMipmap->data)
-	{
-		Z_Free(grMipmap->data);
-		grMipmap->data = NULL;
-	}
-
-	cur = Z_Malloc(size*4, PU_HWRMODELTEXTURE, &grMipmap->data);
-	memset(cur, 0x00, size*4);
-
-	image = hwrPatch->mipmap->data;
-	blendimage = hwrBlendPatch->mipmap->data;
 
 	// TC_METALSONIC includes an actual skincolor translation, on top of its flashing.
 	if (skinnum == TC_METALSONIC)
@@ -804,7 +885,7 @@ static void HWR_CreateBlendedTexture(patch_t *gpatch, patch_t *blendgpatch, GLMi
 
 						for (i = 0; i < translen; i++)
 						{
-							RGBA_t tempc = V_GetColor(translation[i]);
+							RGBA_t tempc = MODEL_PALETTE_COLOR(translation[i]);
 							SETBRIGHTNESS(colorbrightnesses[i], tempc.s.red, tempc.s.green, tempc.s.blue); // store brightnesses for comparison
 						}
 
@@ -866,7 +947,7 @@ static void HWR_CreateBlendedTexture(patch_t *gpatch, patch_t *blendgpatch, GLMi
 						mul = cutoff[firsti] - brightness;
 					}
 
-					blendcolor = V_GetColor(translation[firsti]);
+					blendcolor = MODEL_PALETTE_COLOR(translation[firsti]);
 
 					if (secondi >= translen)
 						mul = 0;
@@ -877,11 +958,11 @@ static void HWR_CreateBlendedTexture(patch_t *gpatch, patch_t *blendgpatch, GLMi
 						if (secondi >= translen)
 						{
 							// blend to black
-							nextcolor = V_GetColor(31);
+							nextcolor = MODEL_PALETTE_COLOR(31);
 						}
 						else
 #endif
-							nextcolor = V_GetColor(translation[secondi]);
+							nextcolor = MODEL_PALETTE_COLOR(translation[secondi]);
 
 						// Find difference between points
 						r = (INT32)(nextcolor.s.red - blendcolor.s.red);
@@ -976,6 +1057,27 @@ skippixel:
 
 	return;
 }
+#undef MODEL_PALETTE_COLOR
+
+static void HWR_CreateBlendedTexture(patch_t *gpatch, patch_t *blendgpatch, GLMipmap_t *grMipmap, INT32 skinnum, skincolornum_t color)
+{
+	GLPatch_t *hwrPatch = gpatch->hardware;
+	GLPatch_t *hwrBlendPatch = blendgpatch->hardware;
+	const UINT32 size = (UINT32)gpatch->width * gpatch->height;
+
+	if (grMipmap->width == 0)
+	{
+		grMipmap->width = gpatch->width;
+		grMipmap->height = gpatch->height;
+		grMipmap->flags = 0;
+		grMipmap->format = GL_TEXFMT_RGBA;
+	}
+
+	Z_Free(grMipmap->data);
+	RGBA_t *pixels = Z_Calloc(size * sizeof *pixels, PU_HWRMODELTEXTURE, &grMipmap->data);
+	R_BlendModelPixels(hwrPatch->mipmap->data, hwrBlendPatch->mipmap->data, pixels,
+		size, skinnum, color, pLocalPalette);
+}
 
 #undef SETBRIGHTNESS
 
@@ -1008,12 +1110,13 @@ static void HWR_GetBlendedTexture(patch_t *patch, patch_t *blendpatch, INT32 ski
 		grMipmap = grMipmap->nextcolormap;
 		if (grMipmap->colormap && grMipmap->colormap->source == colormap)
 		{
-			if (grMipmap->downloaded && grMipmap->data)
+			if (HWR_TextureHandle(grMipmap) && grMipmap->data)
 			{
 				if (memcmp(grMipmap->colormap->data, colormap, 256 * sizeof(UINT8)))
 				{
 					M_Memcpy(grMipmap->colormap->data, colormap, 256 * sizeof(UINT8));
 					HWR_CreateBlendedTexture(patch, blendpatch, grMipmap, skinnum, color);
+					HWR_InvalidateParkedTexture(grMipmap);
 					HWD.pfnUpdateTexture(grMipmap);
 				}
 				else
@@ -1047,21 +1150,56 @@ static void HWR_GetBlendedTexture(patch_t *patch, patch_t *blendpatch, INT32 ski
 	Z_ChangeTag(newMipmap->data, PU_HWRMODELTEXTURE_UNLOCKED);
 }
 
-static boolean HWR_AllowModel(mobj_t *mobj)
+boolean R_AllowModel(mobj_t *mobj)
 {
-	// Signpost overlay. Not needed.
-	if (mobj->sprite2 == SPR2_SIGN || mobj->state-states == S_PLAY_SIGN)
-		return false;
+	return !P_MobjWasRemoved(mobj) && mobj->state >= states && mobj->state < states + NUMSTATES
+		&& mobj->sprite2 != SPR2_SIGN && mobj->state != &states[S_PLAY_SIGN];
+}
 
-	// Otherwise, render the model.
-	return true;
+model_t *R_LoadModelGeometry(md2_t *definition)
+{
+	if (definition->error)
+		return NULL;
+
+	if (!definition->model)
+	{
+		if (definition->wad == UINT16_MAX)
+		{
+			char filename[MODEL_PATH_SIZE + 8];
+			snprintf(filename, sizeof filename, "models/%s", definition->filename);
+			definition->model = md2_readModel(filename);
+		}
+		else
+		{
+			const UINT16 lump = R_FindModelLump(definition->wad, definition->filename);
+			size_t size;
+			UINT8 *data = NULL;
+			if (lump != INT16_MAX)
+			{
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+				data = W_TakePrecachedModel(((lumpnum_t)definition->wad << 16) | lump, &size);
+#endif
+				if (!data)
+					data = R_ReadModelLump(definition->wad, lump, MODEL_MAX_FILE_SIZE, &size);
+			}
+			if (data)
+			{
+				definition->model = LoadModelFromBuffer(definition->filename, data, size, PU_STATIC);
+				free(data);
+			}
+		}
+		definition->error = definition->model == NULL;
+	}
+
+	return definition->model;
 }
 
 static boolean HWR_CanInterpolateModel(mobj_t *mobj, model_t *model)
 {
 	if (cv_glmodelinterpolation.value == 2) // Always interpolate
 		return true;
-	return model->interpolate[(mobj->frame & FF_FRAMEMASK)];
+	const size_t frame = mobj->frame & FF_FRAMEMASK;
+	return frame < sizeof model->interpolate / sizeof model->interpolate[0] && model->interpolate[frame];
 }
 
 static boolean HWR_CanInterpolateSprite2(modelspr2frames_t *spr2frame)
@@ -1090,7 +1228,7 @@ static modelspr2frames_t *HWR_GetModelSprite2Frames(md2_t *md2, UINT16 spr2)
 			return &md2->model->superspr2frames[spr2];
 	}
 
-	if (md2->model->spr2frames[spr2].numframes)
+	if (md2->model->spr2frames && md2->model->spr2frames[spr2].numframes)
 		return &md2->model->spr2frames[spr2];
 
 	return NULL;
@@ -1149,7 +1287,7 @@ static UINT16 HWR_GetModelSprite2Num(md2_t *md2, skin_t *skin, UINT16 spr2, play
 static void adjustTextureCoords(model_t *model, patch_t *patch)
 {
 	int i;
-	GLPatch_t *gpatch = ((GLPatch_t *)patch->hardware);
+	GLPatch_t *gpatch = patch ? patch->hardware : NULL;
 
 	if (!gpatch)
 		return;
@@ -1278,14 +1416,320 @@ static INT32 GetAnimDuration(mobj_t *mobj) //part of p_mobj's setplayermobjstate
 // HWR_DrawModel
 //
 
+void R_GetModelAnimation(md2_t *md2, mobj_t *mobj, modelanimation_t *animation)
+{
+	const model_t *model = md2->model;
+	if (model->numMeshes <= 0 || model->meshes[0].numFrames <= 0)
+	{
+		*animation = (modelanimation_t){0, -1, 0.0f, 0.0f};
+		return;
+	}
+
+	INT32 frame, mod, nextFrame = -1;
+	const INT32 sprite_frame = mobj->frame & FF_FRAMEMASK;
+	float durs = GetAnimDuration(mobj);
+	float tics = (float)mobj->tics;
+	modelspr2frames_t *spr2frames = NULL;
+	UINT16 spr2 = 0;
+	if (tics > durs)
+		durs = tics;
+
+	if (mobj->frame & FF_ANIMATE)
+	{
+		// set duration and tics to be the correct values for FF_ANIMATE states
+		durs = (float)mobj->state->var2;
+		tics = (float)mobj->anim_duration;
+	}
+
+	frame = sprite_frame;
+	if (mobj->skin && mobj->sprite == SPR_PLAY)
+	{
+		spr2 = HWR_GetModelSprite2Num(md2, mobj->skin, mobj->sprite2, mobj->player);
+		spr2frames = HWR_GetModelSprite2Frames(md2, spr2);
+	}
+	if (spr2frames)
+	{
+		spritedef_t *defaultdef = P_GetSkinSpritedef(mobj->skin, spr2);
+		mod = spr2frames->numframes;
+#ifndef DONTHIDEDIFFANIMLENGTH // by default, different anim length is masked by the mod
+		if (mod > (INT32)defaultdef->numframes)
+			mod = defaultdef->numframes;
+#endif
+		if (!mod)
+			mod = 1;
+		frame = spr2frames->frames[frame % mod];
+	}
+	else
+	{
+		mod = md2->model->meshes[0].numFrames;
+		if (!mod)
+			mod = 1;
+	}
+
+#ifdef USE_MODEL_NEXTFRAME
+	// Keep the end of a finite frame at its target pose. Negative state tics mean an indefinite frame.
+	if (tics >= 0.0f)
+		tics = max(0.0f, tics - FixedToFloat(rendertimefrac));
+	const statenum_t successor = mobj->state->nextstate;
+	state_t *nextstate = successor > S_NULL && successor < NUMSTATES ? &states[successor] : NULL;
+
+#define INTERPOLERATION_LIMIT (TICRATE * 0.25f)
+
+	if (cv_glmodelinterpolation.value && durs > 0.0f && tics >= 0.0f && tics <= durs && tics <= INTERPOLERATION_LIMIT)
+	{
+		if (durs > INTERPOLERATION_LIMIT)
+			durs = INTERPOLERATION_LIMIT;
+
+		if (spr2frames && HWR_CanInterpolateSprite2(spr2frames))
+		{
+			boolean same_animation = (mobj->frame & FF_ANIMATE) != 0;
+			if (!same_animation && nextstate && nextstate->sprite == SPR_PLAY)
+			{
+				const UINT16 next_spr2 = P_ApplySuperFlagToSprite2(P_GetStateSprite2(nextstate), mobj);
+				same_animation = P_GetSkinSprite2(mobj->skin, next_spr2, mobj->player) == mobj->sprite2;
+			}
+			if (same_animation)
+			{
+				const INT32 next = sprite_frame % mod + 1;
+				if (next < mod || !(mobj->state->frame & FF_SPR2ENDSTATE))
+					nextFrame = spr2frames->frames[next % mod];
+			}
+		}
+		else if (!spr2frames && HWR_CanInterpolateModel(mobj, md2->model))
+		{
+			if (mobj->frame & FF_ANIMATE)
+			{
+				// The state ticker treats var1 as an inclusive offset from the starting frame.
+				const INT32 first = mobj->state->frame & FF_FRAMEMASK;
+				const INT32 next = sprite_frame + 1;
+				const INT64 last = (INT64)first + mobj->state->var1;
+				nextFrame = (next > last ? first : next) % mod;
+			}
+			else if (nextstate && nextstate->sprite == mobj->sprite
+				&& !(mobj->player && successor == S_PLAY_WAIT && mobj->state == &states[S_PLAY_STND]))
+			{
+				// A different sprite can have an unrelated model and frame numbering.
+				nextFrame = (nextstate->frame & FF_FRAMEMASK) % mod;
+			}
+		}
+	}
+#undef INTERPOLERATION_LIMIT
+#endif
+
+	*animation = (modelanimation_t){frame, nextFrame, durs, tics};
+}
+
+static INT32 R_ModelTranslationType(const mobj_t *mobj)
+{
+	INT32 skinnum = TC_DEFAULT;
+
+	if ((mobj->flags & (MF_ENEMY|MF_BOSS)) && (mobj->flags2 & MF2_FRET) && !(mobj->flags & MF_GRENADEBOUNCE) && (leveltime & 1)) // Bosses "flash"
+	{
+		if (mobj->type == MT_CYBRAKDEMON || mobj->colorized)
+			skinnum = TC_ALLWHITE;
+		else if (mobj->type == MT_METALSONIC_BATTLE)
+			skinnum = TC_METALSONIC;
+		else
+			skinnum = TC_BOSS;
+	}
+	else if ((skincolornum_t)mobj->color != SKINCOLOR_NONE)
+	{
+		if (mobj->colorized)
+			skinnum = TC_RAINBOW;
+		else if (mobj->player && mobj->player->dashmode >= DASHMODE_THRESHOLD
+			&& (mobj->player->charflags & SF_DASHMODE)
+			&& ((leveltime/2) & 1))
+		{
+			if (mobj->player->charflags & SF_MACHINE)
+				skinnum = TC_DASHMODE;
+			else
+				skinnum = TC_RAINBOW;
+		}
+		else if (mobj->skin && mobj->sprite == SPR_PLAY)
+			skinnum = ((skin_t*)mobj->skin)->skinnum;
+		else
+			skinnum = TC_DEFAULT;
+	}
+
+	return skinnum;
+}
+
+struct software_model_image_s
+{
+	void *pixels, *blend;
+	INT32 width, height;
+};
+
+static struct {
+	const struct software_model_image_s *image;
+	INT32 translation;
+	skincolornum_t color;
+	UINT16 *pixels;
+	const RGBA_t *rgba;
+	RGBA_t *blended_rgba;
+} software_model_variants[8];
+
+static void R_ReleaseSoftwareModelImage(md2_t *model)
+{
+	struct software_model_image_s *image = model->software_image;
+	if (!image)
+		return;
+	for (size_t i = 0; i < sizeof software_model_variants / sizeof software_model_variants[0]; i++)
+		if (software_model_variants[i].image == image)
+		{
+			software_model_variants[i].image = NULL;
+			free(software_model_variants[i].blended_rgba);
+			software_model_variants[i].blended_rgba = NULL;
+			software_model_variants[i].rgba = NULL;
+		}
+
+	if (image->pixels)
+		Z_Free(image->pixels);
+	if (image->blend)
+		Z_Free(image->blend);
+	Z_Free(image);
+	model->software_image = NULL;
+}
+
+static boolean R_ReadSoftwareModelImage(UINT16 wad, const char *filename, void **data, INT32 *width, INT32 *height)
+{
+#ifdef HAVE_PNG
+	if (PNG_Load(wad, filename, width, height, data, PU_STATIC))
+		return true;
+#endif
+	return PCX_Load(wad, filename, width, height, data, PU_STATIC) != 0;
+}
+
+const UINT16 *R_GetSoftwareModelTexture(md2_t *definition, const mobj_t *mobj,
+	skincolornum_t color, INT32 *width, INT32 *height, const RGBA_t **rgba)
+{
+	static colorlookup_t lookup;
+
+	static size_t next_variant;
+
+	struct software_model_image_s *image = definition->software_image;
+	if (!image)
+	{
+		image = Z_Calloc(sizeof *image, PU_STATIC, NULL);
+		definition->software_image = image;
+		if (R_ReadSoftwareModelImage(definition->wad, definition->filename, &image->pixels, &image->width, &image->height))
+		{
+			char mask[MODEL_PATH_SIZE + 16];
+			INT32 mask_width, mask_height;
+			memcpy(mask, definition->filename, sizeof definition->filename);
+			FIL_ForceExtension(mask, "_blend.png");
+			if (R_ReadSoftwareModelImage(definition->wad, mask, &image->blend, &mask_width, &mask_height)
+				&& (mask_width != image->width || mask_height != image->height))
+				Z_Free(image->blend);
+		}
+	}
+	if (!image->pixels)
+		return NULL;
+
+	if (!lookup.init || memcmp(lookup.palette, pMasterPalette, sizeof lookup.palette))
+	{
+		InitColorLUT(&lookup, pMasterPalette, false);
+		for (size_t i = 0; i < sizeof software_model_variants / sizeof software_model_variants[0]; i++)
+			software_model_variants[i].image = NULL;
+	}
+
+	const INT32 translation = image->blend ? R_ModelTranslationType(mobj) : TC_DEFAULT;
+	if (!image->blend)
+		color = SKINCOLOR_NONE;
+	*width = image->width;
+	*height = image->height;
+	for (size_t i = 0; i < sizeof software_model_variants / sizeof software_model_variants[0]; i++)
+	{
+		if (software_model_variants[i].image == image && software_model_variants[i].translation == translation && software_model_variants[i].color == color)
+		{
+			*rgba = software_model_variants[i].rgba;
+			return software_model_variants[i].pixels;
+		}
+	}
+
+	const UINT32 size = (UINT32)image->width * image->height;
+	const size_t slot = next_variant++ % (sizeof software_model_variants / sizeof software_model_variants[0]);
+	UINT16 *target = realloc(software_model_variants[slot].pixels, size * sizeof *target);
+	if (!target)
+		return NULL;
+	software_model_variants[slot].pixels = target;
+	software_model_variants[slot].image = NULL;
+
+	const RGBA_t *pixels = image->pixels;
+	RGBA_t *blended = NULL;
+	if (image->blend && (color != SKINCOLOR_NONE || translation != TC_DEFAULT))
+	{
+		blended = calloc(size, sizeof *blended);
+		if (blended)
+		{
+			R_BlendModelPixels(pixels, image->blend, blended, size, translation, color, pMasterPalette);
+			pixels = blended;
+		}
+	}
+	for (UINT32 i = 0; i < size; i++)
+	{
+		const byteColor_t pixel = pixels[i].s;
+		target[i] = pixel.alpha >= 128 ? 0xff00 | GetColorLUT(&lookup, pixel.red, pixel.green, pixel.blue) : 0;
+	}
+	free(software_model_variants[slot].blended_rgba);
+	software_model_variants[slot].blended_rgba = blended;
+	software_model_variants[slot].rgba = pixels;
+	*rgba = pixels;
+
+	software_model_variants[slot].image = image;
+	software_model_variants[slot].translation = translation;
+	software_model_variants[slot].color = color;
+	return target;
+}
+
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+boolean R_SoftwareModelAssetsPending(md2_t *model)
+{
+	if (model->error || (model->model && model->software_image))
+		return false;
+
+	render_precache_state_t geometry, texture;
+	R_PrecacheModelAssets(model, &geometry, &texture);
+	return geometry == RENDER_ASSET_PENDING || texture == RENDER_ASSET_PENDING;
+}
+#endif
+
+static void R_GetModelLighting(mobj_t *mobj, UINT8 *light_level, extracolormap_t **colormap)
+{
+	sector_t *sector = mobj->subsector->sector;
+	INT32 light = sector->lightlevel;
+	*colormap = sector->extra_colormap;
+	if (sector->numlights)
+	{
+		const INT32 layer = R_GetPlaneLight(sector, mobj->z + mobj->height, false);
+		light = *sector->lightlist[layer].lightlevel;
+		*colormap = *sector->lightlist[layer].extra_colormap;
+	}
+
+	if (R_ThingIsFullDark(mobj))
+		*light_level = 0;
+	else if (R_ThingIsSemiBright(mobj))
+		*light_level = (UINT8)(128 + (light >> 1));
+	else if (R_ThingIsFullBright(mobj))
+		*light_level = 255;
+	else
+		*light_level = (UINT8)max(min(255, light), 0);
+}
+
+RGBA_t R_SoftwareModelLighting(mobj_t *mobj, boolean use_colormap)
+{
+	if (!mobj->subsector)
+		return (RGBA_t){.rgba = 0xFFFFFFFF};
+	UINT8 light_level;
+	extracolormap_t *colormap;
+	R_GetModelLighting(mobj, &light_level, &colormap);
+	return HWR_ModulatedLight(light_level, use_colormap ? colormap : NULL);
+}
+
 boolean HWR_DrawModel(gl_vissprite_t *spr)
 {
 	md2_t *md2;
 
-	char filename[64];
-	INT32 frame = 0;
-	INT32 nextFrame = -1;
-	modelspr2frames_t *spr2frames = NULL;
 	FTransform p;
 	FSurfaceInfo Surf;
 
@@ -1300,55 +1744,34 @@ boolean HWR_DrawModel(gl_vissprite_t *spr)
 
 
 
-	if (P_MobjWasRemoved(spr->mobj)
-	|| spr->mobj->state < states
-	|| spr->mobj->state >= states + NUMSTATES)
+	if (!R_AllowModel(spr->mobj))
 		return false;
 
-	// Lactozilla: Disallow certain models from rendering
-	if (!HWR_AllowModel(spr->mobj))
+	md2 = HWR_ModelForMobj(spr->mobj);
+	if (!md2)
 		return false;
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+	if (!md2->model || !md2->grpatch)
+	{
+		render_precache_state_t geometry, texture;
+		R_PrecacheModelAssets(md2, &geometry, &texture);
+		if (texture == RENDER_ASSET_READY)
+			md2_loadTexture(md2);
+		if (geometry == RENDER_ASSET_READY)
+			R_LoadModelGeometry(md2);
+		if (geometry == RENDER_ASSET_PENDING || texture == RENDER_ASSET_PENDING)
+			return false;
+	}
+#endif
 
 	memset(&p, 0x00, sizeof(FTransform));
 
-	// MD2 colormap fix
-	// colormap test
 	if (spr->mobj->subsector)
 	{
-		sector_t *sector = spr->mobj->subsector->sector;
-		UINT8 lightlevel = 255;
-		extracolormap_t *colormap = NULL;
-
-		if (sector->numlights)
-		{
-			INT32 light;
-
-			light = R_GetPlaneLight(sector, spr->mobj->z + spr->mobj->height, false); // Always use the light at the top instead of whatever I was doing before
-
-			if (R_ThingIsFullDark(spr->mobj))
-				lightlevel = 0;
-			else if (R_ThingIsSemiBright(spr->mobj))
-				lightlevel = 128 + (*sector->lightlist[light].lightlevel>>1);
-			else if (!R_ThingIsFullBright(spr->mobj))
-				lightlevel = max(min(255, *sector->lightlist[light].lightlevel), 0);
-
-			if (*sector->lightlist[light].extra_colormap)
-				colormap = *sector->lightlist[light].extra_colormap;
-		}
-		else
-		{
-			if (R_ThingIsFullDark(spr->mobj))
-				lightlevel = 0;
-			else if (R_ThingIsSemiBright(spr->mobj))
-				lightlevel = 128 + (sector->lightlevel>>1);
-			else if (!R_ThingIsFullBright(spr->mobj))
-				lightlevel = max(min(255, sector->lightlevel), 0);
-
-			if (sector->extra_colormap)
-				colormap = sector->extra_colormap;
-		}
-
-		HWR_Lighting(&Surf, lightlevel, colormap);
+		UINT8 light_level;
+		extracolormap_t *colormap;
+		R_GetModelLighting(spr->mobj, &light_level, &colormap);
+		HWR_Lighting(&Surf, light_level, colormap);
 	}
 	else
 		Surf.PolyColor.rgba = 0xFFFFFFFF;
@@ -1357,15 +1780,11 @@ boolean HWR_DrawModel(gl_vissprite_t *spr)
 	{
 		patch_t *gpatch, *blendgpatch;
 		GLPatch_t *hwrPatch = NULL, *hwrBlendPatch = NULL;
-		float durs = GetAnimDuration(spr->mobj);
-		float tics = (float)spr->mobj->tics;
 		const boolean papersprite = (R_ThingIsPaperSprite(spr->mobj) && !R_ThingIsFloorSprite(spr->mobj));
 		const UINT8 flip = (UINT8)(!(spr->mobj->eflags & MFE_VERTICALFLIP) != !R_ThingVerticallyFlipped(spr->mobj));
 		const UINT8 hflip = (UINT8)(!(spr->mobj->mirrored) != !R_ThingHorizontallyFlipped(spr->mobj));
 		spritedef_t *sprdef;
-		UINT16 spr2 = 0;
 		spriteframe_t *sprframe;
-		INT32 mod;
 		interpmobjstate_t interp;
 
 		if (R_UsingFrameInterpolation() && !paused)
@@ -1376,10 +1795,6 @@ boolean HWR_DrawModel(gl_vissprite_t *spr)
 		{
 			R_InterpolateMobjState(spr->mobj, FRACUNIT, &interp);
 		}
-
-		// Apparently people don't like jump frames like that, so back it goes
-		if (tics > durs)
-			durs = tics;
 
 		// Make linkdraw objects use their tracer's alpha value
 		fixed_t newalpha = spr->mobj->alpha;
@@ -1409,18 +1824,6 @@ boolean HWR_DrawModel(gl_vissprite_t *spr)
 		// don't forget to enable the depth test because we can't do this
 		// like before: model polygons are not sorted
 
-		// 1. load model+texture if not already loaded
-		// 2. draw model with correct position, rotation,...
-		if (spr->mobj->skin && spr->mobj->sprite == SPR_PLAY) // Use the player MD2 list if the mobj has a skin and is using the player sprites
-		{
-			UINT8 skinnum = ((skin_t*)spr->mobj->skin)->skinnum;
-			md2 = &md2_playermodels[skinnum];
-		}
-		else
-		{
-			md2 = &md2_models[spr->mobj->sprite];
-		}
-
 		// texture loading before model init, so it knows if sprite graphics are used, which
 		// means that texture coordinates have to be adjusted
 		gpatch = md2->grpatch;
@@ -1428,7 +1831,7 @@ boolean HWR_DrawModel(gl_vissprite_t *spr)
 			hwrPatch = ((GLPatch_t *)gpatch->hardware);
 
 		if (!gpatch || !hwrPatch || !hwrPatch->mipmap
-		|| ((!hwrPatch->mipmap->format || !hwrPatch->mipmap->downloaded) && !md2->notexturefile))
+		|| ((!hwrPatch->mipmap->format || !HWR_TextureHandle(hwrPatch->mipmap)) && !md2->notexturefile))
 			md2_loadTexture(md2);
 
 		// Load it again, because it isn't being loaded into gpatch after md2_loadtexture...
@@ -1441,9 +1844,9 @@ boolean HWR_DrawModel(gl_vissprite_t *spr)
 		if (blendgpatch)
 			hwrBlendPatch = ((GLPatch_t *)blendgpatch->hardware);
 
-		if ((gpatch && hwrPatch && hwrPatch->mipmap && hwrPatch->mipmap->format) // don't load the blend texture if the base texture isn't available
+		if (!md2->noblendfile && (gpatch && hwrPatch && hwrPatch->mipmap && hwrPatch->mipmap->format) // don't load the blend texture if the base texture isn't available
 			&& (!blendgpatch || !hwrBlendPatch || !hwrBlendPatch->mipmap
-			|| ((!hwrBlendPatch->mipmap->format || !hwrBlendPatch->mipmap->downloaded) && !md2->noblendfile)))
+			|| !hwrBlendPatch->mipmap->format || !HWR_TextureHandle(hwrBlendPatch->mipmap)))
 			md2_loadBlendTexture(md2);
 
 		// Load it again, because it isn't being loaded into blendgpatch after md2_loadblendtexture...
@@ -1451,32 +1854,22 @@ boolean HWR_DrawModel(gl_vissprite_t *spr)
 		if (blendgpatch)
 			hwrBlendPatch = ((GLPatch_t *)blendgpatch->hardware);
 
-		if (md2->error)
-			return false; // we already failed loading this before :(
-		if (!md2->model)
+		if (!R_LoadModelGeometry(md2))
+			return false;
+		if (!md2->hardware_prepared)
 		{
-			//CONS_Debug(DBG_RENDER, "Loading model... (%s)", sprnames[spr->mobj->sprite]);
-			sprintf(filename, "models/%s", md2->filename);
-			md2->model = md2_readModel(filename);
-
-			if (md2->model)
+			md2_printModelInfo(md2->model);
+			if (!gpatch || !hwrPatch || !hwrPatch->mipmap || !hwrPatch->mipmap->format)
 			{
-				md2_printModelInfo(md2->model);
-				// If model uses sprite patch as texture, then
-				// adjust texture coordinates to take power of two textures into account
-				if (!gpatch || !hwrPatch || !hwrPatch->mipmap || !hwrPatch->mipmap->format)
-					adjustTextureCoords(md2->model, spr->gpatch);
-				// note down the max_s and max_t that end up in the VBO
-				md2->model->vbo_max_s = md2->model->max_s;
-				md2->model->vbo_max_t = md2->model->max_t;
-				HWD.pfnCreateModelVBOs(md2->model);
+				patch_t *spritepatch = HWR_GetVisSpritePatch(spr);
+				if (!spritepatch)
+					return false;
+				adjustTextureCoords(md2->model, spritepatch);
 			}
-			else
-			{
-				//CONS_Debug(DBG_RENDER, " FAILED\n");
-				md2->error = true; // prevent endless fail
-				return false;
-			}
+			md2->model->vbo_max_s = md2->model->max_s;
+			md2->model->vbo_max_t = md2->model->max_t;
+			HWD.pfnCreateModelVBOs(md2->model);
+			md2->hardware_prepared = true;
 		}
 
 		//HWD.pfnSetBlend(blend); // This seems to actually break translucency?
@@ -1484,41 +1877,15 @@ boolean HWR_DrawModel(gl_vissprite_t *spr)
 
 		if (gpatch && hwrPatch && hwrPatch->mipmap && hwrPatch->mipmap->format) // else if meant that if a texture couldn't be loaded, it would just end up using something else's texture
 		{
-			INT32 skinnum = TC_DEFAULT;
-
-			if ((spr->mobj->flags & (MF_ENEMY|MF_BOSS)) && (spr->mobj->flags2 & MF2_FRET) && !(spr->mobj->flags & MF_GRENADEBOUNCE) && (leveltime & 1)) // Bosses "flash"
-			{
-				if (spr->mobj->type == MT_CYBRAKDEMON || spr->mobj->colorized)
-					skinnum = TC_ALLWHITE;
-				else if (spr->mobj->type == MT_METALSONIC_BATTLE)
-					skinnum = TC_METALSONIC;
-				else
-					skinnum = TC_BOSS;
-			}
-			else if ((skincolornum_t)spr->mobj->color != SKINCOLOR_NONE)
-			{
-				if (spr->mobj->colorized)
-					skinnum = TC_RAINBOW;
-				else if (spr->mobj->player && spr->mobj->player->dashmode >= DASHMODE_THRESHOLD
-					&& (spr->mobj->player->charflags & SF_DASHMODE)
-					&& ((leveltime/2) & 1))
-				{
-					if (spr->mobj->player->charflags & SF_MACHINE)
-						skinnum = TC_DASHMODE;
-					else
-						skinnum = TC_RAINBOW;
-				}
-				else if (spr->mobj->skin && spr->mobj->sprite == SPR_PLAY)
-					skinnum = ((skin_t*)spr->mobj->skin)->skinnum;
-				else
-					skinnum = TC_DEFAULT;
-			}
-
+			const INT32 skinnum = R_ModelTranslationType(spr->mobj);
 			// Translation or skin number found
 			HWR_GetBlendedTexture(gpatch, blendgpatch, skinnum, spr->colormap, (skincolornum_t)spr->mobj->color);
 		}
 		else // Sprite
 		{
+			patch_t *spritepatch = HWR_GetVisSpritePatch(spr);
+			if (!spritepatch)
+				return false;
 			// Check if sprite dimensions are different from previously used sprite.
 			// If so, uvs need to be readjusted.
 			// Comparing floats with the != operator here should be okay because they
@@ -1526,104 +1893,12 @@ boolean HWR_DrawModel(gl_vissprite_t *spr)
 			// Instead of the != operator, memcmp is used to avoid a compiler warning.
 			if (memcmp(&(hwrPatch->max_s), &(md2->model->max_s), sizeof(md2->model->max_s)) != 0 ||
 				memcmp(&(hwrPatch->max_t), &(md2->model->max_t), sizeof(md2->model->max_t)) != 0)
-				adjustTextureCoords(md2->model, spr->gpatch);
-			HWR_GetMappedSpritePatch(spr->gpatch, spr->colormap);
+				adjustTextureCoords(md2->model, spritepatch);
+			HWR_GetMappedSpritePatch(spritepatch, spr->colormap);
 		}
 
-		if (spr->mobj->frame & FF_ANIMATE)
-		{
-			// set duration and tics to be the correct values for FF_ANIMATE states
-			durs = (float)spr->mobj->state->var2;
-			tics = (float)spr->mobj->anim_duration;
-		}
-
-		if (spr->mobj->skin && spr->mobj->sprite == SPR_PLAY)
-			sprdef = P_GetSkinSpritedef(spr->mobj->skin, spr->mobj->sprite2);
-		else
-			sprdef = &sprites[spr->mobj->sprite];
-
-		frame = (spr->mobj->frame & FF_FRAMEMASK);
-		if (spr->mobj->skin && spr->mobj->sprite == SPR_PLAY)
-		{
-			spr2 = HWR_GetModelSprite2Num(md2, spr->mobj->skin, spr->mobj->sprite2, spr->mobj->player);
-			spr2frames = HWR_GetModelSprite2Frames(md2, spr2);
-		}
-		if (spr2frames)
-		{
-			spritedef_t *defaultdef = P_GetSkinSpritedef(spr->mobj->skin, spr2);
-			mod = spr2frames->numframes;
-#ifndef DONTHIDEDIFFANIMLENGTH // by default, different anim length is masked by the mod
-			if (mod > (INT32)defaultdef->numframes)
-				mod = defaultdef->numframes;
-#endif
-			if (!mod)
-				mod = 1;
-			frame = spr2frames->frames[frame % mod];
-		}
-		else
-		{
-			mod = md2->model->meshes[0].numFrames;
-			if (!mod)
-				mod = 1;
-		}
-
-#ifdef USE_MODEL_NEXTFRAME
-		// Interpolate the model interpolation. (lol)
-		tics -= FixedToFloat(rendertimefrac);
-
-#define INTERPOLERATION_LIMIT (TICRATE * 0.25f)
-
-		if (cv_glmodelinterpolation.value && tics <= durs && tics <= INTERPOLERATION_LIMIT)
-		{
-			if (durs > INTERPOLERATION_LIMIT)
-				durs = INTERPOLERATION_LIMIT;
-
-			if (spr2frames)
-			{
-				UINT16 next_spr2 = P_GetStateSprite2(&states[spr->mobj->state->nextstate]);
-
-				// Add or remove SPR2F_SUPER based on certain conditions
-				next_spr2 = P_ApplySuperFlagToSprite2(next_spr2, spr->mobj);
-
-				if (HWR_CanInterpolateSprite2(spr2frames)
-					&& (spr->mobj->frame & FF_ANIMATE
-					|| (spr->mobj->state->nextstate != S_NULL
-					&& states[spr->mobj->state->nextstate].sprite == SPR_PLAY
-					&& ((P_GetSkinSprite2(spr->mobj->skin, next_spr2, spr->mobj->player) == spr->mobj->sprite2)))))
-				{
-					nextFrame = (spr->mobj->frame & FF_FRAMEMASK) + 1;
-					if (nextFrame >= mod)
-					{
-						if (spr->mobj->state->frame & FF_SPR2ENDSTATE)
-							nextFrame--;
-						else
-							nextFrame = 0;
-					}
-					if (frame || !(spr->mobj->state->frame & FF_SPR2ENDSTATE))
-						nextFrame = spr2frames->frames[nextFrame];
-					else
-						nextFrame = -1;
-				}
-			}
-			else if (HWR_CanInterpolateModel(spr->mobj, md2->model))
-			{
-				// frames are handled differently for states with FF_ANIMATE, so get the next frame differently for the interpolation
-				if (spr->mobj->frame & FF_ANIMATE)
-				{
-					nextFrame = (spr->mobj->frame & FF_FRAMEMASK) + 1;
-					if (nextFrame >= (INT32)(spr->mobj->state->var1 + (spr->mobj->state->frame & FF_FRAMEMASK)))
-						nextFrame = (spr->mobj->state->frame & FF_FRAMEMASK) % mod;
-				}
-				else
-				{
-					if (spr->mobj->state->nextstate != S_NULL && states[spr->mobj->state->nextstate].sprite != SPR_NULL
-					&& !(spr->mobj->player && (spr->mobj->state->nextstate == S_PLAY_WAIT) && spr->mobj->state == &states[S_PLAY_STND]))
-						nextFrame = (states[spr->mobj->state->nextstate].frame & FF_FRAMEMASK) % mod;
-				}
-			}
-		}
-#undef INTERPOLERATION_LIMIT
-#endif
+		modelanimation_t animation;
+		R_GetModelAnimation(md2, spr->mobj, &animation);
 
 		if (spr->mobj->type == MT_OVERLAY) // Handle overlays
 			R_ThingOffsetOverlay(spr->mobj, &interp.x, &interp.y);
@@ -1636,6 +1911,10 @@ boolean HWR_DrawModel(gl_vissprite_t *spr)
 		else
 			p.z = FIXED_TO_FLOAT(interp.z);
 
+		if (spr->mobj->skin && spr->mobj->sprite == SPR_PLAY)
+			sprdef = P_GetSkinSpritedef(spr->mobj->skin, spr->mobj->sprite2);
+		else
+			sprdef = &sprites[spr->mobj->sprite];
 		sprframe = &sprdef->spriteframes[spr->mobj->frame & FF_FRAMEMASK];
 
 		if (sprframe->rotate || papersprite)
@@ -1699,7 +1978,8 @@ boolean HWR_DrawModel(gl_vissprite_t *spr)
 			p.y += ox * gl_viewcos;
 			p.z += oy;
 
-			HWD.pfnDrawModel(md2->model, frame, durs, tics, nextFrame, &p, md2->scale * xs, md2->scale * ys, flip, hflip, &Surf);
+			HWD.pfnDrawModel(md2->model, animation.frame, animation.duration, animation.tics,
+				animation.next, &p, md2->scale * xs, md2->scale * ys, flip, hflip, &Surf);
 		}
 	}
 	return true;

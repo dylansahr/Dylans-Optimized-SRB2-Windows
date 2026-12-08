@@ -35,15 +35,16 @@
 // 3D Sound Interface
 #include "hardware/hw3sound.h"
 #else
-static INT32 S_AdjustSoundParams(const mobj_t *listener, const mobj_t *source, INT32 *vol, INT32 *sep, INT32 *pitch, sfxinfo_t *sfxinfo);
+static boolean S_AdjustSoundParams(const mobj_t *listener, const mobj_t *source,
+	fixed_t *distance_gain, INT32 *sep, const sfxinfo_t *sfxinfo);
 #endif
 
 CV_PossibleValue_t soundvolume_cons_t[] = {{0, "MIN"}, {31, "MAX"}, {0, NULL}};
 static void SetChannelsNum(void);
 static void Command_Tunes_f(void);
 static void Command_RestartAudio_f(void);
-static void S_CacheSfxDataProfiled(sfxinfo_t *sfx, sfxenum_t sfx_id);
 static void S_ProcessBackgroundSoundPrecache(void);
+static boolean S_CheckSoundId(sfxenum_t sfx_id, boolean warn);
 
 // Sound system toggles
 static void GameMIDIMusic_OnChange(void);
@@ -85,10 +86,120 @@ static boolean sfx_background_pending[NUMSFX];
 static UINT16 sfx_background_head;
 static UINT16 sfx_background_count;
 
-// actual general (maximum) sound & music volume, saved into the config
-consvar_t cv_soundvolume = CVAR_INIT ("soundvolume", "16", CV_SAVE, soundvolume_cons_t, NULL);
-consvar_t cv_digmusicvolume = CVAR_INIT ("digmusicvolume", "16", CV_SAVE, soundvolume_cons_t, NULL);
-consvar_t cv_midimusicvolume = CVAR_INIT ("midimusicvolume", "16", CV_SAVE, soundvolume_cons_t, NULL);
+typedef struct
+{
+	sfxloadfailure_t failure;
+	boolean warned;
+} sfxloadstate_t;
+
+static sfxloadstate_t sfx_load_states[NUMSFX];
+static UINT16 sfx_load_wad_count;
+
+static CV_PossibleValue_t volumepercent_cons_t[] = {{0, "MIN"}, {100, "MAX"}, {0, NULL}};
+
+static void S_VolumePercentChanged(void);
+static void S_LegacySoundVolumeChanged(void);
+static void S_LegacyDigitalVolumeChanged(void);
+static void S_LegacyMIDIVolumeChanged(void);
+static boolean S_AcceptLegacyVolume(const char *value);
+
+consvar_t cv_soundvolume = CVAR_INIT ("soundvolumepercent", "52",
+	CV_SAVE|CV_CALL|CV_NOINIT, volumepercent_cons_t, S_VolumePercentChanged);
+consvar_t cv_digmusicvolume = CVAR_INIT ("digmusicvolumepercent", "52",
+	CV_SAVE|CV_CALL|CV_NOINIT, volumepercent_cons_t, S_VolumePercentChanged);
+consvar_t cv_midimusicvolume = CVAR_INIT ("midimusicvolumepercent", "52",
+	CV_SAVE|CV_CALL|CV_NOINIT, volumepercent_cons_t, S_VolumePercentChanged);
+consvar_t cv_chatnotifyvolume = CVAR_INIT ("chatnotifyvolumepercent", "50", CV_SAVE, volumepercent_cons_t, NULL);
+
+static consvar_t cv_soundvolume_legacy = CVAR_INIT_WITH_CALLBACKS ("soundvolume", "16",
+	CV_SAVE|CV_CALL|CV_NOINIT|CV_NOSHOWHELP, soundvolume_cons_t, S_LegacySoundVolumeChanged, S_AcceptLegacyVolume);
+static consvar_t cv_digmusicvolume_legacy = CVAR_INIT_WITH_CALLBACKS ("digmusicvolume", "16",
+	CV_SAVE|CV_CALL|CV_NOINIT|CV_NOSHOWHELP, soundvolume_cons_t, S_LegacyDigitalVolumeChanged, S_AcceptLegacyVolume);
+static consvar_t cv_midimusicvolume_legacy = CVAR_INIT_WITH_CALLBACKS ("midimusicvolume", "16",
+	CV_SAVE|CV_CALL|CV_NOINIT|CV_NOSHOWHELP, soundvolume_cons_t, S_LegacyMIDIVolumeChanged, S_AcceptLegacyVolume);
+
+static INT32 S_VolumeToPercent(INT32 volume)
+{
+	return (volume * 100 + 15) / 31;
+}
+
+static INT32 S_VolumeToLegacy(INT32 percent)
+{
+	return (percent * 31 + 50) / 100;
+}
+
+static boolean S_AcceptLegacyVolume(const char *value)
+{
+	// A repeated legacy setting can still change the exact percentage.
+	(void)value;
+	return true;
+}
+
+static void S_UpdateLegacyVolume(consvar_t *legacy, INT32 percent)
+{
+	const INT32 volume = S_VolumeToLegacy(percent);
+	if (legacy->value != volume)
+		CV_StealthSetValue(legacy, volume);
+}
+
+static void S_VolumePercentChanged(void)
+{
+	S_UpdateLegacyVolume(&cv_soundvolume_legacy, cv_soundvolume.value);
+	S_UpdateLegacyVolume(&cv_digmusicvolume_legacy, cv_digmusicvolume.value);
+	S_UpdateLegacyVolume(&cv_midimusicvolume_legacy, cv_midimusicvolume.value);
+}
+
+static void S_LegacySoundVolumeChanged(void)
+{
+	CV_SetValue(&cv_soundvolume, S_VolumeToPercent(cv_soundvolume_legacy.value));
+}
+
+static void S_LegacyDigitalVolumeChanged(void)
+{
+	CV_SetValue(&cv_digmusicvolume, S_VolumeToPercent(cv_digmusicvolume_legacy.value));
+}
+
+static void S_LegacyMIDIVolumeChanged(void)
+{
+	CV_SetValue(&cv_midimusicvolume, S_VolumeToPercent(cv_midimusicvolume_legacy.value));
+}
+
+void S_RegisterVolumeControls(void)
+{
+	CV_RegisterVar(&cv_soundvolume);
+	CV_RegisterVar(&cv_digmusicvolume);
+	CV_RegisterVar(&cv_midimusicvolume);
+
+	// Configs are saved in reverse registration order. Load the legacy
+	// values first so the exact percentages take precedence.
+	CV_RegisterVar(&cv_soundvolume_legacy);
+	CV_RegisterVar(&cv_digmusicvolume_legacy);
+	CV_RegisterVar(&cv_midimusicvolume_legacy);
+}
+
+static void ChatNotifyVolumeLegacyChanged(void);
+static consvar_t cv_chatnotifyvolume_legacy = CVAR_INIT ("chatnotifyvolume", "31",
+	CV_CALL|CV_NOINIT|CV_NOSHOWHELP, soundvolume_cons_t, ChatNotifyVolumeLegacyChanged);
+
+static void ChatNotifyVolumeLegacyChanged(void)
+{
+	CV_SetValue(&cv_chatnotifyvolume, S_VolumeToPercent(cv_chatnotifyvolume_legacy.value));
+}
+
+#ifdef HAVE_AUDIO_OUTPUT_PICKER
+static void AudioOutput_OnChange(void);
+consvar_t cv_audiooutput = CVAR_INIT ("audiooutput", AUDIO_OUTPUT_DEFAULT, CV_SAVE|CV_CALL,
+	NULL, AudioOutput_OnChange);
+
+static void AudioOutput_OnChange(void)
+{
+	const char *key = cv_audiooutput.string;
+	if (stricmp(key, AUDIO_OUTPUT_DEFAULT)
+		&& (strlen(key) != AUDIO_OUTPUT_KEY_SIZE - 1
+			|| strspn(key, "0123456789abcdefABCDEF") != AUDIO_OUTPUT_KEY_SIZE - 1))
+		CV_StealthSet(&cv_audiooutput, AUDIO_OUTPUT_DEFAULT);
+}
+#endif
 
 static void Captioning_OnChange(void)
 {
@@ -157,9 +268,6 @@ consvar_t cv_modfilter = CVAR_INIT ("modfilter", "0", CV_SAVE|CV_CALL, interpola
 // Originally: (200*0x10000).
 // added 2-2-98 in 8 bit volume control (before (160*0x10000))
 #define S_CLOSE_DIST (160*0x10000)
-
-// added 2-2-98 in 8 bit volume control (before remove the +4)
-#define S_ATTENUATOR ((S_CLIPPING_DIST-S_CLOSE_DIST)>>(FRACBITS+4))
 
 // Adjustable by menu.
 #define NORM_VOLUME snd_MaxVolume
@@ -277,10 +385,11 @@ static INT32 S_getChannel(const void *origin, sfxinfo_t *sfxinfo, boolean player
 }
 
 static void S_PlayChannel(INT32 cnum, sfxenum_t id, INT32 volume, INT32 sep,
-	INT32 pitch, INT32 priority)
+	INT32 pitch, INT32 priority, fixed_t distance_gain)
 {
 	channel_t *c = &channels[cnum];
-	c->handle = I_StartSound(id, volume, sep, pitch, priority, cnum);
+	c->volume = volume;
+	c->handle = I_StartSound(id, volume, sep, pitch, priority, cnum, distance_gain);
 	if (c->handle < 0)
 	{
 		c->sfxinfo->usefulness--;
@@ -309,6 +418,11 @@ void S_RegisterSoundStuff(void)
 	CV_RegisterVar(&cv_playsoundsifunfocused);
 	CV_RegisterVar(&cv_playmusicifunfocused);
 	CV_RegisterVar(&cv_gamesounds);
+	CV_RegisterVar(&cv_chatnotifyvolume);
+	CV_RegisterVar(&cv_chatnotifyvolume_legacy);
+#ifdef HAVE_AUDIO_OUTPUT_PICKER
+	CV_RegisterVar(&cv_audiooutput);
+#endif
 	CV_RegisterVar(&cv_soundclipping);
 	CV_RegisterVar(&cv_gamedigimusic);
 	CV_RegisterVar(&cv_gamemidimusic);
@@ -316,7 +430,7 @@ void S_RegisterSoundStuff(void)
 #ifdef HAVE_OPENMPT
 	CV_RegisterVar(&cv_modfilter);
 #endif
-#ifdef HAVE_MIXERX
+#ifdef HAVE_SDL3_MIDI
 	CV_RegisterVar(&cv_midiplayer);
 	CV_RegisterVar(&cv_midisoundfontpath);
 	CV_RegisterVar(&cv_miditimiditypath);
@@ -373,12 +487,12 @@ static void SetChannelsNum(void)
 
 // Retrieve the lump number of sfx
 //
-lumpnum_t S_GetSfxLumpNum(sfxinfo_t *sfx)
+static lumpnum_t S_GetSfxLumpNum(const sfxinfo_t *sfx)
 {
 	char namebuf[9];
 	lumpnum_t sfxlump;
 
-	sprintf(namebuf, "ds%s", sfx->name);
+	snprintf(namebuf, sizeof namebuf, "ds%.6s", sfx->name);
 
 	sfxlump = W_CheckNumForName(namebuf);
 	if (sfxlump != LUMPERROR)
@@ -386,11 +500,7 @@ lumpnum_t S_GetSfxLumpNum(sfxinfo_t *sfx)
 
 	strlcpy(namebuf, sfx->name, sizeof namebuf);
 
-	sfxlump = W_CheckNumForName(namebuf);
-	if (sfxlump != LUMPERROR)
-		return sfxlump;
-
-	return W_GetNumForName("dsthok");
+	return W_CheckNumForName(namebuf);
 }
 
 //
@@ -561,7 +671,7 @@ void S_StartCaption(sfxenum_t sfx_id, INT32 cnum, UINT16 lifespan)
 static void S_StartSoundAtVolumeInternal(const void *origin_p, sfxenum_t sfx_id,
 	INT32 volume, boolean player_sound)
 {
-	const INT32 initial_volume = volume;
+	fixed_t distance_gain = FRACUNIT;
 	INT32 sep, pitch, priority, cnum;
 	const sfxenum_t actual_id = sfx_id;
 	sfxinfo_t *sfx;
@@ -634,18 +744,10 @@ static void S_StartSoundAtVolumeInternal(const void *origin_p, sfxenum_t sfx_id,
 		}
 	}
 
-	// check for bogus sound #
-	I_Assert(sfx_id >= 1);
-	I_Assert(sfx_id < NUMSFX);
-
+	sfx_id = S_ResolveMobjSound(origin, sfx_id);
+	if (!S_CheckSoundId(sfx_id, true))
+		return;
 	sfx = &S_sfx[sfx_id];
-
-	if (sfx->skinsound != -1 && origin && origin->skin)
-	{
-		// redirect player sound to the sound in the skin table
-		sfx_id = ((skin_t *)origin->skin)->soundsid[sfx->skinsound];
-		sfx = &S_sfx[sfx_id];
-	}
 
 	// Initialize sound parameters
 	pitch = NORM_PITCH;
@@ -656,10 +758,7 @@ static void S_StartSoundAtVolumeInternal(const void *origin_p, sfxenum_t sfx_id,
 		// Check to see if it is audible, and if not, modify the params
 		if (origin && origin != listenmobj2)
 		{
-			INT32 rc;
-			rc = S_AdjustSoundParams(listenmobj2, origin, &volume, &sep, &pitch, sfx);
-
-			if (!rc)
+			if (!S_AdjustSoundParams(listenmobj2, origin, &distance_gain, &sep, sfx))
 				goto dontplay; // Maybe the other player can hear it...
 
 			if (origin->x == listener2.x && origin->y == listener2.y)
@@ -673,29 +772,14 @@ static void S_StartSoundAtVolumeInternal(const void *origin_p, sfxenum_t sfx_id,
 		else
 			sep = NORM_SEP;
 
+		if (!sfx->data && !S_EnsureSoundLoaded(sfx_id, true))
+			return;
+
 		// try to find a channel
 		cnum = S_getChannel(origin, sfx, player_sound);
 
 		if (cnum < 0)
 			return; // If there's no free channels, it's not gonna be free for player 1, either.
-
-		// This is supposed to handle the loading/caching.
-		// For some odd reason, the caching is done nearly
-		// each time the sound is needed?
-
-		// cache data if necessary
-		// NOTE: set sfx->data NULL sfx->lump -1 to force a reload
-		if (!sfx->data)
-			S_CacheSfxDataProfiled(sfx, sfx_id);
-		if (!sfx->data)
-		{
-
-
-			channels[cnum].sfxinfo = NULL;
-			channels[cnum].origin = NULL;
-			channels[cnum].handle = cnum;
-			return;
-		}
 
 		// increase the usefulness
 		if (sfx->usefulness++ < 0)
@@ -715,18 +799,16 @@ static void S_StartSoundAtVolumeInternal(const void *origin_p, sfxenum_t sfx_id,
 
 		// Assigns the handle to one of the channels in the
 		// mix/output buffer.
-		S_PlayChannel(cnum, sfx_id, volume, sep, pitch, priority);
+		S_PlayChannel(cnum, sfx_id, volume, sep, pitch, priority, distance_gain);
 	}
 
 dontplay:
+	distance_gain = FRACUNIT;
 
 	// Check to see if it is audible, and if not, modify the params
 	if (origin && origin != listenmobj)
 	{
-		INT32 rc;
-		rc = S_AdjustSoundParams(listenmobj, origin, &volume, &sep, &pitch, sfx);
-
-		if (!rc)
+		if (!S_AdjustSoundParams(listenmobj, origin, &distance_gain, &sep, sfx))
 			return;
 
 		if (origin->x == listener.x && origin->y == listener.y)
@@ -735,29 +817,14 @@ dontplay:
 	else
 		sep = NORM_SEP;
 
+	if (!sfx->data && !S_EnsureSoundLoaded(sfx_id, true))
+		return;
+
 	// try to find a channel
 	cnum = S_getChannel(origin, sfx, player_sound);
 
 	if (cnum < 0)
 		return;
-
-	// This is supposed to handle the loading/caching.
-	// For some odd reason, the caching is done nearly
-	// each time the sound is needed?
-
-	// cache data if necessary
-	// NOTE: set sfx->data NULL sfx->lump -1 to force a reload
-	if (!sfx->data)
-		S_CacheSfxDataProfiled(sfx, sfx_id);
-	if (!sfx->data)
-	{
-
-
-		channels[cnum].sfxinfo = NULL;
-		channels[cnum].origin = NULL;
-		channels[cnum].handle = cnum;
-		return;
-	}
 
 	// increase the usefulness
 	if (sfx->usefulness++ < 0)
@@ -777,13 +844,19 @@ dontplay:
 
 	// Assigns the handle to one of the channels in the
 	// mix/output buffer.
-	channels[cnum].volume = initial_volume;
-	S_PlayChannel(cnum, sfx_id, volume, sep, pitch, priority);
+	S_PlayChannel(cnum, sfx_id, volume, sep, pitch, priority, distance_gain);
 }
 
 void S_StartSoundAtVolume(const void *origin, sfxenum_t sfx_id, INT32 volume)
 {
 	S_StartSoundAtVolumeInternal(origin, sfx_id, volume, false);
+}
+
+void S_StartChatNotification(void)
+{
+	const INT32 volume = cv_chatnotifyvolume.value;
+	if (volume)
+		S_StartSoundAtVolume(NULL, sfx_radio, (255 * volume + 50) / 100);
 }
 
 void S_StartPlayerSoundAtVolume(const void *origin, sfxenum_t sfx_id, INT32 volume)
@@ -911,7 +984,7 @@ static INT32 actualmidimusicvolume;
 
 void S_UpdateSounds(void)
 {
-	INT32 audible, cnum, volume, sep, pitch;
+	INT32 cnum;
 	channel_t *c;
 
 	listener_t listener;
@@ -1012,53 +1085,27 @@ void S_UpdateSounds(void)
 		{
 			if (I_SoundIsPlaying(c->handle))
 			{
-				// initialize parameters
-				volume = c->volume; // 8 bits internal volume precision
-				pitch = NORM_PITCH;
-				sep = NORM_SEP;
-
-				// check non-local sounds for distance clipping
-				//  or modify their params
 				if (c->origin && ((c->origin != players[consoleplayer].mo) ||
 					(splitscreen && c->origin != players[secondarydisplayplayer].mo)))
 				{
-					// Whomever is closer gets the sound, but only in splitscreen.
-					if (listenmobj && listenmobj2 && splitscreen)
+					const mobj_t *sound_listener = listenmobj;
+					if (splitscreen)
 					{
-						const mobj_t *soundmobj = c->origin;
-
-						fixed_t dist1, dist2;
-						dist1 = P_AproxDistance(listener.x-soundmobj->x, listener.y-soundmobj->y);
-						dist2 = P_AproxDistance(listener2.x-soundmobj->x, listener2.y-soundmobj->y);
-
-						if (dist1 <= dist2)
+						sound_listener = NULL;
+						if (listenmobj && listenmobj2)
 						{
-							// Player 1 gets the sound
-							audible = S_AdjustSoundParams(listenmobj, c->origin, &volume, &sep, &pitch,
-								c->sfxinfo);
+							const mobj_t *source = c->origin;
+							const fixed_t dist1 = P_AproxDistance(listener.x-source->x, listener.y-source->y);
+							const fixed_t dist2 = P_AproxDistance(listener2.x-source->x, listener2.y-source->y);
+							sound_listener = (dist1 <= dist2) ? listenmobj : listenmobj2;
 						}
-						else
-						{
-							// Player 2 gets the sound
-							audible = S_AdjustSoundParams(listenmobj2, c->origin, &volume, &sep, &pitch,
-								c->sfxinfo);
-						}
-
-						if (audible)
-							I_UpdateSoundParams(c->handle, volume, sep, pitch);
-						else
-							S_StopChannel(cnum);
 					}
-					else if (listenmobj && !splitscreen)
+					if (sound_listener)
 					{
-						// In the case of a single player, he or she always should get updated sound.
-						audible = S_AdjustSoundParams(listenmobj, c->origin, &volume, &sep, &pitch,
-							c->sfxinfo);
-
-						if (audible)
-							I_UpdateSoundParams(c->handle, volume, sep, pitch);
-						else
-							S_StopChannel(cnum);
+						fixed_t distance_gain;
+						INT32 sep = NORM_SEP;
+						S_AdjustSoundParams(sound_listener, c->origin, &distance_gain, &sep, c->sfxinfo);
+						I_UpdateSoundParams(c->handle, c->volume, sep, NORM_PITCH, distance_gain);
 					}
 				}
 			}
@@ -1109,18 +1156,17 @@ void S_UpdateClosedCaptions(void)
 
 void S_SetSfxVolume(INT32 volume)
 {
-	if (volume < 0 || volume > 31)
-		CONS_Alert(CONS_WARNING, "sfxvolume should be between 0-31\n");
-
-	CV_SetValue(&cv_soundvolume, volume&0x1F);
-	actualsfxvolume = cv_soundvolume.value; // check for change of var
+	CV_SetValue(&cv_soundvolume, volume);
+	actualsfxvolume = cv_soundvolume.value;
 
 #ifdef HW3SOUND
-	hws_mode == HWS_DEFAULT_MODE ? I_SetSfxVolume(volume&0x1F) : HW3S_SetSfxVolume(volume&0x1F);
-#else
-	// now hardware volume
-	I_SetSfxVolume(volume&0x1F);
+	if (hws_mode != HWS_DEFAULT_MODE)
+	{
+		HW3S_SetSfxVolume(S_VolumeToLegacy(actualsfxvolume));
+		return;
+	}
 #endif
+	I_SetSfxVolume(actualsfxvolume);
 }
 
 void S_ClearSfx(void)
@@ -1128,7 +1174,13 @@ void S_ClearSfx(void)
 	size_t i;
 	for (i = 1; i < NUMSFX; i++)
 		I_FreeSfx(S_sfx + i);
+	memset(sfx_load_states, 0, sizeof sfx_load_states);
 	S_ResetSoundPrecacheQueue();
+}
+
+void S_ResetSfxLoadState(sfxenum_t sfx_id)
+{
+	sfx_load_states[sfx_id] = (sfxloadstate_t){0};
 }
 
 void S_ResetSoundPrecacheQueue(void)
@@ -1137,43 +1189,121 @@ void S_ResetSoundPrecacheQueue(void)
 	sfx_background_head = sfx_background_count = 0;
 }
 
-static sfxenum_t S_ResolveMobjSound(const mobj_t *mobj, sfxenum_t sfx_id)
+static boolean S_CheckSoundId(sfxenum_t sfx_id, boolean warn)
 {
-	sfxinfo_t *sfx;
-
-	if (sfx_id <= sfx_None || sfx_id >= NUMSFX)
-		return sfx_None;
-	sfx = &S_sfx[sfx_id];
-	if (sfx->skinsound != -1 && mobj && mobj->skin)
+	static sfxenum_t last_invalid;
+	if ((unsigned)sfx_id < NUMSFX)
+		return sfx_id != sfx_None;
+	if (warn && sfx_id != last_invalid)
 	{
-		sfx_id = ((const skin_t *)mobj->skin)->soundsid[sfx->skinsound];
-		if (sfx_id <= sfx_None || sfx_id >= NUMSFX)
-			return sfx_None;
+		CONS_Alert(CONS_WARNING, M_GetText("Invalid sound effect ID %d. The slot is out of range.\n"), (int)sfx_id);
+		last_invalid = sfx_id;
 	}
+	return false;
+}
+
+sfxenum_t S_ResolveMobjSound(const mobj_t *mobj, sfxenum_t sfx_id)
+{
+	if (mobj && mobj->skin && sfx_id != sfx_None && (unsigned)sfx_id < NUMSFX
+		&& (unsigned)S_sfx[sfx_id].skinsound < NUMSKINSOUNDS)
+		return ((const skin_t *)mobj->skin)->soundsid[S_sfx[sfx_id].skinsound];
 	return sfx_id;
 }
 
-static void S_CacheSfxDataProfiled(sfxinfo_t *sfx, sfxenum_t sfx_id)
+static boolean S_SfxSlotAssigned(sfxenum_t sfx_id)
 {
+	const sfxinfo_t *sfx = &S_sfx[sfx_id];
+	return sfx->name && *sfx->name && (sfx_id < sfx_freeslot0 || sfx->priority != 0);
+}
+
+static sfxloadfailure_t S_LoadSoundData(sfxenum_t sfx_id)
+{
+	sfxinfo_t *sfx = &S_sfx[sfx_id];
+	if (!S_SfxSlotAssigned(sfx_id))
+		return SFX_LOAD_UNASSIGNED;
+
+	sfx->lumpnum = S_GetSfxLumpNum(sfx);
+	if (sfx->lumpnum == LUMPERROR)
+		return SFX_LOAD_MISSING;
+	sfx->length = W_LumpLength(sfx->lumpnum);
+	if (!sfx->length)
+		return SFX_LOAD_EMPTY;
+
 #if defined(_WIN32) && !defined(DEDICATED)
-	precise_t started;
+	const precise_t started = I_GetPreciseTime();
 	char operation[96];
 #endif
 
-	if (!sfx || sfx->data || !sfx->name)
-		return;
-#if defined(_WIN32) && !defined(DEDICATED)
-	started = I_GetPreciseTime();
+	sfxloadfailure_t failure = SFX_LOAD_BAD_FORMAT;
+#ifdef HW3SOUND
+	if (hws_mode != HWS_DEFAULT_MODE)
+		sfx->data = HW3S_GetSfx(sfx);
+	else
 #endif
-	sfx->data = I_GetSfx(sfx);
+		sfx->data = I_GetSfx(sfx, &failure);
 #if defined(_WIN32) && !defined(DEDICATED)
 	snprintf(operation, sizeof operation, "sound decode %.6s (#%d)",
 		sfx->name, (int)sfx_id);
 	operation[sizeof operation - 1] = '\0';
 	I_ReportHitch(operation, started, 8);
-#else
-	(void)sfx_id;
 #endif
+	return sfx->data ? SFX_LOAD_OK : failure;
+}
+
+static void S_ReportSoundFailure(sfxenum_t sfx_id, sfxloadfailure_t failure)
+{
+	const sfxinfo_t *sfx = &S_sfx[sfx_id];
+	if (failure == SFX_LOAD_UNASSIGNED)
+	{
+		CONS_Alert(CONS_WARNING, M_GetText("Sound effect #%d has no assigned sound. Check freeslot or the sound ID.\n"),
+			(int)sfx_id);
+		return;
+	}
+	if (failure == SFX_LOAD_MISSING)
+	{
+		CONS_Alert(CONS_WARNING, M_GetText("Missing sound effect '%s' (#%d). Expected a file named DS%.6s or %.6s.\n"),
+			sfx->name, (int)sfx_id, sfx->name, sfx->name);
+		return;
+	}
+
+	const char *reason;
+	switch (failure)
+	{
+		case SFX_LOAD_EMPTY: reason = M_GetText("The audio is empty"); break;
+		case SFX_LOAD_UNREADABLE: reason = M_GetText("The audio data could not be read"); break;
+		case SFX_LOAD_TOO_LARGE: reason = M_GetText("The decoded audio exceeds the size limit"); break;
+		case SFX_LOAD_NO_MEMORY: reason = M_GetText("There is insufficient memory for the decoded audio"); break;
+		default: reason = M_GetText("The audio is invalid or uses an unsupported format"); break;
+	}
+	const lumpnum_t lump = sfx->lumpnum;
+	const wadfile_t *resource = wadfiles[WADFILENUM(lump)];
+	const lumpinfo_t *entry = &resource->lumpinfo[LUMPNUM(lump)];
+	CONS_Alert(CONS_WARNING, M_GetText("Sound effect '%s' (#%d) skipped. %s. File %s in %s.\n"),
+		sfx->name, (int)sfx_id, reason, entry->fullname ? entry->fullname : entry->name, resource->filename);
+}
+
+boolean S_EnsureSoundLoaded(sfxenum_t sfx_id, boolean warn)
+{
+	if (!S_CheckSoundId(sfx_id, warn))
+		return false;
+	if (S_sfx[sfx_id].data)
+		return true;
+	if (sfx_load_wad_count != numwadfiles)
+	{
+		// A new add-on can provide sounds that were missing or invalid.
+		memset(sfx_load_states, 0, sizeof sfx_load_states);
+		sfx_load_wad_count = numwadfiles;
+	}
+
+	sfxloadstate_t *state = &sfx_load_states[sfx_id];
+	if (state->failure == SFX_LOAD_OK)
+		state->failure = S_LoadSoundData(sfx_id);
+	if (warn && state->failure != SFX_LOAD_OK && !state->warned)
+	{
+		S_ReportSoundFailure(sfx_id, state->failure);
+		state->warned = true;
+	}
+	return state->failure == SFX_LOAD_OK;
 }
 
 static void S_QueueBackgroundSound(const mobj_t *mobj, sfxenum_t sfx_id)
@@ -1181,7 +1311,8 @@ static void S_QueueBackgroundSound(const mobj_t *mobj, sfxenum_t sfx_id)
 	UINT16 tail;
 
 	sfx_id = S_ResolveMobjSound(mobj, sfx_id);
-	if (sfx_id == sfx_None || S_sfx[sfx_id].data
+	if (!S_CheckSoundId(sfx_id, false) || S_sfx[sfx_id].data || !S_SfxSlotAssigned(sfx_id)
+	|| (sfx_load_wad_count == numwadfiles && sfx_load_states[sfx_id].failure != SFX_LOAD_OK)
 	|| sfx_background_pending[sfx_id]
 	|| sfx_background_count >= SFX_BACKGROUND_QUEUE_SIZE)
 		return;
@@ -1230,7 +1361,7 @@ static void S_ProcessBackgroundSoundPrecache(void)
 		sfx_background_pending[sfx_id] = false;
 		if (!S_sfx[sfx_id].data)
 		{
-			S_CacheSfxDataProfiled(&S_sfx[sfx_id], sfx_id);
+			S_EnsureSoundLoaded(sfx_id, false);
 			break;
 		}
 	}
@@ -1324,20 +1455,17 @@ fixed_t S_CalculateSoundDistance(fixed_t sx1, fixed_t sy1, fixed_t sz1, fixed_t 
 }
 
 //
-// Changes volume, stereo-separation, and pitch variables
-// from the norm of a sound effect to be played.
-// If the sound is not audible, returns a 0.
-// Otherwise, modifies parameters and returns 1.
+// Calculates distance gain and stereo separation for a positional sound.
 //
-INT32 S_AdjustSoundParams(const mobj_t *listener, const mobj_t *source, INT32 *vol, INT32 *sep, INT32 *pitch,
-	sfxinfo_t *sfxinfo)
+static boolean S_AdjustSoundParams(const mobj_t *listener, const mobj_t *source,
+	fixed_t *distance_gain, INT32 *sep, const sfxinfo_t *sfxinfo)
 {
 	fixed_t approx_dist;
 	angle_t angle;
 
 	listener_t listensource;
 
-	(void)pitch;
+	*distance_gain = 0;
 	if (!listener)
 		return false;
 
@@ -1409,8 +1537,8 @@ INT32 S_AdjustSoundParams(const mobj_t *listener, const mobj_t *source, INT32 *v
 	if (sfxinfo->pitch & SF_X2AWAYSOUND)
 		approx_dist = FixedDiv(approx_dist,2*FRACUNIT);
 
-	if (approx_dist > S_CLIPPING_DIST)
-		return 0;
+	if (approx_dist >= S_CLIPPING_DIST)
+		return false;
 
 	// angle of source to listener
 	angle = R_PointToAngle2(listensource.x, listensource.y, source->x, source->y);
@@ -1433,16 +1561,16 @@ INT32 S_AdjustSoundParams(const mobj_t *listener, const mobj_t *source, INT32 *v
 		*sep = 128 - (FixedMul(S_STEREO_SWING, FINESINE(angle))>>FRACBITS);
 	}
 
-	// volume calculation
-	/* not sure if it should be > (no =), but this matches the old behavior */
-	if (approx_dist >= S_CLOSE_DIST)
+	if (approx_dist <= S_CLOSE_DIST)
+		*distance_gain = FRACUNIT;
+	else
 	{
-		// distance effect
-		INT32 n = (15 * ((S_CLIPPING_DIST - approx_dist)>>FRACBITS));
-		*vol = FixedMul(*vol * FRACUNIT / 255, n) / S_ATTENUATOR;
+		// Ease into full volume and into silence at the two ends of the fade.
+		const fixed_t t = FixedDiv(S_CLIPPING_DIST - approx_dist, S_CLIPPING_DIST - S_CLOSE_DIST);
+		*distance_gain = FixedMul(FixedMul(t, t), 3 * FRACUNIT - 2 * t);
 	}
 
-	return (*vol > 0);
+	return *distance_gain > 0;
 }
 
 // Searches through the channels and checks if a sound is playing
@@ -1580,8 +1708,7 @@ void S_InitSfxChannels(INT32 sfxVolume)
 		CONS_Printf(M_GetText("Loading sounds... "));
 
 		for (i = 1; i < NUMSFX; i++)
-			if (S_sfx[i].name)
-				S_sfx[i].data = I_GetSfx(&S_sfx[i]);
+			S_EnsureSoundLoaded(i, false);
 
 		CONS_Printf(M_GetText(" pre-cached all sound data\n"));
 	}
@@ -2617,31 +2744,21 @@ void S_ResumeAudio(void)
 
 void S_SetMusicVolume(INT32 digvolume, INT32 seqvolume)
 {
-	if (digvolume < 0)
-		digvolume = cv_digmusicvolume.value;
-	if (seqvolume < 0)
-		seqvolume = cv_midimusicvolume.value;
+	if (digvolume >= 0)
+		CV_SetValue(&cv_digmusicvolume, digvolume);
+	if (seqvolume >= 0)
+		CV_SetValue(&cv_midimusicvolume, seqvolume);
+	actualdigmusicvolume = cv_digmusicvolume.value;
+	actualmidimusicvolume = cv_midimusicvolume.value;
 
-	if (digvolume < 0 || digvolume > 31)
-		CONS_Alert(CONS_WARNING, "digmusicvolume should be between 0-31\n");
-	CV_SetValue(&cv_digmusicvolume, digvolume&31);
-	actualdigmusicvolume = cv_digmusicvolume.value;   //check for change of var
-
-	if (seqvolume < 0 || seqvolume > 31)
-		CONS_Alert(CONS_WARNING, "midimusicvolume should be between 0-31\n");
-	CV_SetValue(&cv_midimusicvolume, seqvolume&31);
-	actualmidimusicvolume = cv_midimusicvolume.value;   //check for change of var
-
-	switch(I_SongType())
+	switch (I_SongType())
 	{
 		case MU_MID:
 		case MU_MID_EX:
-		//case MU_MOD:
-		//case MU_GME:
-			I_SetMusicVolume(seqvolume&31);
+			I_SetMusicVolume(actualmidimusicvolume);
 			break;
 		default:
-			I_SetMusicVolume(digvolume&31);
+			I_SetMusicVolume(actualdigmusicvolume);
 			break;
 	}
 }
@@ -2765,22 +2882,70 @@ static void Command_Tunes_f(void)
 	}
 }
 
-static void Command_RestartAudio_f(void)
+static void S_ReopenAudio(void)
 {
 	S_StopMusic();
 	S_StopSounds();
 	I_ShutdownMusic();
+#if defined(HAVE_SDL) && defined(HAVE_MIXER) && SOUND == SOUND_MIXER
+	I_RestartSound();
+#else
 	I_ShutdownSound();
 	I_StartupSound();
+#endif
+	if (!sound_started)
+		return;
 	I_InitMusic();
-
-// These must be called or no sound and music until manually set.
-
 	I_SetSfxVolume(cv_soundvolume.value);
 	S_SetMusicVolume(cv_digmusicvolume.value, cv_midimusicvolume.value);
-	if (Playing()) // Gotta make sure the player is in a level
+}
+
+static void Command_RestartAudio_f(void)
+{
+	S_ReopenAudio();
+	if (sound_started && Playing())
 		P_RestoreMusic(&players[consoleplayer]);
 }
+
+#ifdef HAVE_AUDIO_OUTPUT_PICKER
+void S_SelectAudioOutput(const char *key)
+{
+	const boolean hadOutput = sound_started;
+	const boolean wasPlaying = S_MusicPlaying();
+	const boolean wasPaused = S_MusicPaused();
+	const boolean looping = music_looping;
+	const UINT16 flags = music_flags;
+	const UINT32 position = wasPlaying ? S_GetMusicPosition() : 0;
+	const UINT8 volume = I_GetInternalMusicVolume();
+	char name[sizeof music_name];
+
+	CV_Set(&cv_audiooutput, key);
+	if (!stricmp(cv_audiooutput.string, I_ActiveAudioOutput())
+		|| (!hadOutput && S_SoundDisabled() && S_MusicDisabled()))
+		return;
+
+	memcpy(name, music_name, sizeof name);
+	S_ReopenAudio();
+	if (!sound_started)
+		return;
+	if (wasPlaying && S_LoadMusic(name))
+	{
+		music_flags = flags;
+		music_looping = looping;
+		if (S_PlayMusic(looping, 0))
+		{
+			I_SetSongTrack(flags & MUSIC_TRACKMASK);
+			if (position)
+				I_SetSongPosition(position);
+			I_SetInternalMusicVolume(volume);
+			if (wasPaused)
+				I_PauseSong();
+		}
+	}
+	else if (!hadOutput && Playing())
+		P_RestoreMusic(&players[consoleplayer]);
+}
+#endif
 
 void GameSounds_OnChange(void)
 {

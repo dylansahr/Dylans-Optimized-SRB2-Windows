@@ -74,22 +74,11 @@ LIBOPENMPT_opts:=-I$(lib)/inc
 LIBOPENMPT_libs:=-L$(lib)/lib/$(x86)/mingw -lopenmpt
 $(eval $(call _set,LIBOPENMPT))
 
-ifndef NOMIXERX
-HAVE_MIXERX=1
-lib:=../libs/SDLMixerX/$(mingw)
-else
-lib:=../libs/SDL2_mixer/$(mingw)
-endif
-
 ifdef SDL
-mixer_opts:=-I$(lib)/include/SDL2
-mixer_libs:=-L$(lib)/lib
-
-lib:=../libs/SDL2/$(mingw)
-SDL_opts:=-I$(lib)/include/SDL2\
-	$(mixer_opts) -Dmain=SDL_main
-SDL_libs:=-L$(lib)/lib $(mixer_libs)\
-	-lmingw32 -lSDL2main -lSDL2 -mwindows
+SDL3_PREFIX?=../libs/SDL3/$(mingw)
+SDL3_MIXER_PREFIX?=../libs/SDL3_mixer/$(mingw)
+SDL_opts:=-I$(SDL3_PREFIX)/include -I$(SDL3_MIXER_PREFIX)/include
+SDL_libs:=-L$(SDL3_MIXER_PREFIX)/lib -L$(SDL3_PREFIX)/lib -lSDL3_mixer -lSDL3 -mwindows
 $(eval $(call _set,SDL))
 endif
 

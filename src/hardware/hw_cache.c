@@ -31,6 +31,9 @@
 #include "../r_patch.h"
 #include "../r_picformats.h"
 #include "../p_setup.h"
+#ifdef HAVE_NATIVE_VULKAN
+#include "vulkan/vk_driver.h"
+#endif
 
 INT32 patchformat = GL_TEXFMT_AP_88; // use alpha for holes
 INT32 textureformat = GL_TEXFMT_P_8; // use chromakey for hole
@@ -938,6 +941,40 @@ void HWR_MakePatch (patch_t *patch, GLPatch_t *grPatch, GLMipmap_t *grMipmap, bo
 //             CACHING HANDLING
 // =================================================
 
+void HWR_InvalidateParkedTexture(GLMipmap_t *mipmap)
+{
+#ifdef HAVE_NATIVE_VULKAN
+	if (rendermode == render_vulkan)
+	{
+		if (mipmap->downloaded)
+			VID_DeleteParkedGLTexture(mipmap);
+	}
+	else if (mipmap->vulkan_downloaded)
+		VK_DeleteCachedTexture(mipmap);
+#else
+	(void)mipmap;
+#endif
+}
+
+void HWR_DeleteTextureCopies(GLMipmap_t *mipmap)
+{
+	if (HWD.pfnDeleteTexture)
+		HWD.pfnDeleteTexture(mipmap);
+	HWR_InvalidateParkedTexture(mipmap);
+}
+
+void HWR_ClearTextureUploads(void)
+{
+	if (HWD.pfnClearMipMapCache)
+		HWD.pfnClearMipMapCache();
+#ifdef HAVE_NATIVE_VULKAN
+	if (rendermode == render_vulkan)
+		VID_ClearParkedGLTextures();
+	else
+		VK_ClearTextureCache();
+#endif
+}
+
 void HWR_FreeTextureData(patch_t *patch)
 {
 	GLPatch_t *grPatch;
@@ -947,8 +984,7 @@ void HWR_FreeTextureData(patch_t *patch)
 
 	grPatch = patch->hardware;
 
-	if (vid.glstate == VID_GL_LIBRARY_LOADED)
-		HWD.pfnDeleteTexture(grPatch->mipmap);
+	HWR_DeleteTextureCopies(grPatch->mipmap);
 	if (grPatch->mipmap->data)
 		Z_Free(grPatch->mipmap->data);
 }
@@ -1015,7 +1051,7 @@ void HWR_FreeTextureColormaps(patch_t *patch)
 			Z_Free(next->data);
 		if (next->colormap)
 			Z_Free(next->colormap);
-		HWD.pfnDeleteTexture(next);
+		HWR_DeleteTextureCopies(next);
 
 		// Free the old colormap mipmap from memory.
 		free(next);
@@ -1048,11 +1084,32 @@ static void HWR_FreePatchCache(boolean freeall)
 }
 
 // free all textures after each level
-void HWR_ClearAllTextures(void)
+static void HWR_ClearTextureCache(boolean preserve_software_preload)
 {
 	HWR_ClearTextCache();
-	HWD.pfnClearMipMapCache(); // free references to the textures
+#ifdef HAVE_NATIVE_VULKAN
+	if (preserve_software_preload && rendermode == render_vulkan
+	&& cv_glretaintextures.value && !cv_glpaletterendering.value)
+	{
+		VK_ClearTextureCacheForLevelSwitch();
+		VID_ClearParkedGLTextures();
+	}
+	else
+#else
+	(void)preserve_software_preload;
+#endif
+		HWR_ClearTextureUploads();
 	HWR_FreePatchCache(true);
+}
+
+void HWR_ClearAllTextures(void)
+{
+	HWR_ClearTextureCache(false);
+}
+
+void HWR_ClearTextureCacheForLevelSwitch(void)
+{
+	HWR_ClearTextureCache(true);
 }
 
 
@@ -1080,19 +1137,11 @@ void HWR_FreeColormapCache(void)
 	HWR_FreePatchCache(false);
 }
 
-void HWR_InitMapTextures(void)
-{
-	gl_textures = NULL;
-	gl_flats = NULL;
-	gl_maptexturesloaded = false;
-}
-
 static void HWR_InvalidatePNGMode(GLMipmap_t *mipmap, boolean truecolor)
 {
 	if (mipmap->width && mipmap->truecolor_png != truecolor)
 	{
-		if (mipmap->downloaded)
-			HWD.pfnDeleteTexture(mipmap);
+		HWR_DeleteTextureCopies(mipmap);
 		Z_Free(mipmap->data);
 		mipmap->width = 0;
 	}
@@ -1100,7 +1149,7 @@ static void HWR_InvalidatePNGMode(GLMipmap_t *mipmap, boolean truecolor)
 
 static void FreeMapTexture(GLMapTexture_t *tex)
 {
-	HWD.pfnDeleteTexture(&tex->mipmap);
+	HWR_DeleteTextureCopies(&tex->mipmap);
 	Z_Free(tex->mipmap.data);
 }
 
@@ -1126,19 +1175,30 @@ void HWR_FreeMapTextures(void)
 	gl_maptexturesloaded = false;
 }
 
-void HWR_LoadMapTextures(size_t pnumtextures)
+static boolean HWR_TryLoadMapTextures(size_t pnumtextures)
 {
-	// we must free it since numtextures may have changed
 	HWR_FreeMapTextures();
 
+	GLMapTexture_t *map_textures = calloc(pnumtextures, sizeof(*map_textures));
+	GLMapTexture_t *map_flats = calloc(pnumtextures, sizeof(*map_flats));
+	if (!map_textures || !map_flats)
+	{
+		free(map_textures);
+		free(map_flats);
+		return false;
+	}
+
+	gl_textures = map_textures;
+	gl_flats = map_flats;
 	gl_numtextures = pnumtextures;
-	gl_textures = calloc(gl_numtextures, sizeof(*gl_textures));
-	gl_flats = calloc(gl_numtextures, sizeof(*gl_flats));
-
-	if (gl_textures == NULL || gl_flats == NULL)
-		I_Error("HWR_LoadMapTextures: ran out of memory for OpenGL textures");
-
 	gl_maptexturesloaded = true;
+	return true;
+}
+
+void HWR_LoadMapTextures(size_t pnumtextures)
+{
+	if (!HWR_TryLoadMapTextures(pnumtextures))
+		I_Error("HWR_LoadMapTextures: ran out of memory for hardware textures");
 }
 
 
@@ -1151,13 +1211,37 @@ boolean HWR_MapTexturesAreCurrent(size_t pnumtextures)
 		&& gl_numtextures == pnumtextures;
 }
 
+static GLMapTexture_t *HWR_InitMapTexture(INT32 tex, GLTextureFormat_t format)
+{
+	GLMapTexture_t *grtex = &gl_textures[tex];
+	GLMipmap_t *mipmap = &grtex->mipmap;
+	const boolean truecolor = HWR_TextureHasTrueColorPNG(tex);
+	HWR_InvalidatePNGMode(mipmap, truecolor);
+	if (truecolor)
+		format = GL_TEXFMT_RGBA;
+	if (mipmap->width && mipmap->format != format)
+	{
+		HWR_DeleteTextureCopies(mipmap);
+		Z_Free(mipmap->data);
+		mipmap->width = 0;
+	}
+
+	if (!mipmap->width || !mipmap->height)
+	{
+		mipmap->flags = TF_WRAPXY | TF_CHROMAKEYED;
+		mipmap->width = (UINT16)textures[tex]->width;
+		mipmap->height = (UINT16)textures[tex]->height;
+		mipmap->truecolor_png = truecolor;
+		mipmap->format = format;
+	}
+	return grtex;
+}
+
 // --------------------------------------------------------------------------
 // Make sure texture is downloaded and set it as the source
 // --------------------------------------------------------------------------
 GLMapTexture_t *HWR_GetTexture(INT32 tex)
 {
-	const precise_t request_started = I_GetPreciseTime();
-	precise_t upload_started = 0;
 	precise_t prepare_started = 0;
 	precise_t driver_started = 0;
 	char upload_operation[128];
@@ -1171,42 +1255,28 @@ GLMapTexture_t *HWR_GetTexture(INT32 tex)
 #endif
 	}
 
-	GLMapTexture_t *grtex = &gl_textures[tex];
-
+	GLMapTexture_t *grtex = HWR_InitMapTexture(tex, textureformat);
 	GLMipmap_t *grMipmap = &grtex->mipmap;
-	const boolean truecolor = HWR_TextureHasTrueColorPNG(tex);
-	HWR_InvalidatePNGMode(grMipmap, truecolor);
 
-
-	if (!grMipmap->width || !grMipmap->height)
-	{
-		grMipmap->flags = TF_WRAPXY | TF_CHROMAKEYED;
-		grMipmap->width = (UINT16)textures[tex]->width;
-		grMipmap->height = (UINT16)textures[tex]->height;
-		grMipmap->truecolor_png = truecolor;
-		grMipmap->format = truecolor ? GL_TEXFMT_RGBA : textureformat;
-	}
-
-	if (!grMipmap->downloaded)
-		upload_started = request_started;
-	if (!grMipmap->data && !grMipmap->downloaded)
+	const precise_t upload_started = !HWR_TextureHandle(grMipmap) ? I_GetPreciseTime() : 0;
+	if (!grMipmap->data && !HWR_TextureHandle(grMipmap))
 	{
 		prepare_started = I_GetPreciseTime();
 		HWR_GenerateTexture(tex, grtex);
 		snprintf(upload_operation, sizeof upload_operation,
-			"OpenGL texture prepare %.8s id=%d %ux%u",
-			textures[tex]->name, tex, (unsigned)grMipmap->width,
+			"%s texture prepare %.8s id=%d %ux%u",
+			VID_RendererName(rendermode), textures[tex]->name, tex, (unsigned)grMipmap->width,
 			(unsigned)grMipmap->height);
 		I_ReportHitch(upload_operation, prepare_started, 10);
 	}
 
-	if (!grMipmap->downloaded)
+	if (!HWR_TextureHandle(grMipmap))
 	{
 		driver_started = I_GetPreciseTime();
 		HWD.pfnSetTexture(grMipmap);
 		snprintf(upload_operation, sizeof upload_operation,
-			"OpenGL driver upload %.8s id=%d %ux%u",
-			textures[tex]->name, tex, (unsigned)grMipmap->width,
+			"%s driver upload %.8s id=%d %ux%u",
+			VID_RendererName(rendermode), textures[tex]->name, tex, (unsigned)grMipmap->width,
 			(unsigned)grMipmap->height);
 		I_ReportHitch(upload_operation, driver_started, 10);
 	}
@@ -1217,8 +1287,8 @@ GLMapTexture_t *HWR_GetTexture(INT32 tex)
 		ps_hw_textureuploadtime.value.p += upload_elapsed;
 		ps_hw_textureuploads.value.i++;
 		snprintf(upload_operation, sizeof upload_operation,
-			"OpenGL texture upload %.8s id=%d %ux%u",
-			textures[tex]->name, tex, (unsigned)grMipmap->width,
+			"%s texture upload %.8s id=%d %ux%u",
+			VID_RendererName(rendermode), textures[tex]->name, tex, (unsigned)grMipmap->width,
 			(unsigned)grMipmap->height);
 		I_ReportHitch(upload_operation, upload_started, 20);
 	}
@@ -1256,17 +1326,55 @@ void HWR_GetRawFlat(lumpnum_t flatlumpnum)
 
 	patch = HWR_GetCachedGLPatch(flatlumpnum);
 	grmip = ((GLPatch_t *)Patch_AllocateHardwarePatch(patch))->mipmap;
-	if (!grmip->downloaded && !grmip->data)
+	if (!HWR_TextureHandle(grmip) && !grmip->data)
 		HWR_CacheRawFlat(grmip, flatlumpnum);
 
 	// If hardware does not have the texture, then call pfnSetTexture to upload it
-	if (!grmip->downloaded)
+	if (!HWR_TextureHandle(grmip))
 		HWD.pfnSetTexture(grmip);
 	HWR_SetCurrentTexture(grmip);
 
 	// The system-memory data can be purged now.
 	Z_ChangeTag(grmip->data, PU_HWRCACHE_UNLOCKED);
 }
+
+static void HWR_CacheLevelFlat(GLMipmap_t *mipmap, INT32 texturenum)
+{
+	mipmap->width = (UINT16)textures[texturenum]->width;
+	mipmap->height = (UINT16)textures[texturenum]->height;
+	mipmap->format = GL_TEXFMT_P_8;
+	mipmap->flags = TF_WRAPXY | TF_CHROMAKEYED;
+
+	const size_t size = (size_t)mipmap->width * mipmap->height;
+	const UINT8 *flat = R_GetFlatForTexture(texturenum);
+	memcpy(Z_Malloc(size, PU_HWRCACHE, &mipmap->data), flat, size);
+}
+
+#ifdef HAVE_NATIVE_VULKAN
+void HWR_PreloadVulkanMapTexture(INT32 texturenum, boolean flat)
+{
+	if (!HWR_MapTexturesAreCurrent(numtextures) && !HWR_TryLoadMapTextures(numtextures))
+		return;
+
+	GLMipmap_t *mipmap;
+	if (flat && !HWR_TextureHasTrueColorPNG(texturenum))
+	{
+		mipmap = &gl_flats[texturenum].mipmap;
+		if (!mipmap->vulkan_downloaded && !mipmap->data)
+			HWR_CacheLevelFlat(mipmap, texturenum);
+	}
+	else
+	{
+		GLMapTexture_t *texture = HWR_InitMapTexture(texturenum, GL_TEXFMT_RGBA);
+		mipmap = &texture->mipmap;
+		if (!mipmap->vulkan_downloaded && !mipmap->data)
+			HWR_GenerateTexture(texturenum, texture);
+	}
+	VK_PreloadLevelTexture(mipmap);
+	if (mipmap->data)
+		Z_ChangeTag(mipmap->data, PU_HWRCACHE_UNLOCKED);
+}
+#endif
 
 void HWR_GetLevelFlat(levelflat_t *levelflat)
 {
@@ -1295,7 +1403,7 @@ void HWR_GetLevelFlat(levelflat_t *levelflat)
 	}
 
 	GLMipmap_t *mipmap = &gl_flats[texturenum].mipmap;
-	if (mipmap->downloaded)
+	if (HWR_TextureHandle(mipmap))
 	{
 		HWR_SetCurrentTexture(mipmap);
 		return;
@@ -1303,16 +1411,7 @@ void HWR_GetLevelFlat(levelflat_t *levelflat)
 
 	const precise_t upload_started = I_GetPreciseTime();
 	if (!mipmap->data)
-	{
-		mipmap->width = (UINT16)textures[texturenum]->width;
-		mipmap->height = (UINT16)textures[texturenum]->height;
-		mipmap->format = GL_TEXFMT_P_8;
-		mipmap->flags = TF_WRAPXY | TF_CHROMAKEYED;
-
-		const size_t size = (size_t)mipmap->width * mipmap->height;
-		const UINT8 *flat = R_GetFlatForTexture(texturenum);
-		memcpy(Z_Malloc(size, PU_HWRCACHE, &mipmap->data), flat, size);
-	}
+		HWR_CacheLevelFlat(mipmap, texturenum);
 
 	HWD.pfnSetTexture(mipmap);
 	HWR_SetCurrentTexture(mipmap);
@@ -1333,26 +1432,39 @@ static void HWR_LoadPatchMipmap(patch_t *patch, GLMipmap_t *grMipmap, UINT32 ext
 	GLPatch_t *grPatch = patch->hardware;
 	precise_t upload_started = 0;
 	char upload_operation[96];
+	if (patch->use_sprite_filter)
+		extraflags |= TF_SPRITE;
 	HWR_InvalidatePNGMode(grMipmap, cv_gltruecolorpngs.value && patch->hardware_pixels);
-	if ((extraflags & ~grMipmap->flags) || !grMipmap->downloaded)
+	if ((extraflags & ~grMipmap->flags) || !HWR_TextureHandle(grMipmap))
 		upload_started = I_GetPreciseTime();
 
 
 
-	if ((extraflags & ~grMipmap->flags) && grMipmap->downloaded)
-		HWD.pfnDeleteTexture(grMipmap);
-	if (!grMipmap->downloaded && !grMipmap->data)
+	if (extraflags & ~grMipmap->flags)
+		HWR_DeleteTextureCopies(grMipmap);
+	if (!HWR_TextureHandle(grMipmap) && !grMipmap->data)
 		HWR_MakePatch(patch, grPatch, grMipmap, true);
 	grMipmap->flags |= extraflags;
 
 	// If hardware does not have the texture, then call pfnSetTexture to upload it
-	if (!grMipmap->downloaded)
+	const precise_t upload_begin = upload_started && rendermode == render_vulkan
+		&& getenv("SRB2_VK_TEXTURE_PROFILE") ? I_GetPreciseTime() : 0;
+	if (!HWR_TextureHandle(grMipmap))
 		HWD.pfnSetTexture(grMipmap);
 	HWR_SetCurrentTexture(grMipmap);
+	if (upload_begin)
+	{
+		const precise_t ended = I_GetPreciseTime();
+		const double ms = 1000.0 / I_GetPrecisePrecision();
+		if ((ended - upload_started) * ms >= 5.0)
+			I_OutputMsg("VKTEXPROFILE patch %dx%d build=%.3f backend=%.3f truecolor=%d mapped=%d\n",
+				patch->width, patch->height, (upload_begin - upload_started) * ms,
+				(ended - upload_begin) * ms, grMipmap->truecolor_png, grMipmap->colormap != NULL);
+	}
 	if (upload_started)
 	{
 		snprintf(upload_operation, sizeof upload_operation,
-			"OpenGL patch upload %dx%d", patch->width, patch->height);
+			"%s patch upload %dx%d", VID_RendererName(rendermode), patch->width, patch->height);
 		I_ReportHitch(upload_operation, upload_started, 20);
 	}
 
@@ -1367,15 +1479,18 @@ static void HWR_LoadPatchMipmap(patch_t *patch, GLMipmap_t *grMipmap, UINT32 ext
 static void HWR_UpdatePatchMipmap(patch_t *patch, GLMipmap_t *grMipmap, UINT32 extraflags)
 {
 	GLPatch_t *grPatch = patch->hardware;
+	if (patch->use_sprite_filter)
+		extraflags |= TF_SPRITE;
 	HWR_InvalidatePNGMode(grMipmap, cv_gltruecolorpngs.value && patch->hardware_pixels);
 	HWR_MakePatch(patch, grPatch, grMipmap, true);
-	if ((extraflags & ~grMipmap->flags) && grMipmap->downloaded)
+	HWR_InvalidateParkedTexture(grMipmap);
+	if ((extraflags & ~grMipmap->flags) && HWR_TextureHandle(grMipmap))
 		HWD.pfnDeleteTexture(grMipmap);
 	grMipmap->flags |= extraflags;
 
 	// If hardware does not have the texture, then call pfnSetTexture to upload it
 	// If it does have the texture, then call pfnUpdateTexture to update it
-	if (!grMipmap->downloaded)
+	if (!HWR_TextureHandle(grMipmap))
 		HWD.pfnSetTexture(grMipmap);
 	else
 		HWD.pfnUpdateTexture(grMipmap);
@@ -1620,7 +1735,7 @@ void HWR_GetFadeMask(lumpnum_t fademasklumpnum)
 {
 	patch_t *patch = HWR_GetCachedGLPatch(fademasklumpnum);
 	GLMipmap_t *grmip = ((GLPatch_t *)Patch_AllocateHardwarePatch(patch))->mipmap;
-	if (!grmip->downloaded && !grmip->data)
+	if (!HWR_TextureHandle(grmip) && !grmip->data)
 		HWR_CacheFadeMask(grmip, fademasklumpnum);
 
 	HWD.pfnSetTexture(grmip);
@@ -1635,8 +1750,12 @@ void HWR_GetFadeMask(lumpnum_t fademasklumpnum)
 
 void HWR_SetPalette(RGBA_t *palette)
 {
+	static boolean cached_palette_valid;
+	static RGBA_t cached_palette[256], cached_texture_palette[256];
+	static UINT32 cached_master_key;
 	if (HWR_ShouldUsePaletteRendering())
 	{
+		cached_palette_valid = false;
 		// set the palette for palette postprocessing
 
 		if (cv_glpalettedepth.value == 16)
@@ -1674,13 +1793,26 @@ void HWR_SetPalette(RGBA_t *palette)
 		HWD.pfnSetTexturePalette(palette);
 		// reset mapPalette so next call to HWR_SetMapPalette will update everything correctly
 		memset(mapPalette, 0, sizeof(mapPalette));
-		// hardware driver will flush there own cache if cache is non paletized
-		// now flush data texture cache so 32 bit texture are recomputed
+		// Renderer switches can keep CPU-side textures when their palette inputs match.
 		if (patchformat == GL_TEXFMT_RGBA || textureformat == GL_TEXFMT_RGBA)
 		{
-			Z_FreeTag(PU_HWRCACHE);
-			Z_FreeTag(PU_HWRCACHE_UNLOCKED);
+			const RGBA_t *texture_palette = HWR_GetTexturePalette();
+			const RGBA_t *master_palette = pMasterPalette ? pMasterPalette : texture_palette;
+			const UINT32 master_key = master_palette[HWR_PATCHES_CHROMAKEY_COLORINDEX].rgba;
+			if (!cached_palette_valid || master_key != cached_master_key
+				|| memcmp(cached_texture_palette, texture_palette, sizeof cached_texture_palette)
+				|| memcmp(cached_palette, palette, sizeof cached_palette))
+			{
+				Z_FreeTag(PU_HWRCACHE);
+				Z_FreeTag(PU_HWRCACHE_UNLOCKED);
+				memcpy(cached_palette, palette, sizeof cached_palette);
+				memcpy(cached_texture_palette, texture_palette, sizeof cached_texture_palette);
+				cached_master_key = master_key;
+				cached_palette_valid = true;
+			}
 		}
+		else
+			cached_palette_valid = false;
 	}
 }
 
@@ -1759,10 +1891,11 @@ void HWR_SetMapPalette(void)
 		palette = RGBA_converted;
 	}
 
-	// check if the palette has changed from the previous one
-	if (memcmp(mapPalette, palette, sizeof(mapPalette)))
+	static rendermode_t map_palette_renderer;
+	if (map_palette_renderer != rendermode || memcmp(mapPalette, palette, sizeof mapPalette))
 	{
-		memcpy(mapPalette, palette, sizeof(mapPalette));
+		map_palette_renderer = rendermode;
+		memcpy(mapPalette, palette, sizeof mapPalette);
 		// in palette rendering mode, this means that all rgba textures now have wrong colors
 		// and the lookup table is outdated
 		HWR_SetPaletteLookup(mapPalette);
@@ -1823,6 +1956,7 @@ UINT32 HWR_GetLightTableID(extracolormap_t *colormap)
 	// create hw lighttable if there isn't one
 	if (colormap->gl_lighttable.data == NULL)
 	{
+		colormap->gl_lighttable.id = 0;
 		Z_Malloc(256 * 32 * sizeof(RGBA_t), PU_HWRLIGHTTABLEDATA, &colormap->gl_lighttable.data);
 	}
 
@@ -1848,7 +1982,7 @@ void HWR_ClearLightTables(void)
 {
 	Z_FreeTag(PU_HWRLIGHTTABLEDATA);
 
-	if (vid.glstate == VID_GL_LIBRARY_LOADED)
+	if (rendermode == render_vulkan || vid.glstate == VID_GL_LIBRARY_LOADED)
 		HWD.pfnClearLightTables();
 }
 

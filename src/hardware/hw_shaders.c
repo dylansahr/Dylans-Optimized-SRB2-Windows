@@ -15,6 +15,7 @@
 #include "hw_drv.h"
 #include "hw_shaders.h"
 #include "../z_zone.h"
+#include "../i_video.h"
 
 // ================
 //  Shader sources
@@ -398,6 +399,10 @@ void HWR_CompileShaders(void)
 
 int HWR_GetShaderFromTarget(int shader_target)
 {
+#ifdef HAVE_NATIVE_VULKAN
+	if (rendermode == render_vulkan)
+		return shader_target;
+#endif
 	int custom_shader = gl_shadertargets[shader_target].custom_shader;
 	// use custom shader if following are true
 	// - custom shader exists

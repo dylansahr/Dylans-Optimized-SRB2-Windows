@@ -40,7 +40,10 @@ extern CV_PossibleValue_t Color_cons_t[];
 
 // I/O, setting up the stuff.
 void R_InitData(void);
-void R_PrecacheLevel(void);
+void R_PrecacheLevel(boolean warm_graphics);
+#ifdef HAVE_NATIVE_VULKAN
+void R_PreloadSoftwareVulkanTextures(void);
+#endif
 void R_ContinueLevelSpritePrecache(boolean blocking_warmup);
 void R_ContinueLevelWipePrecache(void);
 

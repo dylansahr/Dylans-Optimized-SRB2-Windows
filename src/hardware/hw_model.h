@@ -53,6 +53,14 @@ typedef struct
 } tinyframe_t;
 
 // Equivalent to MD3's many 'surfaces'
+enum { MODEL_BLEND_CACHE_SIZE = 32 };
+
+typedef struct
+{
+	INT32 first, second;
+	boolean known, safe;
+} modelblendcheck_t;
+
 typedef struct mesh_s
 {
 	int numVertices;
@@ -81,6 +89,7 @@ typedef struct mesh_s
 	INT32 lerpNextFrame;
 	float lerpFraction;
 	boolean lerpValid;
+	modelblendcheck_t blend_checks[MODEL_BLEND_CACHE_SIZE];
 } mesh_t;
 
 typedef struct tag_s
@@ -130,7 +139,14 @@ extern model_t *modelHead;
 void HWR_ReloadModels(void);
 
 tag_t *GetTagByName(model_t *model, char *name, int frame);
+#define MODEL_MAX_FILE_SIZE (64u * 1024u * 1024u)
+#define MODEL_MAX_TRIANGLE_FRAMES (8u * 1024u * 1024u)
+static inline boolean ModelBufferRange(size_t size, INT32 offset, size_t count, size_t stride)
+{
+	return offset >= 0 && (size_t)offset <= size && count <= (size - (size_t)offset) / stride;
+}
 model_t *LoadModel(const char *filename, int ztag);
+model_t *LoadModelFromBuffer(const char *filename, const void *data, size_t size, int ztag);
 void UnloadModel(model_t *model);
 void Optimize(model_t *model);
 void LoadModelInterpolationSettings(model_t *model);

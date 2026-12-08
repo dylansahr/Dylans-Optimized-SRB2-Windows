@@ -132,6 +132,19 @@ boolean Picture_IsLumpPNG(const UINT8 *d, size_t s);
 #define PNG_DIMENSIONS_HEADER_SIZE 24
 
 #ifndef NO_PNG_LUMPS
+typedef struct decoded_png_s
+{
+	UINT8 **rows;
+	INT32 width, height;
+	INT16 topoffset, leftoffset;
+	boolean paletted;
+	UINT8 alpha[256];
+} decoded_png_t;
+
+// Decodes independent PNG data without accessing the game palette or zone allocator.
+boolean Picture_DecodeTrueColorPNG(const UINT8 *png, size_t size, decoded_png_t *image);
+void *Picture_ConvertDecodedPNG(decoded_png_t *image, pictureformat_t format,
+	size_t *outsize, pictureflags_t flags, RGBA_t **rgbaout);
 boolean Picture_PNGDimensionsFromHeader(const UINT8 *png, size_t size, INT32 *width, INT32 *height);
 void *Picture_PNGConvert(
 	const UINT8 *png, pictureformat_t outformat,

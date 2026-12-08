@@ -181,7 +181,7 @@ static boolean I_RestoreRepairAsset(FILE *archive, const char *dir,
 	const int closed = fclose(file);
 	if (extracted && closed == 0 && MoveFileExA(temporary, path, MOVEFILE_WRITE_THROUGH))
 	{
-		I_OutputMsg("Restored %s next to srb2win.exe.\n", asset->name);
+		I_OutputMsg("Restored %s next to the SRB2 executable.\n", asset->name);
 		return true;
 	}
 	DeleteFileA(temporary);

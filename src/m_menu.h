@@ -136,6 +136,9 @@ typedef enum
 
 	MN_SPECIAL,
 	MN_OP_CACHE,
+	MN_OP_VULKAN,
+	MN_OP_SOFTWARE,
+	MN_OP_MODELS,
 	NUMMENUTYPES,
 } menutype_t; // up to 63; MN_SPECIAL = 53
 #define MTREE2(a,b) (a | (b<<MENUBITS))
@@ -355,10 +358,14 @@ void M_SetupNextMenu(menu_t *menudef);
 void M_ClearMenus(boolean callexitmenufunc);
 
 // Maybe this goes here????? Who knows.
+boolean M_ControlBindingActive(void);
 boolean M_MouseNeeded(void);
 boolean M_MenuMouseActive(void);
 boolean M_MenuMouseVisible(void);
+boolean M_CharacterDragActive(void);
+void M_CancelMenuMouseDrag(void);
 void M_DrawConnectionBack(void);
+void M_ServerRetryMessage(const char *message, const char *address);
 boolean M_ConnectionMouseAbort(const event_t *ev);
 
 #ifdef HAVE_THREADS

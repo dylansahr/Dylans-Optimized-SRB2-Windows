@@ -1,126 +1,113 @@
+[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [string]$RuntimeDirectory,
-    [string]$ToolchainBin,
-    [switch]$Rebuild
+    [string] $RuntimeDirectory,
+    [string] $ToolchainBin,
+    [switch] $Rebuild
 )
-
 $ErrorActionPreference = 'Stop'
-$originalPath = $env:Path
-$buildDirectory = $PSScriptRoot
-$buildDrive = $null
-$runtime = (Resolve-Path -LiteralPath $RuntimeDirectory).Path
 
-function Write-RuntimeBuildInputs([string]$OutputDirectory) {
-    $libraries = [ordered]@{
-        'SDL2.dll'                  = 'libSDL2.dll.a'
-        'SDL2_mixer_ext.dll'         = 'libSDL2_mixer_ext.dll.a'
-        'libcurl-x64.dll'            = 'libcurl.dll.a'
-        'libgme.dll'                 = 'libgme.dll.a'
-        'libopenmpt.dll'              = 'libopenmpt.dll.a'
-        'libfluidsynth-2.dll'         = $null
-        'libgcc_s_sjlj-1.dll'        = $null
-        'libstdc++-6.dll'             = $null
-        'discord_partner_sdk.dll'   = $null
-    }
-
-    $gendef = (Get-Command -Name gendef.exe -CommandType Application).Source
-    $dlltool = (Get-Command -Name dlltool.exe -CommandType Application).Source
-    $windres = (Get-Command -Name windres.exe -CommandType Application).Source
-    foreach ($name in $libraries.Keys) {
-        if (!(Test-Path -LiteralPath (Join-Path $runtime $name) -PathType Leaf)) {
-            throw "Missing Windows release library $name in $runtime."
-        }
-    }
-
-    $scratch = Join-Path ([IO.Path]::GetTempPath()) ('srb2-runtime-' + [Guid]::NewGuid().ToString('N'))
-    New-Item -Path $scratch -ItemType Directory | Out-Null
-    try {
-        Push-Location -LiteralPath $scratch
-        try {
-            $resourceId = 100
-            $resources = @()
-            $filenames = @()
-            foreach ($name in $libraries.Keys) {
-                Copy-Item -LiteralPath (Join-Path $runtime $name) -Destination $scratch
-                $resources += ('{0} RCDATA "{1}"' -f $resourceId, $name)
-                $filenames += ('{{ {0}, "{1}" }},' -f $resourceId, $name)
-                ++$resourceId
-
-                $importLibrary = $libraries[$name]
-                if (!$importLibrary) { continue }
-                $definition = [IO.Path]::ChangeExtension($name, 'def')
-                & $gendef --no-include-current-dir -f $name
-                if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $definition -PathType Leaf)) {
-                    throw "Could not read the exports in $name."
-                }
-                & $dlltool --machine i386:x86-64 --input-def $definition --output-delaylib $importLibrary
-                if ($LASTEXITCODE -ne 0) { throw "Could not build the delay imports for $name." }
-            }
-
-            [IO.File]::WriteAllLines((Join-Path $scratch 'runtime.rc'), $resources, [Text.Encoding]::ASCII)
-            [IO.File]::WriteAllLines((Join-Path $scratch 'windows-runtime-files.inc'), $filenames, [Text.Encoding]::ASCII)
-            & $windres --input runtime.rc --output windows-runtime.res --output-format coff
-            if ($LASTEXITCODE -ne 0) { throw 'Could not embed the runtime libraries.' }
-
-            New-Item -Path $OutputDirectory -ItemType Directory -Force | Out-Null
-            foreach ($name in @($libraries.Values | Where-Object { $_ }) + @('windows-runtime-files.inc', 'windows-runtime.res')) {
-                Copy-Item -LiteralPath (Join-Path $scratch $name) -Destination $OutputDirectory -Force
-            }
-        } finally {
-            Pop-Location
-        }
-    } finally {
-        Get-ChildItem -LiteralPath $scratch -File -Force | Remove-Item -Force
-        [IO.Directory]::Delete($scratch)
+$runtime = (Resolve-Path -LiteralPath $RuntimeDirectory).ProviderPath.Replace('\', '/')
+if (!$ToolchainBin) {
+    $vendored = Join-Path $PSScriptRoot 'Dependencies/w64devkit/bin'
+    if (Test-Path -LiteralPath "$vendored/make.exe") {
+        $ToolchainBin = $vendored
+    } else {
+        $make = Get-Command make.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (!$make) { throw 'Set -ToolchainBin to the bin folder of w64devkit 2.11.0.' }
+        $ToolchainBin = Split-Path -Parent $make.Source
     }
 }
+$tools = (Resolve-Path -LiteralPath $ToolchainBin).ProviderPath
 
+$drive = @('W:', 'V:', 'U:', 'T:') | Where-Object {
+    -not (Test-Path -LiteralPath "$_\")
+} | Select-Object -First 1
+if (!$drive) { throw 'Free one of the W:, V:, U:, or T: drive letters and rebuild.' }
+
+& subst.exe $drive $PSScriptRoot
+if ($LASTEXITCODE -ne 0) { throw "Unable to map the build directory to $drive." }
+
+$previousPath = $env:Path
+$previousTemp = $env:TEMP
+$previousTmp = $env:TMP
+$previousLocation = (Get-Location).Path
 try {
-    if ($ToolchainBin) {
-        $env:Path = (Resolve-Path -LiteralPath $ToolchainBin).Path + ';' + $env:Path
-    }
+    $source = "$drive/"
+    $dependencies = "$drive/Dependencies"
+    $sdl = "$dependencies/SDL3"
+    $mixer = "$dependencies/SDL3_mixer"
+    $generated = "$source/make/windows-runtime-repair"
+    $log = "$drive/Windows build.log"
+    $env:Path = "$tools;$previousPath"
+    $env:TEMP = "$drive/Build temporary files"
+    $env:TMP = $env:TEMP
+    New-Item -ItemType Directory -Path $generated, $env:TEMP -Force | Out-Null
 
-    $make = Get-Command -Name 'make.exe', 'mingw32-make.exe' -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    $gcc = Get-Command -Name 'gcc.exe' -CommandType Application -ErrorAction SilentlyContinue
-    if (!$make -or !$gcc) {
-        throw 'Install a 64-bit MinGW-w64 toolchain and add its bin directory to PATH, or pass -ToolchainBin.'
-    }
-
-    if ($buildDirectory -match '\s') {
-        foreach ($letter in 'W', 'V', 'U', 'T', 'S', 'Q') {
-            $drive = $letter + ':'
-            if (!(Test-Path -LiteralPath ($drive + '\'))) {
-                & subst.exe $drive $buildDirectory
-                if ($LASTEXITCODE -ne 0) { throw "Unable to map source directory to $drive." }
-                $buildDrive = $drive
-                $buildDirectory = $buildDrive + '\'
-                break
-            }
-        }
-        if (!$buildDrive) { throw 'A free drive letter is needed for this source path.' }
-    }
-
-    $runtimeInputs = 'make/windows-runtime-repair'
-    Write-RuntimeBuildInputs (Join-Path $buildDirectory $runtimeInputs)
-
-    $makeName = [IO.Path]::GetFileNameWithoutExtension($make.Source)
-    $makeArguments = @(
-        'all', "MAKE=$makeName", 'MINGW64=1', 'SDL=1', 'WINDOWSHELL=1', 'CC=gcc',
-        'EXENAME=srb2win.exe', "WIN_RUNTIME_DIR=../$runtimeInputs",
-        ('SHELL=' + $env:ComSpec.Replace('\', '/')), '-j6'
+    $names = @(
+        'SDL3.dll', 'SDL3_mixer.dll', 'libcurl-x64.dll', 'libgme.dll',
+        'libopenmpt.dll', 'libgcc_s_sjlj-1.dll', 'libstdc++-6.dll',
+        'discord_partner_sdk.dll', 'libfluidsynth-3.dll', 'sndfile.dll'
     )
-    if ($Rebuild) { $makeArguments += '-B' }
-
-    Push-Location -LiteralPath $buildDirectory
-    try {
-        & $make.Source @makeArguments
-        if ($LASTEXITCODE -ne 0) { throw "Windows compilation failed with exit code $LASTEXITCODE." }
-    } finally {
-        Pop-Location
+    $dlls = $names | ForEach-Object { Join-Path $runtime $_ }
+    foreach ($dll in $dlls) {
+        if (!(Test-Path -LiteralPath $dll -PathType Leaf)) {
+            throw "Missing Windows runtime library $dll."
+        }
     }
+
+    Get-ChildItem -LiteralPath "$dependencies/Delay import libraries" -Filter '*.a' -File |
+        Copy-Item -Destination $generated -Force
+
+    $stamp = Join-Path $generated 'windows-runtime-recovery.sha256'
+    $archiveInputs = Get-ChildItem -LiteralPath "$dependencies/Delay import libraries" -Filter '*.a' -File |
+        Sort-Object Name | ForEach-Object FullName
+    $hashes = ((Get-FileHash -LiteralPath ($dlls + $archiveInputs)).Hash -join [char]10)
+    $outputs = @('libSDL3.dll.a', 'libSDL3_mixer.dll.a',
+        'windows-runtime-files.inc', 'windows-runtime.res')
+    $missing = $outputs | Where-Object { !(Test-Path -LiteralPath (Join-Path $generated $_)) }
+    if ($missing -or !(Test-Path -LiteralPath $stamp) -or
+        (Get-Content -LiteralPath $stamp -Raw).Trim() -ne $hashes) {
+        Set-Location -LiteralPath $generated
+        foreach ($name in $names[0..1]) {
+            & "$tools/gendef.exe" "$runtime/$name"
+            if ($LASTEXITCODE) { throw "Could not read the exports from $name." }
+            $definition = [IO.Path]::GetFileNameWithoutExtension($name) + '.def'
+            & "$tools/dlltool.exe" -d $definition -D $name -y "lib$name.a" -m i386:x86-64
+            if ($LASTEXITCODE) { throw "Could not create the import library for $name." }
+        }
+
+        $resources = for ($i = 0; $i -lt $names.Count; $i++) {
+            '{0} RCDATA "{1}/{2}"' -f (100 + $i), $runtime, $names[$i]
+        }
+        $manifest = for ($i = 0; $i -lt $names.Count; $i++) {
+            '{{ {0}, "{1}" }},' -f (100 + $i), $names[$i]
+        }
+        Set-Content -LiteralPath 'windows-runtime-files.inc' -Value $manifest -Encoding ASCII
+        Set-Content -LiteralPath 'SDL3 Windows runtime.rc' -Value $resources -Encoding ASCII
+        & "$tools/windres.exe" --preprocessor=gcc --preprocessor-arg=-E --preprocessor-arg=-xc-header --preprocessor-arg=-DRC_INVOKED -i 'SDL3 Windows runtime.rc' -O coff -o 'windows-runtime.res'
+        if ($LASTEXITCODE) { throw 'Could not embed the Windows runtime libraries.' }
+        Set-Content -LiteralPath $stamp -Value $hashes -Encoding ASCII -NoNewline
+    }
+
+    Set-Location -LiteralPath "$source/src"
+    $buildArgs = @(
+        'all', 'MAKE=make', 'MINGW64=1', 'SDL=1', 'WINDOWSHELL=1', 'CC=gcc',
+        'EXENAME=srb2win.exe', 'SDL3_MIDI=1', 'WIN_RUNTIME_DIR=../make/windows-runtime-repair',
+        "SDL3_PREFIX=$sdl", "SDL3_MIXER_PREFIX=$mixer", 'SHELL=C:/Windows/system32/cmd.exe', '-j8'
+    )
+    if ($Rebuild) { $buildArgs += '-B' }
+    & "$tools/make.exe" @buildArgs *> $log
+    if ($LASTEXITCODE) {
+        Get-Content -LiteralPath $log -Tail 30
+        throw "The build failed. See $(Join-Path $PSScriptRoot 'Windows build.log')."
+    }
+    Get-Content -LiteralPath $log -Tail 5
+    "Windows build complete. The executable and debug symbols are in $(Join-Path $PSScriptRoot 'bin')."
 } finally {
-    $env:Path = $originalPath
-    if ($buildDrive) { & subst.exe $buildDrive /d }
+    Set-Location -LiteralPath $previousLocation
+    $env:Path = $previousPath
+    $env:TEMP = $previousTemp
+    $env:TMP = $previousTmp
+    & subst.exe $drive /D
 }

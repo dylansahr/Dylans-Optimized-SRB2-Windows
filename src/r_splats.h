@@ -20,14 +20,6 @@
 // DEFINITIONS
 // ==========================================================================
 
-struct rastery_s
-{
-	fixed_t minx, maxx; // for each raster line starting at line 0
-	fixed_t tx1, ty1;   // start points in texture at this line
-	fixed_t tx2, ty2;   // end points in texture at this line
-};
-extern struct rastery_s *prastertab; // for ASM code
-
 typedef struct floorsplat_s
 {
 	UINT16 *pic;

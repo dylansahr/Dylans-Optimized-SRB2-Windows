@@ -53,15 +53,20 @@ UINT8 *screens[5];
 static RGBA_t *software_colors;
 static RGBA_t *software_color_frame;
 static size_t software_color_capacity;
-static boolean software_color_enabled;
+static RGBA_t *software_edge_rows;
+static size_t software_edge_width;
+static boolean software_color_enabled, software_overlay_colors_enabled, software_title_colors_enabled;
 static INT32 software_palettenum;
 
 void V_BeginSoftwareFrame(boolean allow_truecolor)
 {
 	software_color_frame = NULL;
 #if defined(HWRENDER) && defined(HAVE_SDL)
-	software_color_enabled = allow_truecolor && rendermode == render_soft
-		&& cv_gltruecolorpngs.value && vid.bpp == 1 && vid.rowbytes == (size_t)vid.width;
+	const boolean software_frame = allow_truecolor && rendermode == render_soft
+		&& vid.bpp == 1 && vid.rowbytes == (size_t)vid.width;
+	software_color_enabled = software_frame && cv_gltruecolorpngs.value;
+	software_overlay_colors_enabled = software_frame && cv_swlook.value;
+	software_title_colors_enabled = software_overlay_colors_enabled && R_IsStockTitleMap();
 #else
 	(void)allow_truecolor;
 #endif
@@ -75,12 +80,15 @@ boolean V_HasSoftwareColors(void)
 void V_FreeSoftwareColors(void)
 {
 	free(software_colors);
+	free(software_edge_rows);
+	software_edge_rows = NULL;
+	software_edge_width = 0;
 	software_colors = software_color_frame = NULL;
 	software_color_capacity = 0;
-	software_color_enabled = false;
+	software_color_enabled = software_overlay_colors_enabled = software_title_colors_enabled = false;
 }
 
-static const RGBA_t *V_SoftwarePalette(void)
+const RGBA_t *V_SoftwarePalette(void)
 {
 	return pLocalPalette + (size_t)software_palettenum * 256;
 }
@@ -147,28 +155,215 @@ void V_ReadSoftwareRGB(UINT8 *rgb, boolean colorprofile)
 	}
 }
 
+void V_ReadScaledSoftwareRGB(UINT8 *rgb, boolean colorprofile,
+	INT32 width, INT32 height, const INT32 *xmap, const INT32 *ymap)
+{
+	const RGBA_t *palette = colorprofile ? V_SoftwarePalette()
+		: pMasterPalette + (size_t)software_palettenum * 256;
+	for (INT32 y = 0; y < height; y++)
+	{
+		const size_t row = (size_t)ymap[y] * vid.width;
+		for (INT32 x = 0; x < width; x++)
+		{
+			const size_t i = row + xmap[x];
+			const RGBA_t color = software_color_frame[i].s.alpha
+				? software_color_frame[i] : palette[screens[0][i]];
+			*rgb++ = color.s.red;
+			*rgb++ = color.s.green;
+			*rgb++ = color.s.blue;
+		}
+	}
+}
+
+static RGBA_t *V_CreateSoftwareColorFrame(size_t overwrite_prefix)
+{
+	const size_t count = (size_t)vid.width * vid.height;
+	if (count > software_color_capacity)
+	{
+		RGBA_t *colors = realloc(software_colors, count * sizeof *colors);
+		if (!colors)
+		{
+			software_color_enabled = software_overlay_colors_enabled = software_title_colors_enabled = false;
+			return NULL;
+		}
+		software_colors = colors;
+		software_color_capacity = count;
+	}
+	// Overlays write every pixel in the prefix before the buffer is read.
+	if (overwrite_prefix < count)
+		memset(software_colors + overwrite_prefix, 0, (count - overwrite_prefix) * sizeof *software_colors);
+	software_color_frame = software_colors;
+	return software_color_frame;
+}
+
+static void V_CopySoftwareColorRow(RGBA_t *target, size_t offset, size_t count,
+	const RGBA_t *source, const RGBA_t *palette)
+{
+	for (size_t x = 0; x < count; x++)
+	{
+		const size_t i = offset + x;
+		RGBA_t color = source && source[i].s.alpha ? source[i] : palette[screens[0][i]];
+		color.s.alpha = 255;
+		target[x] = color;
+	}
+}
+
+void V_CopySoftwareFrameColors(RGBA_t *target)
+{
+	V_CopySoftwareColorRow(target, 0, (size_t)vid.width * vid.height,
+		software_color_frame, V_SoftwarePalette());
+}
+
+void V_ApplySoftwareAntialiasing(void)
+{
+	if (!cv_swantialiasing.value || vid.bpp != 1 || vid.rowbytes != (size_t)vid.width
+		|| vid.width < 3 || vid.height < 3 || !pLocalPalette)
+		return;
+
+	const size_t width = vid.width;
+	if (width > software_edge_width)
+	{
+		RGBA_t *rows = realloc(software_edge_rows, 3 * width * sizeof *rows);
+		if (!rows)
+			return;
+		software_edge_rows = rows;
+		software_edge_width = width;
+	}
+
+	const RGBA_t *palette = V_SoftwarePalette();
+	const RGBA_t *source = software_color_frame;
+	RGBA_t *output = software_color_frame ? software_color_frame : V_CreateSoftwareColorFrame(0);
+	if (!output)
+		return;
+
+	RGBA_t *previous = software_edge_rows;
+	RGBA_t *current = previous + width;
+	RGBA_t *next = current + width;
+	V_CopySoftwareColorRow(previous, 0, width, source, palette);
+	V_CopySoftwareColorRow(current, width, width, source, palette);
+	for (INT32 y = 1; y < vid.height - 1; y++)
+	{
+		V_CopySoftwareColorRow(next, (size_t)(y + 1) * width, width, source, palette);
+		if (!splitscreen || (y != vid.height / 2 - 1 && y != vid.height / 2))
+		{
+			RGBA_t *dst = output + (size_t)y * width;
+			// Blend the corner of a color boundary when both sides agree
+			// on the neighboring color. Preserve straight and thin edges.
+			size_t x = 1;
+#if defined(__SSE2__) || defined(_M_X64)
+			const __m128i zero = _mm_setzero_si128();
+			const __m128i round = _mm_set1_epi16(2);
+			for (; x + 4 < width; x += 4)
+			{
+				const __m128i up = _mm_loadu_si128((const __m128i *)(previous + x));
+				const __m128i down = _mm_loadu_si128((const __m128i *)(next + x));
+				const __m128i left = _mm_loadu_si128((const __m128i *)(current + x - 1));
+				const __m128i right = _mm_loadu_si128((const __m128i *)(current + x + 1));
+				const __m128i center = _mm_loadu_si128((const __m128i *)(current + x));
+				const __m128i upper = _mm_andnot_si128(_mm_cmpeq_epi32(up, center),
+					_mm_or_si128(_mm_cmpeq_epi32(up, left), _mm_cmpeq_epi32(up, right)));
+				const __m128i lower = _mm_andnot_si128(_mm_cmpeq_epi32(down, center),
+					_mm_or_si128(_mm_cmpeq_epi32(down, left), _mm_cmpeq_epi32(down, right)));
+				const __m128i mask = _mm_andnot_si128(
+					_mm_or_si128(_mm_cmpeq_epi32(left, right), _mm_cmpeq_epi32(up, down)),
+					_mm_or_si128(upper, lower));
+				if (!_mm_movemask_epi8(mask))
+					continue;
+
+				const __m128i edge = _mm_or_si128(_mm_and_si128(upper, up),
+					_mm_andnot_si128(upper, down));
+				const __m128i lo = _mm_unpacklo_epi8(center, zero);
+				const __m128i hi = _mm_unpackhi_epi8(center, zero);
+				const __m128i blend_lo = _mm_srli_epi16(_mm_add_epi16(
+					_mm_add_epi16(lo, _mm_add_epi16(lo, lo)),
+					_mm_add_epi16(round, _mm_unpacklo_epi8(edge, zero))), 2);
+				const __m128i blend_hi = _mm_srli_epi16(_mm_add_epi16(
+					_mm_add_epi16(hi, _mm_add_epi16(hi, hi)),
+					_mm_add_epi16(round, _mm_unpackhi_epi8(edge, zero))), 2);
+				const __m128i result = _mm_packus_epi16(blend_lo, blend_hi);
+				const __m128i unchanged = _mm_loadu_si128((const __m128i *)(dst + x));
+				_mm_storeu_si128((__m128i *)(dst + x), _mm_or_si128(
+					_mm_and_si128(mask, result), _mm_andnot_si128(mask, unchanged)));
+			}
+#endif
+			for (; x + 1 < width; x++)
+			{
+				const RGBA_t up = previous[x], down = next[x];
+				const UINT32 left = current[x - 1].rgba, right = current[x + 1].rgba;
+				if (left == right || up.rgba == down.rgba)
+					continue;
+				const RGBA_t center = current[x];
+				const RGBA_t edge = (up.rgba == left || up.rgba == right) && up.rgba != center.rgba
+					? up : down;
+				if (edge.rgba == center.rgba || (edge.rgba != left && edge.rgba != right))
+					continue;
+				dst[x] = (RGBA_t){.s = {
+					(3 * center.s.red + edge.s.red + 2) / 4,
+					(3 * center.s.green + edge.s.green + 2) / 4,
+					(3 * center.s.blue + edge.s.blue + 2) / 4, 255}};
+			}
+		}
+		RGBA_t *reuse = previous;
+		previous = current;
+		current = next;
+		next = reuse;
+	}
+}
+
+boolean V_SoftwareWorldTrueColor(void)
+{
+	return software_color_enabled && !software_palettenum;
+}
+
+RGBA_t *V_SoftwareWorldColors(boolean needs_color)
+{
+	if (!software_color_frame && needs_color && V_SoftwareWorldTrueColor())
+		V_CreateSoftwareColorFrame(0);
+	return software_color_frame;
+}
+
+RGBA_t *V_SoftwareColorsAt(const UINT8 *location, boolean needs_color)
+{
+	if (!software_color_frame && (!needs_color || !V_SoftwareWorldTrueColor()))
+		return NULL;
+	const uintptr_t offset = (uintptr_t)location - (uintptr_t)screens[0];
+	if (offset >= (size_t)vid.width * vid.height)
+		return NULL;
+	RGBA_t *colors = V_SoftwareWorldColors(needs_color);
+	return colors ? colors + offset : NULL;
+}
+
+RGBA_t *V_ExchangeSoftwareColors(RGBA_t *pixels)
+{
+	RGBA_t *previous = software_color_frame;
+	software_color_frame = pixels;
+	return previous;
+}
+
 static RGBA_t *V_GetSoftwarePatchColors(INT32 screen, const RGBA_t *source)
 {
-	if (screen != 0 || !software_color_enabled || software_palettenum != 0)
+	if (screen != 0)
 		return NULL;
 	if (!software_color_frame && source)
-	{
-		const size_t count = (size_t)vid.width * vid.height;
-		if (count > software_color_capacity)
-		{
-			RGBA_t *colors = realloc(software_colors, count * sizeof *colors);
-			if (!colors)
-			{
-				software_color_enabled = false;
-				return NULL;
-			}
-			software_colors = colors;
-			software_color_capacity = count;
-		}
-		memset(software_colors, 0, count * sizeof *software_colors);
-		software_color_frame = software_colors;
-	}
+		return V_CreateSoftwareColorFrame(0);
 	return software_color_frame;
+}
+
+RGBA_t *V_GetSoftwareTitleColors(void)
+{
+	if (!software_title_colors_enabled || software_palettenum != 0)
+		return NULL;
+	return software_color_frame ? software_color_frame : V_CreateSoftwareColorFrame(0);
+}
+
+void V_ClearSoftwareTitleColumn(const UINT8 *top, INT32 x, INT32 first, INT32 last)
+{
+	if (!software_title_colors_enabled || !software_color_frame || top != screens[0])
+		return;
+
+	// Masked walls draw after some planes. Their covered pixels belong to the wall.
+	for (INT32 y = first; y <= last; y++)
+		software_color_frame[(size_t)y * vid.width + x].s.alpha = 0;
 }
 
 static const RGBA_t *V_PatchPNGColors(const patch_t *patch)
@@ -181,7 +376,7 @@ static const RGBA_t *V_PatchPNGColors(const patch_t *patch)
 #endif
 }
 
-static void V_ClearSoftwareColorSpan(UINT8 *start, size_t count)
+void V_ClearSoftwareColorSpan(UINT8 *start, size_t count)
 {
 	if (!software_color_frame)
 		return;
@@ -200,8 +395,8 @@ static void V_ClearSoftwareColorSpan(UINT8 *start, size_t count)
 			min(count, framesize - offset) * sizeof *software_color_frame);
 }
 
-static void V_BlendSoftwareColorSpan(UINT8 *start, size_t count,
-	RGBA_t color, UINT8 alpha, INT32 style)
+static void V_BlendSoftwareColorSpan(const UINT8 *start, size_t count,
+	RGBA_t color, UINT8 alpha, INT32 style, const RGBA_t *indexed_blend)
 {
 	size_t i = 0;
 
@@ -229,23 +424,42 @@ static void V_BlendSoftwareColorSpan(UINT8 *start, size_t count,
 		{
 			const __m128i pixels = _mm_loadu_si128((const __m128i *)(dest + i));
 			const __m128i unset = _mm_cmpeq_epi32(_mm_and_si128(pixels, alpha_mask), zero);
-			if (_mm_movemask_epi8(unset) == 0xffff)
+			const INT32 missing = _mm_movemask_epi8(unset);
+			if (missing == 0xffff)
+			{
+				if (indexed_blend)
+				{
+					dest[i] = indexed_blend[start[i]];
+					dest[i + 1] = indexed_blend[start[i + 1]];
+					dest[i + 2] = indexed_blend[start[i + 2]];
+					dest[i + 3] = indexed_blend[start[i + 3]];
+				}
 				continue;
+			}
+			{
+				__m128i low = _mm_add_epi16(foreground,
+					_mm_mullo_epi16(_mm_unpacklo_epi8(pixels, zero), background_weight));
+				__m128i high = _mm_add_epi16(foreground,
+					_mm_mullo_epi16(_mm_unpackhi_epi8(pixels, zero), background_weight));
 
-			__m128i low = _mm_add_epi16(foreground,
-				_mm_mullo_epi16(_mm_unpacklo_epi8(pixels, zero), background_weight));
-			__m128i high = _mm_add_epi16(foreground,
-				_mm_mullo_epi16(_mm_unpackhi_epi8(pixels, zero), background_weight));
+				low = _mm_add_epi16(low, one);
+				high = _mm_add_epi16(high, one);
+				low = _mm_srli_epi16(_mm_add_epi16(low, _mm_srli_epi16(low, 8)), 8);
+				high = _mm_srli_epi16(_mm_add_epi16(high, _mm_srli_epi16(high, 8)), 8);
 
+				const __m128i blended = _mm_or_si128(_mm_packus_epi16(low, high), alpha_mask);
+				_mm_storeu_si128((__m128i *)(dest + i),
+					_mm_or_si128(_mm_and_si128(unset, pixels), _mm_andnot_si128(unset, blended)));
+			}
 
-			low = _mm_add_epi16(low, one);
-			high = _mm_add_epi16(high, one);
-			low = _mm_srli_epi16(_mm_add_epi16(low, _mm_srli_epi16(low, 8)), 8);
-			high = _mm_srli_epi16(_mm_add_epi16(high, _mm_srli_epi16(high, 8)), 8);
-
-			const __m128i blended = _mm_or_si128(_mm_packus_epi16(low, high), alpha_mask);
-			_mm_storeu_si128((__m128i *)(dest + i),
-				_mm_or_si128(_mm_and_si128(unset, pixels), _mm_andnot_si128(unset, blended)));
+			if (indexed_blend && missing)
+			{
+				for (size_t j = 0; j < 4; j++)
+				{
+					if (missing & (1 << (4 * j)))
+						dest[i + j] = indexed_blend[start[i + j]];
+				}
+			}
 		}
 	}
 #endif
@@ -253,6 +467,8 @@ static void V_BlendSoftwareColorSpan(UINT8 *start, size_t count,
 	{
 		if (dest[i].s.alpha)
 			dest[i].rgba = ASTBlendPixel(dest[i], color, style, alpha);
+		else if (indexed_blend)
+			dest[i] = indexed_blend[start[i]];
 	}
 }
 
@@ -270,7 +486,7 @@ static void V_FadeSoftwareColorSpan(UINT8 *start, size_t count, UINT16 color, UI
 	const boolean dim = (color & 0xFF00) != 0;
 	const RGBA_t tint = dim ? (RGBA_t){ .s = {1, 1, 1, 255} } : V_SoftwarePalette()[color];
 	const UINT8 opacity = dim ? (UINT8)min(255, strength * 8) : (UINT8)(min(strength, 10) * 255 / 10);
-	V_BlendSoftwareColorSpan(start, count, tint, opacity, AST_TRANSLUCENT);
+	V_BlendSoftwareColorSpan(start, count, tint, opacity, AST_TRANSLUCENT, NULL);
 }
 
 static inline void V_WriteSoftwarePatchColor(RGBA_t *dest, const RGBA_t *png,
@@ -644,6 +860,14 @@ void V_CubeApply(UINT8 *red, UINT8 *green, UINT8 *blue)
 	*blue = (UINT8)(working[0][2]);
 }
 
+void V_CubeApplyPixels(RGBA_t *pixels, size_t count)
+{
+	if (!Cubeapply)
+		return;
+	for (size_t i = 0; i < count; ++i)
+		V_CubeApply(&pixels[i].s.red, &pixels[i].s.green, &pixels[i].s.blue);
+}
+
 const char *R_GetPalname(UINT16 num)
 {
 	static char palname[8+1];
@@ -682,7 +906,7 @@ void V_SetPalette(INT32 palettenum)
 		software_color_frame = NULL;
 
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 		HWR_SetPalette(&pLocalPalette[palettenum*256]);
 #if defined (__unix__) || defined (UNIXCOMMON) || defined (HAVE_SDL)
 	else
@@ -697,7 +921,7 @@ void V_SetPaletteLump(const char *pal)
 	LoadPalette(pal);
 	software_palettenum = 0;
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 		HWR_SetPalette(pLocalPalette);
 #if defined (__unix__) || defined (UNIXCOMMON) || defined (HAVE_SDL)
 	else
@@ -711,7 +935,7 @@ static void V_ReloadColorProfile(void)
 {
 	LoadMapPalette();
 #ifdef HWRENDER
-	if (rendermode == render_opengl && !HWR_ShouldUsePaletteRendering())
+	if (VID_IsHardwareRenderer(rendermode) && !HWR_ShouldUsePaletteRendering())
 		HWR_ClearTextCache();
 #endif
 	V_SetPalette(0);
@@ -720,7 +944,7 @@ static void V_ReloadColorProfile(void)
 static void CV_palette_OnChange(void)
 {
 #ifdef HWRENDER
-	if (rendermode == render_opengl && pLocalPalette && !HWR_ShouldUsePaletteRendering())
+	if (VID_IsHardwareRenderer(rendermode) && pLocalPalette && !HWR_ShouldUsePaletteRendering())
 	{
 
 
@@ -973,12 +1197,12 @@ void V_DrawStretchyFixedPatch(fixed_t x, fixed_t y, fixed_t pscale, fixed_t vsca
 
 	UINT8 perplayershuffle = 0;
 
-	if (rendermode == render_none)
+	if (rendermode == render_none || !W_PatchReady(patch))
 		return;
 
 #ifdef HWRENDER
 	//if (rendermode != render_soft && !con_startup)		// Why?
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		HWR_DrawStretchyFixedPatch(patch, x, y, pscale, vscale, scrn, colormap);
 		return;
@@ -1176,7 +1400,7 @@ void V_DrawStretchyFixedPatch(fixed_t x, fixed_t y, fixed_t pscale, fixed_t vsca
 			y += marginY / 4;
 	}
 
-	const RGBA_t *png = V_PatchPNGColors(patch);
+	const RGBA_t *png = software_color_enabled && !software_palettenum ? V_PatchPNGColors(patch) : NULL;
 	RGBA_t *colors = V_GetSoftwarePatchColors(scrn & V_PARAMMASK, png);
 	if (!(scrn & (V_PARAMMASK | V_FLIP)) && !alphalevel && !blendmode
 		&& !colormap && vid.bpp == 1 && vid.rowbytes == (size_t)vid.width
@@ -1252,12 +1476,12 @@ void V_DrawCroppedPatch(fixed_t x, fixed_t y, fixed_t pscale, fixed_t vscale, IN
 
 	UINT8 perplayershuffle = 0;
 
-	if (rendermode == render_none)
+	if (rendermode == render_none || !W_PatchReady(patch))
 		return;
 
 #ifdef HWRENDER
 	//if (rendermode != render_soft && !con_startup)		// Not this again
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		HWR_DrawCroppedPatch(patch,x,y,pscale,vscale,scrn,colormap,sx,sy,w,h);
 		return;
@@ -1475,7 +1699,7 @@ void V_DrawCroppedPatch(fixed_t x, fixed_t y, fixed_t pscale, fixed_t vscale, IN
 		}
 	}
 
-	const RGBA_t *png = V_PatchPNGColors(patch);
+	const RGBA_t *png = software_color_enabled && !software_palettenum ? V_PatchPNGColors(patch) : NULL;
 	RGBA_t *colors = V_GetSoftwarePatchColors(scrn & V_PARAMMASK, png);
 	const RGBA_t *palette = colors ? V_SoftwarePalette() : NULL;
 	const UINT8 opacity = (UINT8)((10 - alphalevel) * 255 / 10);
@@ -1625,7 +1849,7 @@ void V_DrawFill(INT32 x, INT32 y, INT32 w, INT32 h, INT32 c)
 
 #ifdef HWRENDER
 	//if (rendermode != render_soft && !con_startup)		// Not this again
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		HWR_DrawFill(x, y, w, h, c);
 		return;
@@ -1777,7 +2001,7 @@ void V_DrawFill(INT32 x, INT32 y, INT32 w, INT32 h, INT32 c)
 		{
 			if (software_color_frame)
 				V_BlendSoftwareColorSpan(dest, w, V_SoftwarePalette()[c],
-					(UINT8)((10 - alphalevel) * 255 / 10), blendmode + 1);
+					(UINT8)((10 - alphalevel) * 255 / 10), blendmode + 1, NULL);
 			for (x = 0; x < w; x++)
 				dest[x] = v_translevel[dest[x]];
 		}
@@ -1843,7 +2067,7 @@ void V_DrawFillConsoleMap(INT32 x, INT32 y, INT32 w, INT32 h, INT32 c)
 		return;
 
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		UINT32 hwcolor = V_GetHWConsBackColor();
 		HWR_DrawConsoleFill(x, y, w, h, c, hwcolor);	// we still use the regular color stuff but only for flags. actual draw color is "hwcolor" for this.
@@ -2040,7 +2264,7 @@ void V_DrawFadeFill(INT32 x, INT32 y, INT32 w, INT32 h, INT32 c, UINT16 color, U
 		return;
 
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		// ughhhhh please can someone else do this? thanks ~toast 25/7/19 in 38 degrees centigrade w/o AC
 		HWR_DrawFadeFill(x, y, w, h, c, color, strength); // toast two days later - left above comment in 'cause it's funny
@@ -2201,7 +2425,7 @@ void V_DrawFlatFill(INT32 x, INT32 y, INT32 w, INT32 h, lumpnum_t flatnum)
 	size_t lflatsize, flatshift;
 
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		HWR_DrawFlatFill(x, y, w, h, flatnum);
 		return;
@@ -2275,10 +2499,38 @@ void V_DrawPatchFill(patch_t *pat)
 // I have kept the safety checks out of this function;
 // the v.fadeScreen Lua interface handles those.
 //
+// Match the hardware overlay without reducing the result to palette indices.
+static void V_BlendSoftwareOverlay(size_t count, RGBA_t tint, UINT8 opacity)
+{
+	if (!count || !opacity)
+		return;
+
+	const boolean has_colors = software_color_frame != NULL;
+	if (!has_colors && !V_CreateSoftwareColorFrame(count))
+		return;
+
+	RGBA_t blended_palette[256];
+	const RGBA_t *palette = V_SoftwarePalette();
+	for (size_t i = 0; i < 256; i++)
+	{
+		RGBA_t color = palette[i];
+		color.s.alpha = 255;
+		blended_palette[i].rgba = ASTBlendPixel(color, tint, AST_TRANSLUCENT, opacity);
+	}
+
+	if (has_colors)
+		V_BlendSoftwareColorSpan(screens[0], count, tint, opacity, AST_TRANSLUCENT, blended_palette);
+	else
+	{
+		for (size_t i = 0; i < count; i++)
+			software_color_frame[i] = blended_palette[screens[0][i]];
+	}
+}
+
 void V_DrawFadeScreen(UINT16 color, UINT8 strength)
 {
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		HWR_FadeScreenMenuBack(color, strength);
 		return;
@@ -2296,7 +2548,14 @@ void V_DrawFadeScreen(UINT16 color, UINT8 strength)
 
 		// heavily simplified -- we don't need to know x or y
 		// position when we're doing a full screen fade
-		V_FadeSoftwareColorSpan(buf, (size_t)(deststop - buf), color, strength);
+		if (color == 0xFF00 && software_overlay_colors_enabled)
+		{
+			const RGBA_t tint = { .s = {1, 1, 1, 255} };
+			V_BlendSoftwareOverlay((size_t)(deststop - buf), tint, (UINT8)min(255, strength * 8));
+		}
+		else
+			V_FadeSoftwareColorSpan(buf, (size_t)(deststop - buf), color, strength);
+
 		for (; buf < deststop; ++buf)
 			*buf = fadetable[*buf];
 	}
@@ -2308,7 +2567,7 @@ void V_DrawFadeConsBack(INT32 plines)
 	UINT8 *deststop, *buf;
 
 #ifdef HWRENDER // not win32 only 19990829 by Kin
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		UINT32 hwcolor = V_GetHWConsBackColor();
 		HWR_DrawConsoleBack(hwcolor, plines);
@@ -2320,12 +2579,15 @@ void V_DrawFadeConsBack(INT32 plines)
 	// just the stop position
 	deststop = screens[0] + vid.rowbytes * min(plines, vid.height);
 #ifdef HWRENDER
-	if (software_color_frame && plines > 0)
+	if ((software_overlay_colors_enabled || software_color_frame) && plines > 0)
 	{
 		RGBA_t tint = { .rgba = UINT2RGBA(V_GetHWConsBackColor()) };
 		tint.s.alpha = 255;
-		V_BlendSoftwareColorSpan(screens[0], (size_t)(deststop - screens[0]),
-			tint, 128, AST_TRANSLUCENT);
+		const size_t count = (size_t)(deststop - screens[0]);
+		if (software_overlay_colors_enabled)
+			V_BlendSoftwareOverlay(count, tint, 128);
+		else
+			V_BlendSoftwareColorSpan(screens[0], count, tint, 128, AST_TRANSLUCENT, NULL);
 	}
 #endif
 	for (buf = screens[0]; buf < deststop; ++buf)
@@ -2353,7 +2615,7 @@ void V_DrawPromptBack(INT32 boxheight, INT32 color)
 		color = cons_backcolor.value;
 
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (VID_IsHardwareRenderer(rendermode))
 	{
 		UINT32 hwcolor;
 		switch (color)
@@ -3033,7 +3295,7 @@ void V_DoPostProcessor(INT32 view, postimg_t type, INT32 param)
 	else
 		yoffset = 0;
 
-	if (type == postimg_water)
+	if (type == postimg_water && cv_swwatereffects.value)
 	{
 		UINT8 *tmpscr = screens[4];
 		UINT8 *srcscr = screens[0];

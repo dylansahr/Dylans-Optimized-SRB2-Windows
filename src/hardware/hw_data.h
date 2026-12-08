@@ -60,7 +60,8 @@ struct GLMipmap_s
 	UINT32                flags;
 	UINT16                height;
 	UINT16                width;
-	UINT32                downloaded; // The GPU has this texture.
+	UINT32                downloaded;
+	UINT32                vulkan_downloaded;
 	boolean               truecolor_png;
 
 	struct GLMipmap_s    *nextcolormap;

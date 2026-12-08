@@ -21,19 +21,36 @@
 #pragma pack()
 #endif
 
-typedef struct
+#define MODEL_PATH_SIZE 240
+
+typedef struct md2_s
 {
-	char        filename[32];
+	char        filename[MODEL_PATH_SIZE];
+	UINT16      wad;
 	float       scale;
 	float       offset;
 	model_t     *model;
 	void        *grpatch;
+	struct shared_model_texture_s *shared_texture;
 	boolean     notexturefile; // true if texture file was not found
 	void        *blendgrpatch;
 	boolean     noblendfile; // true if blend texture file was not found
 	boolean     found;
 	boolean     error;
+	boolean     hardware_prepared;
+	struct software_model_image_s *software_image;
+	struct
+	{
+		float min[3], max[3];
+		boolean ready, valid;
+	} software_bounds;
 } md2_t;
+
+typedef struct
+{
+	INT32 frame, next;
+	float duration, tics;
+} modelanimation_t;
 
 extern md2_t md2_models[NUMSPRITES];
 extern md2_t *md2_playermodels;
@@ -41,7 +58,20 @@ extern size_t md2_numplayermodels;
 
 void HWR_InitModels(void);
 void HWR_LoadModels(void);
-
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+void HWR_QueuePlayerModel(INT32 skinnum);
+boolean R_SoftwareModelAssetsPending(md2_t *definition);
+#endif
+#ifdef HAVE_SDL
+size_t HWR_ImportModelPack(const char *path, size_t *missing, const char **error);
+#endif
+md2_t *HWR_ModelForMobj(const mobj_t *mobj);
+model_t *R_LoadModelGeometry(md2_t *definition);
+boolean R_AllowModel(mobj_t *mobj);
+void R_GetModelAnimation(md2_t *definition, mobj_t *mobj, modelanimation_t *animation);
+const UINT16 *R_GetSoftwareModelTexture(md2_t *definition, const mobj_t *mobj,
+	skincolornum_t color, INT32 *width, INT32 *height, const RGBA_t **rgba);
+RGBA_t R_SoftwareModelLighting(mobj_t *mobj, boolean use_colormap);
 boolean HWR_DrawModel(gl_vissprite_t *spr);
 
 #define PLAYERMODELPREFIX "PLAYER"

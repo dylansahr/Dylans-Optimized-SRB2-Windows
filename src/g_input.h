@@ -53,7 +53,7 @@ typedef enum
 	KEY_2MOUSEWHEELUP = KEY_MOUSEWHEELDOWN + 1,
 	KEY_2MOUSEWHEELDOWN = KEY_2MOUSEWHEELUP + 1,
 
-	NUMINPUTS = KEY_2MOUSEWHEELDOWN + 1,
+	NUM_HARDWARE_INPUTS = KEY_2MOUSEWHEELDOWN + 1,
 } key_input_e;
 
 typedef enum
@@ -104,6 +104,17 @@ typedef enum
 	NUM_GAMECONTROLS
 } gamecontrols_e;
 
+#ifdef __ANDROID__
+enum { KEY_TOUCH_FIRST = NUM_HARDWARE_INPUTS, NUMINPUTS = KEY_TOUCH_FIRST + NUM_GAMECONTROLS };
+#define G_TouchActionDown(gc) (gamekeydown[KEY_TOUCH_FIRST + (gc)])
+INT32 G_TouchActionForName(const char *name);
+#else
+enum { NUMINPUTS = NUM_HARDWARE_INPUTS };
+#define G_TouchActionDown(gc) (0)
+#endif
+
+static inline boolean G_KeyTriggersControl(INT32 key, gamecontrols_e action);
+
 typedef enum
 {
 	gcs_custom,
@@ -151,7 +162,16 @@ extern INT32 gamecontrol[NUM_GAMECONTROLS][2];
 extern INT32 gamecontrolbis[NUM_GAMECONTROLS][2]; // secondary splitscreen player
 extern INT32 gamecontroldefault[num_gamecontrolschemes][NUM_GAMECONTROLS][2]; // default control storage, use 0 (gcs_custom) for memory retention
 extern INT32 gamecontrolbisdefault[num_gamecontrolschemes][NUM_GAMECONTROLS][2];
-#define PLAYER1INPUTDOWN(gc) (gamekeydown[gamecontrol[gc][0]] || gamekeydown[gamecontrol[gc][1]])
+static inline boolean G_KeyTriggersControl(INT32 key, gamecontrols_e action)
+{
+#ifdef __ANDROID__
+	if (key >= KEY_TOUCH_FIRST)
+		return key == KEY_TOUCH_FIRST + (INT32)action;
+#endif
+	return key == gamecontrol[action][0] || key == gamecontrol[action][1];
+}
+
+#define PLAYER1INPUTDOWN(gc) (gamekeydown[gamecontrol[gc][0]] || gamekeydown[gamecontrol[gc][1]] || G_TouchActionDown(gc))
 #define PLAYER2INPUTDOWN(gc) (gamekeydown[gamecontrolbis[gc][0]] || gamekeydown[gamecontrolbis[gc][1]])
 #define PLAYERINPUTDOWN(p, gc) ((p) == 2 ? PLAYER2INPUTDOWN(gc) : PLAYER1INPUTDOWN(gc))
 

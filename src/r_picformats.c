@@ -51,6 +51,9 @@
 #endif
 
 #include "png.h"
+#ifdef HAVE_ZLIB
+#include <zlib.h>
+#endif
 #ifndef PNG_READ_SUPPORTED
 #undef HAVE_PNG
 #endif
@@ -62,9 +65,15 @@ static colorlookup_t png_colorlookup[2];
 
 
 
+#define PNG_RGB_CELL_SHIFT 4
+#define PNG_RGB_CELL_COUNT (1u << (3 * (8 - PNG_RGB_CELL_SHIFT)))
+
 typedef struct
 {
 	RGBA_t palette[256];
+	// On an exact-cache miss, only compare colors that can win inside this RGB cell.
+	UINT16 candidate_count[PNG_RGB_CELL_COUNT];
+	UINT8 candidates[PNG_RGB_CELL_COUNT][256];
 	UINT32 keys[65536];
 	UINT8 values[65536];
 	boolean initialized;
@@ -78,8 +87,37 @@ static void Picture_InitPNGExactLookup(png_exactlookup_t *lookup, RGBA_t *palett
 	{
 		memcpy(lookup->palette, palette, sizeof lookup->palette);
 		memset(lookup->keys, 0, sizeof lookup->keys);
+		memset(lookup->candidate_count, 0, sizeof lookup->candidate_count);
 		lookup->initialized = true;
 	}
+}
+
+static UINT16 Picture_PNGCellCandidates(png_exactlookup_t *lookup, UINT32 cell,
+	UINT8 r, UINT8 g, UINT8 b)
+{
+	const INT32 extent = (1 << PNG_RGB_CELL_SHIFT) - 1;
+	const INT32 r0 = r & ~extent, g0 = g & ~extent, b0 = b & ~extent;
+	const INT32 r1 = r0 + extent, g1 = g0 + extent, b1 = b0 + extent;
+	const byteColor_t seed = lookup->palette[NearestPaletteColor(r0 + extent / 2,
+		g0 + extent / 2, b0 + extent / 2, lookup->palette)].s;
+	const INT32 dr = max(abs(r0 - seed.red), abs(r1 - seed.red));
+	const INT32 dg = max(abs(g0 - seed.green), abs(g1 - seed.green));
+	const INT32 db = max(abs(b0 - seed.blue), abs(b1 - seed.blue));
+	const INT32 upper_bound = dr * dr + dg * dg + db * db;
+
+	UINT16 count = 0;
+	for (UINT16 i = 0; i < 256; i++)
+	{
+		const byteColor_t color = lookup->palette[i].s;
+		const INT32 rd = color.red - max(r0, min(r1, color.red));
+		const INT32 gd = color.green - max(g0, min(g1, color.green));
+		const INT32 bd = color.blue - max(b0, min(b1, color.blue));
+		// Keep ties, in palette order, for the same result as NearestPaletteColor.
+		if (rd * rd + gd * gd + bd * bd <= upper_bound)
+			lookup->candidates[cell][count++] = (UINT8)i;
+	}
+	lookup->candidate_count[cell] = count;
+	return count;
 }
 
 static UINT8 Picture_PNGNearestColor(png_exactlookup_t *lookup, UINT8 r, UINT8 g, UINT8 b)
@@ -90,8 +128,28 @@ static UINT8 Picture_PNGNearestColor(png_exactlookup_t *lookup, UINT8 r, UINT8 g
 	const UINT32 slot = (key * 2654435761u) >> 16;
 	if (lookup->keys[slot] != key)
 	{
-		lookup->values[slot] = NearestPaletteColor(r, g, b,
-			lookup->palette);
+		const UINT32 cell = (r >> PNG_RGB_CELL_SHIFT) | ((UINT32)(g >> PNG_RGB_CELL_SHIFT) << 4)
+			| ((UINT32)(b >> PNG_RGB_CELL_SHIFT) << 8);
+		UINT16 count = lookup->candidate_count[cell];
+		if (!count)
+			count = Picture_PNGCellCandidates(lookup, cell, r, g, b);
+		INT32 best_distance = INT32_MAX;
+		UINT8 best = 0;
+		for (UINT16 i = 0; i < count; i++)
+		{
+			const UINT8 index = lookup->candidates[cell][i];
+			const byteColor_t color = lookup->palette[index].s;
+			const INT32 dr = r - color.red, dg = g - color.green, db = b - color.blue;
+			const INT32 distance = dr * dr + dg * dg + db * db;
+			if (distance < best_distance)
+			{
+				best = index;
+				best_distance = distance;
+				if (!distance)
+					break;
+			}
+		}
+		lookup->values[slot] = best;
 		lookup->keys[slot] = key;
 	}
 	return lookup->values[slot];
@@ -1039,330 +1097,176 @@ static void PNG_IOReader(png_structp png_ptr, png_bytep data, png_size_t length)
 
 typedef struct
 {
-	char name[4];
-	void *data;
-	size_t size;
-} png_chunk_t;
+	png_io_t input;
+	decoded_png_t image;
+	char error[256];
+	boolean quiet;
+} png_decode_t;
 
-static png_byte *chunkname = NULL;
-static png_chunk_t chunk;
-static char png_error_message[256];
+static png_byte grAb_chunk[5] = {'g', 'r', 'A', 'b', 0};
 
-static int PNG_ChunkReader(png_structp png_ptr, png_unknown_chunkp chonk)
+static int PNG_ChunkReader(png_structp png, png_unknown_chunkp chunk)
 {
-	(void)png_ptr;
-	if (!memcmp(chonk->name, chunkname, 4))
+	png_decode_t *decode = png_get_user_chunk_ptr(png);
+	if (memcmp(chunk->name, grAb_chunk, 4))
+		return 0;
+	if (chunk->size == 8)
 	{
-
-
-		if (chonk->size != 8)
-			return 1;
-		memcpy(chunk.name, chonk->name, 4);
-		chunk.size = chonk->size;
-		chunk.data = Z_Malloc(chunk.size, PU_STATIC, NULL);
-		memcpy(chunk.data, chonk->data, chunk.size);
-		return 1;
+		const UINT8 *data = chunk->data;
+		decode->image.leftoffset = (INT16)((data[2] << 8) | data[3]);
+		decode->image.topoffset = (INT16)((data[6] << 8) | data[7]);
 	}
-	return 0;
+	return 1;
 }
 
-static void PNG_error(png_structp PNG, png_const_charp pngtext)
+static void PNG_error(png_structp png, png_const_charp message)
 {
-	strncpy(png_error_message, pngtext, sizeof png_error_message - 1);
-	png_error_message[sizeof png_error_message - 1] = '\0';
-	CONS_Debug(DBG_RENDER, "libpng error at %p: %s\n", PNG, pngtext);
+	png_decode_t *decode = png_get_error_ptr(png);
+	strlcpy(decode->error, message, sizeof decode->error);
+	png_longjmp(png, 1);
 }
 
-static void PNG_warn(png_structp PNG, png_const_charp pngtext)
+static void PNG_warn(png_structp png, png_const_charp message)
 {
-	CONS_Debug(DBG_RENDER, "libpng warning at %p: %s\n", PNG, pngtext);
+	const png_decode_t *decode = png_get_error_ptr(png);
+	if (!decode->quiet)
+		CONS_Debug(DBG_RENDER, "libpng warning at %p: %s\n", png, message);
 }
 
-static png_byte grAb_chunk[5] = {'g', 'r', 'A', 'b', (png_byte)'\0'};
-
-typedef struct
+// A decode owns only heap memory. The caller publishes it to the patch or texture cache.
+static boolean PNG_Read(const UINT8 *png, size_t size, const RGBA_t *master_palette,
+	boolean header_only, boolean quiet, decoded_png_t *image)
 {
-	png_bytep *rows;
-	size_t rows_allocated;
-} png_rows_t;
-
-static void PNG_FreeRows(png_rows_t *allocated)
-{
-	size_t i;
-
-	if (!allocated)
-		return;
-	for (i = 0; i < allocated->rows_allocated; i++)
-		free(allocated->rows[i]);
-	free(allocated->rows);
-	free(allocated);
-}
-
-static png_bytep *PNG_Read(
-	const UINT8 *png,
-	INT32 *w, INT32 *h, INT16 *topoffset, INT16 *leftoffset,
-	boolean *use_palette, UINT8 *palette_alpha, size_t size)
-{
-	png_structp png_ptr;
-	png_infop png_info_ptr;
 	png_uint_32 width, height;
 	int bit_depth, color_type;
-	png_uint_32 y;
+	png_decode_t *decode = calloc(1, sizeof *decode);
+	if (!decode)
+		return false;
+	decode->input = (png_io_t){png, size, 0};
+	decode->quiet = quiet;
 
-	png_colorp palette;
-	int palette_size;
-
-	png_bytep trans = NULL;
-	int num_trans = 0;
-
-#ifdef PNG_SETJMP_SUPPORTED
-#ifdef USE_FAR_KEYWORD
-	jmp_buf jmpbuf;
-#endif
-#endif
-
-	png_io_t png_io;
-	png_bytep *row_pointers;
-	png_voidp *user_chunk_ptr;
-	png_rows_t *allocated = calloc(1, sizeof (*allocated));
-
-	if (!allocated)
+	png_structp reader = png_create_read_struct(PNG_LIBPNG_VER_STRING, decode, PNG_error, PNG_warn);
+	png_infop info = reader ? png_create_info_struct(reader) : NULL;
+	if (!info)
 	{
-		CONS_Alert(CONS_ERROR, "PNG_Read: couldn't allocate decoder bookkeeping; graphic skipped.\n");
-		return NULL;
+		if (reader)
+			png_destroy_read_struct(&reader, NULL, NULL);
+		free(decode);
+		if (!quiet)
+			CONS_Alert(CONS_ERROR, "PNG graphic could not initialize libpng.\n");
+		return false;
 	}
 
-	png_error_message[0] = '\0';
-	memset(&chunk, 0x00, sizeof(png_chunk_t));
-
-	png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, PNG_error, PNG_warn);
-	if (!png_ptr)
+	if (setjmp(png_jmpbuf(reader)))
 	{
-		PNG_FreeRows(allocated);
-		CONS_Alert(CONS_ERROR, "PNG_Read: couldn't initialize libpng; graphic skipped.\n");
-		return NULL;
+		png_destroy_read_struct(&reader, &info, NULL);
+		if (!quiet)
+			CONS_Alert(CONS_ERROR, "PNG graphic could not be decoded (%s).\n",
+				decode->error[0] ? decode->error : "invalid image data");
+		free(decode->image.rows);
+		free(decode);
+		return false;
 	}
 
-	png_info_ptr = png_create_info_struct(png_ptr);
-	if (!png_info_ptr)
-	{
-		png_destroy_read_struct(&png_ptr, NULL, NULL);
-		PNG_FreeRows(allocated);
-		CONS_Alert(CONS_ERROR, "PNG_Read: libpng couldn't allocate memory; graphic skipped.\n");
-		return NULL;
-	}
-
-#ifdef USE_FAR_KEYWORD
-	if (setjmp(jmpbuf))
-#else
-	if (setjmp(png_jmpbuf(png_ptr)))
-#endif
-	{
-		png_destroy_read_struct(&png_ptr, &png_info_ptr, NULL);
-		PNG_FreeRows(allocated);
-		if (chunk.data)
-		{
-			Z_Free(chunk.data);
-			chunk.data = NULL;
-		}
-		CONS_Alert(CONS_ERROR, "PNG graphic could not be decoded (%s); using a missing graphic instead.\n",
-			png_error_message[0] ? png_error_message : "invalid image data");
-		return NULL;
-	}
-#ifdef USE_FAR_KEYWORD
-	png_memcpy(png_jmpbuf(png_ptr), jmpbuf, sizeof jmp_buf);
-#endif
-
-	png_io.buffer = png;
-	png_io.size = size;
-	png_io.position = 0;
-	png_set_read_fn(png_ptr, &png_io, PNG_IOReader);
-
-	chunkname = grAb_chunk;
-
-	user_chunk_ptr = png_get_user_chunk_ptr(png_ptr);
-	png_set_read_user_chunk_fn(png_ptr, user_chunk_ptr, PNG_ChunkReader);
-	png_set_keep_unknown_chunks(png_ptr, 2, chunkname, 1);
-
+	png_set_read_fn(reader, &decode->input, PNG_IOReader);
+	png_set_read_user_chunk_fn(reader, decode, PNG_ChunkReader);
+	png_set_keep_unknown_chunks(reader, 2, grAb_chunk, 1);
 #ifdef PNG_SET_USER_LIMITS_SUPPORTED
-	png_set_user_limits(png_ptr, MAX_PNG_DIMENSIONS, MAX_PNG_DIMENSIONS);
+	png_set_user_limits(reader, MAX_PNG_DIMENSIONS, MAX_PNG_DIMENSIONS);
 #endif
+	png_read_info(reader, info);
+	png_get_IHDR(reader, info, &width, &height, &bit_depth, &color_type, NULL, NULL, NULL);
+	if (!Picture_PNGDimensionsAreSafe(width, height))
+		png_error(reader, "image dimensions exceed SRB2's safe PNG limits");
 
-	png_read_info(png_ptr, png_info_ptr);
-	png_get_IHDR(png_ptr, png_info_ptr, &width, &height, &bit_depth, &color_type, NULL, NULL, NULL);
-	if (!Picture_PNGDimensionsAreSafe((UINT32)width, (UINT32)height))
-		png_error(png_ptr, "image dimensions exceed SRB2's safe PNG limits");
-
-	if (bit_depth == 16)
-		png_set_strip_16(png_ptr);
-
-	palette = NULL;
-	*use_palette = false;
-	memset(palette_alpha, 0xFF, 256 * sizeof (*palette_alpha));
-
-	if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
-		png_set_gray_to_rgb(png_ptr);
-	else if (color_type == PNG_COLOR_TYPE_PALETTE)
+	decoded_png_t *result = &decode->image;
+	result->width = (INT32)width;
+	result->height = (INT32)height;
+	if (!header_only)
 	{
-		boolean usepal = false;
-
-		// Lactozilla: Check if the PNG has a palette, and if its color count
-		// matches the color count of SRB2's palette: 256 colors.
-		if (png_get_PLTE(png_ptr, png_info_ptr, &palette, &palette_size))
+		if (bit_depth == 16)
+			png_set_strip_16(reader);
+		if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
+			png_set_gray_to_rgb(reader);
+		else if (color_type == PNG_COLOR_TYPE_PALETTE)
 		{
-			if (palette_size == 256 && pMasterPalette)
+			png_colorp palette;
+			int count;
+			if (master_palette && png_get_PLTE(reader, info, &palette, &count) && count == 256)
 			{
-				png_colorp pal = palette;
-				INT32 i;
-
-				usepal = true;
-
-				for (i = 0; i < 256; i++)
-				{
-					byteColor_t *curpal = &(pMasterPalette[i].s);
-					if (pal->red != curpal->red || pal->green != curpal->green || pal->blue != curpal->blue)
+				result->paletted = true;
+				for (int i = 0; i < 256; ++i)
+					if (palette[i].red != master_palette[i].s.red
+						|| palette[i].green != master_palette[i].s.green
+						|| palette[i].blue != master_palette[i].s.blue)
 					{
-						usepal = false;
+						result->paletted = false;
 						break;
 					}
-					pal++;
-				}
 			}
+			if (!result->paletted)
+				png_set_palette_to_rgb(reader);
 		}
 
-
-
-
-
-
-
-		if (usepal)
+		if (result->paletted)
 		{
-			png_uint_32 result = png_get_tRNS(png_ptr, png_info_ptr, &trans, &num_trans, NULL);
-
-			if ((result & PNG_INFO_tRNS) && num_trans > 0 && trans != NULL)
-				memcpy(palette_alpha, trans,
-					(size_t)min(num_trans, 256) * sizeof (*palette_alpha));
+			png_bytep trans = NULL;
+			int count = 0;
+			memset(result->alpha, 255, sizeof result->alpha);
+			if (png_get_tRNS(reader, info, &trans, &count, NULL) && trans && count > 0)
+				memcpy(result->alpha, trans, min(count, 256));
 		}
+		else if (png_get_valid(reader, info, PNG_INFO_tRNS))
+			png_set_tRNS_to_alpha(reader);
+		else if (color_type != PNG_COLOR_TYPE_RGB_ALPHA && color_type != PNG_COLOR_TYPE_GRAY_ALPHA)
+			png_set_add_alpha(reader, 255, PNG_FILLER_AFTER);
 
-		if (usepal)
-			*use_palette = true;
-		else
-			png_set_palette_to_rgb(png_ptr);
+		png_read_update_info(reader, info);
+		const size_t pitch = png_get_rowbytes(reader, info);
+		const size_t table_bytes = (size_t)height * sizeof *result->rows;
+		if (pitch != (size_t)width * (result->paletted ? 1 : 4)
+			|| height > (SIZE_MAX - table_bytes) / pitch)
+			png_error(reader, "invalid PNG row size");
+		result->rows = malloc(table_bytes + (size_t)height * pitch);
+		if (!result->rows)
+			png_error(reader, "could not allocate PNG rows");
+		UINT8 *pixels = (UINT8 *)result->rows + table_bytes;
+		for (png_uint_32 y = 0; y < height; ++y)
+			result->rows[y] = pixels + (size_t)y * pitch;
+		png_read_image(reader, result->rows);
 	}
 
-	if (!*use_palette && png_get_valid(png_ptr, png_info_ptr, PNG_INFO_tRNS))
-		png_set_tRNS_to_alpha(png_ptr);
-	else if (!*use_palette && color_type != PNG_COLOR_TYPE_RGB_ALPHA && color_type != PNG_COLOR_TYPE_GRAY_ALPHA)
-	{
-#if PNG_LIBPNG_VER < 10207
-		png_set_filler(png_ptr, 0xFF, PNG_FILLER_AFTER);
-#else
-		png_set_add_alpha(png_ptr, 0xFF, PNG_FILLER_AFTER);
-#endif
-	}
-
-	png_read_update_info(png_ptr, png_info_ptr);
-
-	// Read the image
-	allocated->rows = (png_bytep*)malloc(sizeof(png_bytep) * height);
-	if (!allocated->rows)
-		png_error(png_ptr, "couldn't allocate PNG row table");
-	for (y = 0; y < height; y++)
-	{
-		allocated->rows[y] = (png_byte*)malloc(png_get_rowbytes(png_ptr, png_info_ptr));
-		if (!allocated->rows[y])
-			png_error(png_ptr, "couldn't allocate PNG row");
-		allocated->rows_allocated++;
-	}
-	row_pointers = allocated->rows;
-	png_read_image(png_ptr, row_pointers);
-
-	// Read grAB chunk
-	if ((topoffset || leftoffset) && (chunk.data != NULL))
-	{
-		INT32 *offsets = (INT32 *)chunk.data;
-		// read left offset
-		if (leftoffset != NULL)
-			*leftoffset = (INT16)BIGENDIAN_LONG(*offsets);
-		offsets++;
-		// read top offset
-		if (topoffset != NULL)
-			*topoffset = (INT16)BIGENDIAN_LONG(*offsets);
-	}
-
-	png_destroy_read_struct(&png_ptr, &png_info_ptr, NULL);
-	if (chunk.data)
-	{
-		Z_Free(chunk.data);
-		chunk.data = NULL;
-	}
-	allocated->rows = NULL;
-	allocated->rows_allocated = 0;
-	free(allocated);
-
-	*w = (INT32)width;
-	*h = (INT32)height;
-
-	return row_pointers;
+	png_destroy_read_struct(&reader, &info, NULL);
+	*image = *result;
+	free(decode);
+	return true;
 }
 
-/** Converts a PNG to a picture.
-  *
-  * \param png The PNG image.
-  * \param outformat The output picture's format.
-  * \param w The output picture's width, as a pointer.
-  * \param h The output picture's height, as a pointer.
-  * \param topoffset The output picture's top offset, for sprites, as a pointer.
-  * \param leftoffset The output picture's left offset, for sprites, as a pointer.
-  * \param insize The input picture's size.
-  * \param outsize A pointer to the output picture's size.
-  * \param flags Input picture flags.
-  * \return A pointer to the converted picture.
-  */
-static void *Picture_PNGConvertInternal(
-	const UINT8 *png, pictureformat_t outformat,
-	INT32 *w, INT32 *h,
-	INT16 *topoffset, INT16 *leftoffset,
-	size_t insize, size_t *outsize,
-	pictureflags_t flags, RGBA_t **rgbaout)
+boolean Picture_DecodeTrueColorPNG(const UINT8 *png, size_t size, decoded_png_t *image)
+{
+	INT32 width, height;
+	// Indexed PNGs may use the game's current palette. Leave them to the synchronous path.
+	if (size <= 25 || png[25] == PNG_COLOR_TYPE_PALETTE
+		|| !Picture_PNGDimensionsFromHeader(png, size, &width, &height)
+		|| (UINT64)width * height > 4096u * 4096u)
+		return false;
+	return PNG_Read(png, size, NULL, false, true, image);
+}
+
+// Consume decoded rows using the current palette and the caller's transparency rules.
+void *Picture_ConvertDecodedPNG(decoded_png_t *image, pictureformat_t outformat,
+	size_t *outsize, pictureflags_t flags, RGBA_t **rgbaout)
 {
 	void *flat;
 	INT32 outbpp;
 	size_t flatsize;
 	png_uint_32 x, y;
 	png_bytep row;
-	boolean palette = false;
+	const boolean palette = image->paletted;
 	const boolean use_key = (flags & PICFLAGS_USE_TRANSPARENTPIXEL) != 0;
-	UINT8 palette_alpha[256];
-	png_bytep *row_pointers = NULL;
-	png_uint_32 width, height;
-
-	INT32 pngwidth, pngheight;
-	INT16 loffs = 0, toffs = 0;
-
-	if (png == NULL)
-	{
-		CONS_Alert(CONS_ERROR, "Picture_PNGConvert: picture was NULL; graphic skipped.\n");
-		return NULL;
-	}
-
-	if (w == NULL)
-		w = &pngwidth;
-	if (h == NULL)
-		h = &pngheight;
-	if (topoffset == NULL)
-		topoffset = &toffs;
-	if (leftoffset == NULL)
-		leftoffset = &loffs;
-
-	row_pointers = PNG_Read(png, w, h, topoffset, leftoffset,
-		&palette, palette_alpha, insize);
-	width = *w;
-	height = *h;
-
-	if (row_pointers == NULL)
-		return NULL;
+	UINT8 *palette_alpha = image->alpha;
+	png_bytep *row_pointers = image->rows;
+	const png_uint_32 width = image->width, height = image->height;
 
 	if (use_key)
 	{
@@ -1410,10 +1314,7 @@ static void *Picture_PNGConvertInternal(
 			}
 		}
 		else
-		{
-			for (y = 0; y < height; y++)
-				memcpy(rgba + (size_t)y * width, row_pointers[y], (size_t)width * sizeof *rgba);
-		}
+			memcpy(rgba, row_pointers[0], (size_t)width * height * sizeof *rgba);
 		*rgbaout = rgba;
 	}
 
@@ -1438,7 +1339,7 @@ static void *Picture_PNGConvertInternal(
 		*outsize = flatsize;
 
 	// Convert the image
-	flat = Z_Calloc(flatsize, PU_STATIC, NULL);
+	flat = Z_Malloc(flatsize, PU_STATIC, NULL);
 
 	// Set transparency
 	if (outbpp == PICDEPTH_8BPP)
@@ -1490,24 +1391,9 @@ static void *Picture_PNGConvertInternal(
 		}
 		else
 		{
-			for (y = 0; y < height; y++)
-			{
-				row = row_pointers[y];
-				for (x = 0; x < width; x++)
-				{
-					png_bytep px = &(row[x * 4]);
-					if ((UINT8)px[3])
-					{
-						out.s.red = (UINT8)px[0];
-						out.s.green = (UINT8)px[1];
-						out.s.blue = (UINT8)px[2];
-						out.s.alpha = (UINT8)px[3];
-						outflat[((y * width) + x)] = out.rgba;
-					}
-					else
-						outflat[((y * width) + x)] = 0x00000000;
-				}
-			}
+			const RGBA_t *pixels = (const RGBA_t *)row_pointers[0];
+			for (size_t i = 0, count = (size_t)width * height; i < count; ++i)
+				outflat[i] = pixels[i].s.alpha ? pixels[i].rgba : 0;
 		}
 	}
 	else if (outbpp == PICDEPTH_16BPP)
@@ -1599,10 +1485,8 @@ static void *Picture_PNGConvertInternal(
 		}
 	}
 
-	// Free the row pointers that we allocated for libpng.
-	for (y = 0; y < height; y++)
-		free(row_pointers[y]);
 	free(row_pointers);
+	image->rows = NULL;
 
 	// But wait, there's more!
 	if (Picture_IsPatchFormat(outformat))
@@ -1625,7 +1509,8 @@ static void *Picture_PNGConvertInternal(
 		}
 
 		// Now, convert it!
-		converted = Picture_PatchConvert(informat, flatsize, flat, outformat, outsize, (INT32)width, (INT32)height, *leftoffset, *topoffset, flags);
+		converted = Picture_PatchConvert(informat, flatsize, flat, outformat, outsize,
+			(INT32)width, (INT32)height, image->leftoffset, image->topoffset, flags);
 		if (converted == NULL)
 		{
 			if (rgbaout && *rgbaout)
@@ -1641,8 +1526,25 @@ static void *Picture_PNGConvertInternal(
 		return converted;
 	}
 
-	// Return the converted flat!
 	return flat;
+}
+
+static void *Picture_PNGConvertInternal(const UINT8 *png, pictureformat_t format,
+	INT32 *w, INT32 *h, INT16 *topoffset, INT16 *leftoffset, size_t insize,
+	size_t *outsize, pictureflags_t flags, RGBA_t **rgbaout)
+{
+	decoded_png_t image;
+	if (!png || !PNG_Read(png, insize, pMasterPalette, false, false, &image))
+		return NULL;
+	if (w)
+		*w = image.width;
+	if (h)
+		*h = image.height;
+	if (topoffset)
+		*topoffset = image.topoffset;
+	if (leftoffset)
+		*leftoffset = image.leftoffset;
+	return Picture_ConvertDecodedPNG(&image, format, outsize, flags, rgbaout);
 }
 
 void *Picture_PNGConvert(
@@ -1680,101 +1582,42 @@ void *Picture_PNGConvertWithRGBA(
   * \param size The input picture's size.
   * \return True if reading the file succeeded, false if it failed.
   */
-boolean Picture_PNGDimensions(UINT8 *png, INT32 *width, INT32 *height, INT16 *topoffset, INT16 *leftoffset, size_t size)
+boolean Picture_PNGDimensions(UINT8 *png, INT32 *width, INT32 *height,
+	INT16 *topoffset, INT16 *leftoffset, size_t size)
 {
-	png_structp png_ptr;
-	png_infop png_info_ptr;
-	png_uint_32 w, h;
-	int bit_depth, color_type;
-#ifdef PNG_SETJMP_SUPPORTED
-#ifdef USE_FAR_KEYWORD
-	jmp_buf jmpbuf;
-#endif
-#endif
-
-	png_io_t png_io;
-	png_voidp *user_chunk_ptr;
-
-	png_error_message[0] = '\0';
-	memset(&chunk, 0x00, sizeof(png_chunk_t));
-
-	png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, PNG_error, PNG_warn);
-	if (!png_ptr)
+	decoded_png_t image = {0};
+#ifdef HAVE_ZLIB
+	// Common sprite layout: 8-bit RGB(A), optionally one grAb, then IDAT.
+	// Check the metadata CRCs and leave any other chunk layout to libpng.
+	if (png && size >= 41 && png_get_uint_32(png + 8) == 13
+		&& png[24] == 8 && (png[25] == PNG_COLOR_TYPE_RGB || png[25] == PNG_COLOR_TYPE_RGB_ALPHA)
+		&& !png[26] && !png[27] && !png[28]
+		&& Picture_PNGDimensionsFromHeader(png, size, &image.width, &image.height)
+		&& crc32(0, png + 12, 17) == png_get_uint_32(png + 29))
 	{
-		CONS_Alert(CONS_ERROR, "Picture_PNGDimensions: Couldn't initialize libpng!\n");
-		return false;
-	}
-
-	png_info_ptr = png_create_info_struct(png_ptr);
-	if (!png_info_ptr)
-	{
-		png_destroy_read_struct(&png_ptr, NULL, NULL);
-		CONS_Alert(CONS_ERROR, "Picture_PNGDimensions: libpng couldn't allocate memory!\n");
-		return false;
-	}
-
-#ifdef USE_FAR_KEYWORD
-	if (setjmp(jmpbuf))
-#else
-	if (setjmp(png_jmpbuf(png_ptr)))
-#endif
-	{
-		png_destroy_read_struct(&png_ptr, &png_info_ptr, NULL);
-		if (chunk.data)
+		const UINT8 *chunk = png + 33;
+		if (size >= 61 && png_get_uint_32(chunk) == 8 && !memcmp(chunk + 4, grAb_chunk, 4)
+			&& crc32(0, chunk + 4, 12) == png_get_uint_32(chunk + 16))
 		{
-			Z_Free(chunk.data);
-			chunk.data = NULL;
+			image.leftoffset = (INT16)png_get_uint_16(chunk + 10);
+			image.topoffset = (INT16)png_get_uint_16(chunk + 14);
+			chunk += 20;
 		}
-		CONS_Alert(CONS_ERROR, "Picture_PNGDimensions: couldn't read PNG (%s).\n",
-			png_error_message[0] ? png_error_message : "invalid image data");
+		if (chunk[0] < 128 && !memcmp(chunk + 4, "IDAT", 4))
+			goto have_dimensions;
+	}
+#endif
+	if (!png || !PNG_Read(png, size, NULL, true, false, &image))
 		return false;
-	}
-#ifdef USE_FAR_KEYWORD
-	png_memcpy(png_jmpbuf(png_ptr), jmpbuf, sizeof jmp_buf);
+#ifdef HAVE_ZLIB
+have_dimensions:
 #endif
-
-	png_io.buffer = png;
-	png_io.size = size;
-	png_io.position = 0;
-	png_set_read_fn(png_ptr, &png_io, PNG_IOReader);
-
-	chunkname = grAb_chunk;
-
-	user_chunk_ptr = png_get_user_chunk_ptr(png_ptr);
-	png_set_read_user_chunk_fn(png_ptr, user_chunk_ptr, PNG_ChunkReader);
-	png_set_keep_unknown_chunks(png_ptr, 2, chunkname, 1);
-
-#ifdef PNG_SET_USER_LIMITS_SUPPORTED
-	png_set_user_limits(png_ptr, MAX_PNG_DIMENSIONS, MAX_PNG_DIMENSIONS);
-#endif
-
-	png_read_info(png_ptr, png_info_ptr);
-	png_get_IHDR(png_ptr, png_info_ptr, &w, &h, &bit_depth, &color_type, NULL, NULL, NULL);
-	if (!Picture_PNGDimensionsAreSafe((UINT32)w, (UINT32)h))
-		png_error(png_ptr, "image dimensions exceed SRB2's safe PNG limits");
-
-	// Read grAB chunk
-	if ((topoffset || leftoffset) && (chunk.data != NULL))
-	{
-		INT32 *offsets = (INT32 *)chunk.data;
-		// read left offset
-		if (leftoffset != NULL)
-			*leftoffset = (INT16)BIGENDIAN_LONG(*offsets);
-		offsets++;
-		// read top offset
-		if (topoffset != NULL)
-			*topoffset = (INT16)BIGENDIAN_LONG(*offsets);
-	}
-
-	png_destroy_read_struct(&png_ptr, &png_info_ptr, NULL);
-	if (chunk.data)
-	{
-		Z_Free(chunk.data);
-		chunk.data = NULL;
-	}
-
-	*width = (INT32)w;
-	*height = (INT32)h;
+	*width = image.width;
+	*height = image.height;
+	if (topoffset)
+		*topoffset = image.topoffset;
+	if (leftoffset)
+		*leftoffset = image.leftoffset;
 	return true;
 }
 #endif

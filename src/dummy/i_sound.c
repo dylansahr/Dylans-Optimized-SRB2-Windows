@@ -2,9 +2,10 @@
 
 UINT8 sound_started = 0;
 
-void *I_GetSfx(sfxinfo_t *sfx)
+void *I_GetSfx(sfxinfo_t *sfx, sfxloadfailure_t *failure)
 {
 	(void)sfx;
+	(void)failure;
 	return NULL;
 }
 
@@ -26,8 +27,9 @@ void I_UpdateSound(void){};
 //  SFX I/O
 //
 
-INT32 I_StartSound(sfxenum_t id, UINT8 vol, UINT8 sep, UINT8 pitch, UINT8 priority, INT32 channel)
+INT32 I_StartSound(sfxenum_t id, UINT8 vol, UINT8 sep, UINT8 pitch, UINT8 priority, INT32 channel, fixed_t distance_gain)
 {
+	(void)distance_gain;
 	(void)id;
 	(void)vol;
 	(void)sep;
@@ -48,8 +50,9 @@ boolean I_SoundIsPlaying(INT32 handle)
 	return false;
 }
 
-void I_UpdateSoundParams(INT32 handle, UINT8 vol, UINT8 sep, UINT8 pitch)
+void I_UpdateSoundParams(INT32 handle, UINT8 vol, UINT8 sep, UINT8 pitch, fixed_t distance_gain)
 {
+	(void)distance_gain;
 	(void)handle;
 	(void)vol;
 	(void)sep;

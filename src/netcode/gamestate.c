@@ -25,10 +25,12 @@
 #include "../f_finale.h"
 #include "../g_demo.h"
 #include "../g_game.h"
+#include "client_connection.h"
 #include "../i_system.h"
 #include "../i_time.h"
 #include "../lua_script.h"
 #include "../lzf.h"
+#include "../md5.h"
 #include "../m_menu.h"
 #include "../m_misc.h"
 #include "../p_local.h"
@@ -44,7 +46,92 @@
 
 UINT8 hu_redownloadinggamestate = 0;
 boolean cl_redownloadinggamestate = false;
-static precise_t resync_requested_at;
+
+typedef struct
+{
+	UINT64 report_id;
+	precise_t started;
+	size_t bytes;
+	char payload_id[33];
+} resync_transfer_t;
+
+static resync_transfer_t host_resyncs[MAXNETNODES];
+static resync_transfer_t client_resync;
+
+static void RecordResyncPayload(resync_transfer_t *transfer, const UINT8 *data, size_t bytes)
+{
+	UINT8 digest[16];
+	static const char hex[] = "0123456789abcdef";
+
+	// Hash the transferred bytes, including the compression header, on both peers.
+	md5_buffer((const char *)data, bytes, digest);
+	for (size_t i = 0; i < sizeof digest; i++)
+	{
+		transfer->payload_id[2 * i] = hex[digest[i] >> 4];
+		transfer->payload_id[2 * i + 1] = hex[digest[i] & 15];
+	}
+	transfer->payload_id[32] = '\0';
+	transfer->bytes = bytes;
+}
+
+static void WriteResyncTransfer(const resync_transfer_t *transfer, INT32 node, const char *stage)
+{
+	const precise_t now = I_GetPreciseTime();
+	char directory[sizeof srb2home + sizeof PATHSEP "diagnostics"];
+	char path[sizeof directory + sizeof PATHSEP "resync-transfers.txt"];
+	snprintf(directory, sizeof directory, "%s" PATHSEP "diagnostics", srb2home);
+	I_mkdir(directory, 0755);
+	snprintf(path, sizeof path, "%s" PATHSEP "resync-transfers.txt", directory);
+
+	FILE *file = fopen(path, "a");
+	if (!file)
+	{
+		CONS_Alert(CONS_WARNING, "Could not open resync transfer log %s.\n", path);
+		return;
+	}
+
+	UINT16 retries;
+	const UINT16 backlog = Net_GetReliableBacklog(node, &retries);
+	const int written = fprintf(file,
+		"side=%s stage=%s report_id=%llu node=%d map=%d tic=%u payload_id=%s "
+		"bytes=%llu elapsed_ms=%.2f reliable_backlog=%u max_retries=%u\n",
+		server ? "server" : "client", stage, (unsigned long long)transfer->report_id,
+		node, gamemap, (unsigned)gametic, transfer->payload_id[0] ? transfer->payload_id : "unavailable",
+		(unsigned long long)transfer->bytes, (now - transfer->started) * 1000.0 / I_GetPrecisePrecision(),
+		(unsigned)backlog, (unsigned)retries);
+	if (fclose(file) != 0 || written < 0)
+		CONS_Alert(CONS_WARNING, "Could not finish writing resync transfer log %s.\n", path);
+}
+
+boolean SV_SendResyncNotice(SINT8 node, UINT64 report_id)
+{
+	resync_transfer_t request = {0};
+	request.report_id = report_id;
+	request.started = I_GetPreciseTime();
+
+	netbuffer->packettype = PT_WILLRESENDGAMESTATE;
+	const boolean sent = HSendPacket(node, true, 0, 0);
+	WriteResyncTransfer(&request, node, sent ? "notice_sent" : "notice_send_failed");
+	if (sent && !host_resyncs[node].started)
+		host_resyncs[node] = request;
+	return sent;
+}
+
+void SV_EndResyncTracking(INT32 node, const char *stage)
+{
+	resync_transfer_t *transfer = &host_resyncs[node];
+	if (!transfer->started)
+		return;
+	WriteResyncTransfer(transfer, node, stage);
+	memset(transfer, 0, sizeof *transfer);
+}
+
+void CL_ResetResyncTracking(void)
+{
+	if (client_resync.started)
+		WriteResyncTransfer(&client_resync, servernode, "connection_closed_during_resync");
+	memset(&client_resync, 0, sizeof client_resync);
+}
 
 boolean SV_ResendingSavegameToAnyone(void)
 {
@@ -69,6 +156,8 @@ void SV_SendSaveGame(INT32 node, boolean resending)
 	if (!savebuffer.buf)
 	{
 		CONS_Alert(CONS_ERROR, M_GetText("No more free memory for savegame\n"));
+		if (resending)
+			SV_EndResyncTracking(node, "snapshot_allocation_failed");
 		return;
 	}
 
@@ -89,6 +178,8 @@ void SV_SendSaveGame(INT32 node, boolean resending)
 	{
 		CONS_Alert(CONS_ERROR, M_GetText("No more free memory for savegame\n"));
 		free(savebuffer.buf);
+		if (resending)
+			SV_EndResyncTracking(node, "compression_buffer_allocation_failed");
 		return;
 	}
 
@@ -122,6 +213,13 @@ void SV_SendSaveGame(INT32 node, boolean resending)
 		P_WriteUINT32(&savebuffer, 0);
 	}
 
+	if (resending)
+	{
+		resync_transfer_t *transfer = &host_resyncs[node];
+		if (!transfer->started)
+			transfer->started = operation_started;
+		RecordResyncPayload(transfer, buffertosend, length);
+	}
 	AddRamToSendQueue(node, buffertosend, length, SF_RAM, 0);
 	I_ReportHitch(resending ? "prepare complete resync transfer" : "prepare complete join transfer",
 		operation_started, 25);
@@ -129,6 +227,8 @@ void SV_SendSaveGame(INT32 node, boolean resending)
 	// Remember when we started sending the savegame so we can handle timeouts
 	netnodes[node].sendingsavegame = true;
 	netnodes[node].freezetimeout = I_GetTime() + jointimeout + length / 1024; // 1 extra tic for each kilobyte
+	if (resending)
+		WriteResyncTransfer(&host_resyncs[node], node, "snapshot_queued");
 }
 
 #ifdef DUMPCONSISTENCY
@@ -177,11 +277,10 @@ boolean CL_LoadReceivedSavegame(boolean reloading)
 	size_t received_bytes;
 	char tmpsave[256];
 	const precise_t started = I_GetPreciseTime();
-	const precise_t transfer_time = reloading && resync_requested_at ? started - resync_requested_at : 0;
+	const precise_t transfer_time = reloading && client_resync.started ? started - client_resync.started : 0;
 	const char *failure = "received file missing or unreadable";
-
-	if (reloading)
-		resync_requested_at = 0;
+	if (reloading && !client_resync.started)
+		client_resync.started = started;
 
 	FreeFileNeeded();
 
@@ -191,6 +290,8 @@ boolean CL_LoadReceivedSavegame(boolean reloading)
 	CONS_Printf(M_GetText("Loading savegame length %s\n"), sizeu1(received_bytes));
 	if (!received_bytes)
 		goto corruptsave;
+	if (reloading)
+		RecordResyncPayload(&client_resync, savebuffer.buf, received_bytes);
 
 	// Decompress saved game if necessary.
 	failure = "missing or truncated compression header";
@@ -248,13 +349,15 @@ boolean CL_LoadReceivedSavegame(boolean reloading)
 	// Tell the server we have received and reloaded the gamestate
 	// so they know they can resume the game
 	netbuffer->packettype = PT_RECEIVEDGAMESTATE;
-	HSendPacket(servernode, true, 0, 0);
+	const boolean acknowledged = HSendPacket(servernode, true, 0, 0);
 	if (reloading)
 	{
 		const precise_t precision = I_GetPrecisePrecision();
 		CONS_Printf("Resync applied: %s bytes received, transfer %.1f ms, apply %.1f ms.\n",
 			sizeu1(received_bytes), transfer_time * 1000.0 / precision,
 			(I_GetPreciseTime() - started) * 1000.0 / precision);
+		WriteResyncTransfer(&client_resync, servernode, acknowledged ? "snapshot_applied" : "snapshot_applied_ack_failed");
+		memset(&client_resync, 0, sizeof client_resync);
 	}
 	return true;
 
@@ -266,20 +369,25 @@ corruptsave:
 			failure, sizeu1(received_bytes), sizeu2(savebuffer.pos), sizeu3(savebuffer.size));
 		D_WriteConsistencyReport(reloading ? "client-resync-state-error" : "client-join-state-error",
 			gametic, servernode, checksum, checksum, detail);
+		if (reloading)
+		{
+			WriteResyncTransfer(&client_resync, servernode, "snapshot_load_failed");
+			memset(&client_resync, 0, sizeof client_resync);
+		}
 		CONS_Alert(CONS_ERROR, "Could not load server game state: %s.\n", detail);
 	}
 	if (savebuffer.buf)
 		Z_Free(savebuffer.buf);
 	if (FIL_FileExists(tmpsave) && unlink(tmpsave) == -1)
 		CONS_Alert(CONS_ERROR, M_GetText("Can't delete %s\n"), tmpsave);
+	char address[SERVER_ADDRESS_SIZE];
+	CL_CopyServerAddress(address);
 	D_QuitNetGame();
 	CL_Reset();
 	D_StartTitle();
-	M_StartMessage(M_GetText(
-		"Could not join the server.\n"
-		"Its map or add-ons sent an incompatible game state.\n"
-		"The crash was prevented.\n\n"
-		"Press ESC\n"), NULL, MM_NOTHING);
+	M_ServerRetryMessage(reloading
+		? M_GetText("Could not restore the server's game state.")
+		: M_GetText("Could not load the server's initial game state."), address);
 	return false;
 }
 
@@ -335,9 +443,11 @@ void Command_ResendGamestate(void)
 	if (playernum == -1 || playernum == 0)
 		return;
 
-	// Send a PT_WILLRESENDGAMESTATE packet to the client so they know what's going on
-	netbuffer->packettype = PT_WILLRESENDGAMESTATE;
-	if (!HSendPacket(playernode[playernum], true, 0, 0))
+	const SINT8 node = playernode[playernum];
+	const INT16 checksum = consistancy[gametic % BACKUPTICS];
+	const UINT64 report_id = D_WriteConsistencyReport("server-manual-resend", gametic, node,
+		checksum, checksum, "host requested a replacement game state through resendgamestate");
+	if (!SV_SendResyncNotice(node, report_id))
 	{
 		CONS_Alert(CONS_ERROR, M_GetText("A problem occurred, please try again.\n"));
 		return;
@@ -357,6 +467,8 @@ void PT_CanReceiveGamestate(SINT8 node)
 
 void PT_ReceivedGamestate(SINT8 node)
 {
+	if (host_resyncs[node].payload_id[0])
+		SV_EndResyncTracking(node, "client_acknowledged");
 	netnodes[node].sendingsavegame = false;
 	netnodes[node].resendingsavegame = false;
 	netnodes[node].savegameresendcooldown = I_GetTime() + 5 * TICRATE;
@@ -364,8 +476,6 @@ void PT_ReceivedGamestate(SINT8 node)
 
 void PT_WillResendGamestate(SINT8 node)
 {
-	(void)node;
-
 	char tmpsave[256];
 
 	if (server || cl_redownloadinggamestate)
@@ -374,19 +484,22 @@ void PT_WillResendGamestate(SINT8 node)
 
 
 
-	D_WriteConsistencyReport("client-resync-notice", gametic, node,
+	client_resync.report_id = D_WriteConsistencyReport("client-resync-notice", gametic, node,
 		consistancy[gametic%BACKUPTICS], consistancy[gametic%BACKUPTICS],
 		"host requested a replacement game state");
 
 	// Send back a PT_CANRECEIVEGAMESTATE packet to the server
 	// so they know they can start sending the game state
+	client_resync.started = I_GetPreciseTime();
 	netbuffer->packettype = PT_CANRECEIVEGAMESTATE;
 	if (!HSendPacket(servernode, true, 0, 0))
 	{
 		CONS_Alert(CONS_WARNING, "Resync request could not be sent on the reliable channel.\n");
+		WriteResyncTransfer(&client_resync, node, "ready_reply_failed");
+		memset(&client_resync, 0, sizeof client_resync);
 		return;
 	}
-	resync_requested_at = I_GetPreciseTime();
+	WriteResyncTransfer(&client_resync, node, "ready_reply_sent");
 
 	CONS_Printf(M_GetText("Reloading game state...\n"));
 

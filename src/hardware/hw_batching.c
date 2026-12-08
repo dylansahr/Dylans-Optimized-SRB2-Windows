@@ -13,12 +13,16 @@
 #include "hw_glob.h"
 #include "hw_batching.h"
 #include "../i_system.h"
+#if defined(_WIN32) && defined(HAVE_SDL)
+#include "vulkan/vk_driver.h"
+#endif
 
 // The texture for the next polygon given to HWR_ProcessPolygon.
 // Set with HWR_SetCurrentTexture.
 GLMipmap_t *current_texture = NULL;
 
 boolean currently_batching = false;
+static boolean batching_shaders;
 
 UINT32* finalVertexIndexArray = NULL;// contains indexes for glDrawElements, taking into account fan->triangles conversion
 int finalVertexIndexArrayAllocSize = 65536 * 3;
@@ -31,6 +35,7 @@ PolygonArrayEntry* polygonArray = NULL;// contains the polygon data from DrawPol
 int polygonArraySize = 0;
 UINT32* polygonIndexArray = NULL;// contains sorting pointers for polygonArray
 static UINT32* polygonScratchIndexArray = NULL;
+static UINT32* polygonSortKeys = NULL;
 int polygonArrayAllocSize = 65536;
 
 FOutVector* unsortedVertexArray = NULL;// contains unsorted vertices and texture coordinates from DrawPolygon
@@ -80,10 +85,13 @@ void HWR_StartBatching(void)
 			sizeof(UINT32), "polygon indices");
 		polygonScratchIndexArray = HWR_ReallocArray(NULL, polygonArrayAllocSize,
 			sizeof(UINT32), "polygon sort scratch indices");
+		polygonSortKeys = HWR_ReallocArray(NULL, polygonArrayAllocSize,
+			sizeof(UINT32), "polygon sort keys");
 		unsortedVertexArray = HWR_ReallocArray(NULL, unsortedVertexArrayAllocSize,
 			sizeof(FOutVector), "unsorted vertices");
 	}
 
+	batching_shaders = HWR_UseShader();
 	currently_batching = true;
 }
 
@@ -92,6 +100,10 @@ void HWR_StartBatching(void)
 // Doing this was easier than getting a texture pointer to HWR_ProcessPolygon.
 void HWR_SetCurrentTexture(GLMipmap_t *texture)
 {
+#ifdef HAVE_NATIVE_VULKAN
+    if (rendermode == render_opengl)
+        VK_PreloadLevelTexture(texture);
+#endif
     if (currently_batching)
     {
         current_texture = texture;
@@ -123,6 +135,8 @@ void HWR_ProcessPolygon(FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUINT iNumPt
 				polygonArrayAllocSize, sizeof(UINT32), "polygon indices");
 			polygonScratchIndexArray = HWR_ReallocArray(polygonScratchIndexArray,
 				polygonArrayAllocSize, sizeof(UINT32), "polygon sort scratch indices");
+			polygonSortKeys = HWR_ReallocArray(polygonSortKeys,
+				polygonArrayAllocSize, sizeof(UINT32), "polygon sort keys");
 		}
 
 		if ((UINT64)unsortedVertexArraySize + (UINT64)iNumPts > INT32_MAX)
@@ -156,11 +170,11 @@ void HWR_ProcessPolygon(FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUINT iNumPt
 #define DIGEST(h, x) h ^= (x); h *= 0x01000193
 			if (current_texture)
 			{
-				DIGEST(hash, current_texture->downloaded);
+				DIGEST(hash, HWR_TextureHandle(current_texture));
 			}
 			DIGEST(hash, PolyFlags);
 			DIGEST(hash, pSurf->PolyColor.rgba);
-			if (cv_glshaders.value && gl_shadersavailable)
+			if (batching_shaders)
 			{
 				DIGEST(hash, shader_target);
 				DIGEST(hash, pSurf->TintColor.rgba);
@@ -222,40 +236,43 @@ static void HWR_RadixSortPolygonIndices(void)
 {
 	UINT32 *source = polygonIndexArray;
 	UINT32 *destination = polygonScratchIndexArray;
-	unsigned int pass;
+	UINT32 counts[4][256] = {{0}};
+	const UINT32 first = (UINT32)polygonArray[0].hash ^ 0x80000000u;
+	UINT32 differing_bits = 0;
 
-	for (pass = 0; pass < 4; pass++)
+	// Read the large polygon records once. The scatter passes use the compact keys.
+	for (int i = 0; i < polygonArraySize; i++)
 	{
-		size_t counts[256] = {0};
-		size_t offsets[256];
-		const unsigned int shift = pass * 8;
-		int i;
-
-		for (i = 0; i < polygonArraySize; i++)
-		{
-			const UINT32 key = ((UINT32)polygonArray[source[i]].hash) ^ 0x80000000u;
-			counts[(key >> shift) & 0xffu]++;
-		}
-
-		offsets[0] = 0;
-		for (i = 1; i < 256; i++)
-			offsets[i] = offsets[i - 1] + counts[i - 1];
-
-		for (i = 0; i < polygonArraySize; i++)
-		{
-			const UINT32 index = source[i];
-			const UINT32 key = ((UINT32)polygonArray[index].hash) ^ 0x80000000u;
-			destination[offsets[(key >> shift) & 0xffu]++] = index;
-		}
-
-		{
-			UINT32 *swap = source;
-			source = destination;
-			destination = swap;
-		}
+		const UINT32 key = (UINT32)polygonArray[i].hash ^ 0x80000000u;
+		polygonSortKeys[i] = key;
+		differing_bits |= key ^ first;
+		counts[0][key & 0xffu]++;
+		counts[1][(key >> 8) & 0xffu]++;
+		counts[2][(key >> 16) & 0xffu]++;
+		counts[3][key >> 24]++;
 	}
 
+	for (unsigned pass = 0; pass < 4; pass++)
+	{
+		const unsigned shift = pass * 8;
+		if (!(differing_bits & (0xffu << shift)))
+			continue;
 
+		UINT32 offsets[256];
+		offsets[0] = 0;
+		for (unsigned i = 1; i < 256; i++)
+			offsets[i] = offsets[i - 1] + counts[pass][i - 1];
+
+		for (int i = 0; i < polygonArraySize; i++)
+		{
+			const UINT32 index = source[i];
+			destination[offsets[(polygonSortKeys[index] >> shift) & 0xffu]++] = index;
+		}
+
+		UINT32 *swap = source;
+		source = destination;
+		destination = swap;
+	}
 
 	if (source != polygonIndexArray)
 		memcpy(polygonIndexArray, source, polygonArraySize * sizeof(UINT32));
@@ -291,6 +308,10 @@ void HWR_RenderBatches(void)
 	currently_batching = false;// no longer collecting batches
 	if (!polygonArraySize)
 		return;// nothing to draw
+#if defined(_WIN32) && defined(HAVE_SDL)
+	if (rendermode == render_vulkan)
+		VK_BatchVertices(unsortedVertexArray, unsortedVertexArraySize);
+#endif
 	// init stats vars
 	ps_hw_numpolys.value.i += polygonArraySize;
 	ps_hw_numshaders.value.i++;
@@ -333,7 +354,7 @@ void HWR_RenderBatches(void)
 
 	// set state for first batch
 
-	if (cv_glshaders.value && gl_shadersavailable)
+	if (batching_shaders)
 	{
 		HWD.pfnSetShader(currentShader);
 	}
@@ -415,7 +436,7 @@ void HWR_RenderBatches(void)
 				nextSurfaceInfo = polygonArray[nextIndex].surf;
 				if (nextPolyFlags & PF_NoTexture)
 					nextTexture = 0;
-				if (currentShader != nextShader && cv_glshaders.value && gl_shadersavailable)
+				if (currentShader != nextShader && batching_shaders)
 				{
 					changeState = true;
 					changeShader = true;
@@ -430,7 +451,7 @@ void HWR_RenderBatches(void)
 					changeState = true;
 					changePolyFlags = true;
 				}
-				if (cv_glshaders.value && gl_shadersavailable)
+				if (batching_shaders)
 				{
 					if (currentSurfaceInfo.PolyColor.rgba != nextSurfaceInfo.PolyColor.rgba ||
 						currentSurfaceInfo.TintColor.rgba != nextSurfaceInfo.TintColor.rgba ||

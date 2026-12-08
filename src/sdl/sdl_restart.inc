@@ -62,20 +62,14 @@ static boolean I_RestartAppendArg(wchar_t *line, size_t capacity, const char *ar
 }
 #endif
 
-boolean I_RestartForServer(const char *address)
+static boolean I_RestartGame(const char *targetPath, boolean joining)
 {
-	size_t i;
-	if (!address || !*address || strlen(address) >= 96) return false;
-	for (i = 0; address[i]; i++)
-	{
-		unsigned char ch = (unsigned char)address[i];
-		if (!((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z')
-			|| (ch >= 'a' && ch <= 'z') || strchr(".:-[]%_", ch))) return false;
-	}
 #ifdef __ANDROID__
+	if (!joining)
+		return false;
 	{
-		JNIEnv *env = (JNIEnv *)SDL_AndroidGetJNIEnv();
-		jobject activity = (jobject)SDL_AndroidGetActivity();
+		JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+		jobject activity = (jobject)SDL_GetAndroidActivity();
 		jclass cls;
 		jmethodID method;
 		jstring target;
@@ -83,7 +77,7 @@ boolean I_RestartForServer(const char *address)
 		if (!env || !activity) return false;
 		cls = (*env)->GetObjectClass(env, activity);
 		method = (*env)->GetMethodID(env, cls, "prepareCleanRestart", "(Ljava/lang/String;)Z");
-		target = (*env)->NewStringUTF(env, address);
+		target = (*env)->NewStringUTF(env, targetPath);
 		if (method && target) result = (*env)->CallBooleanMethod(env, activity, method, target);
 		if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); result = JNI_FALSE; }
 		if (target) (*env)->DeleteLocalRef(env, target);
@@ -98,6 +92,7 @@ boolean I_RestartForServer(const char *address)
 		char logfile[MAX_WADPATH];
 		INT32 count = 0;
 #ifdef _WIN32
+		size_t i;
 		wchar_t executable[4096], line[16384] = {0};
 		char utf8exe[12288];
 		STARTUPINFOW startup;
@@ -124,7 +119,13 @@ boolean I_RestartForServer(const char *address)
 		args[count++] = "-noendtxt";
 		if (home) { args[count++] = "-home"; args[count++] = home; }
 		args[count++] = "-config"; args[count++] = configfile;
-		args[count++] = rendermode == render_opengl ? "-opengl" : "-software";
+		if (chosenrendermode != render_none && rendermode == chosenrendermode)
+		{
+			if (rendermode == render_vulkan)
+				args[count++] = "-vulkan";
+			else
+				args[count++] = rendermode == render_opengl ? "-opengl" : "-software";
+		}
 		if (M_CheckParm("-noaudio")) args[count++] = "-noaudio";
 		if (M_CheckParm("-nosound")) args[count++] = "-nosound";
 		if (M_CheckParm("-nomusic")) args[count++] = "-nomusic";
@@ -139,7 +140,8 @@ boolean I_RestartForServer(const char *address)
 				old, parentpid, (unsigned long long)time(NULL)) >= (int)sizeof logfile) return false;
 			args[count++] = "-logfile"; args[count++] = logfile;
 		}
-		args[count++] = "+connect"; args[count++] = address;
+		args[count++] = joining ? "+connect" : "+exec";
+		args[count++] = targetPath;
 		args[count] = NULL;
 #ifdef _WIN32
 		for (i = 0; i < (size_t)count; i++)
@@ -174,4 +176,21 @@ boolean I_RestartForServer(const char *address)
 #else
 	return false;
 #endif
+}
+
+boolean I_RestartForServer(const char *address)
+{
+	if (!address || !*address || strlen(address) >= 96
+		|| address[strspn(address, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.:-[]%_")])
+		return false;
+	return I_RestartGame(address, true);
+}
+
+boolean I_RestartForPreset(const char *path)
+{
+	if (!path || !*path || *path == '+' || *path == '-'
+		|| strlen(path) >= MAX_WADPATH || strpbrk(path, "\"\r\n")
+		|| !D_IsPathAllowed(path))
+		return false;
+	return I_RestartGame(path, false);
 }

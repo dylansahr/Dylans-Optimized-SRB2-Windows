@@ -19,6 +19,7 @@
 #include "r_state.h" // fadecolormap
 #include "r_draw.h" // transtable
 #include "r_data.h"
+#include "r_main.h"
 #include "p_pspr.h" // tr_transxxx
 #include "p_local.h"
 #include "st_stuff.h"
@@ -26,6 +27,7 @@
 #include "z_zone.h"
 
 #include "i_time.h"
+#include "i_sound.h"
 #include "i_system.h"
 #include "i_threads.h"
 #include "m_menu.h"
@@ -104,6 +106,22 @@ static UINT8 *wipe_scr_start; //screen 3
 static UINT8 *wipe_scr_end; //screen 4
 static UINT8 *wipe_scr; //screen 0 (main drawing)
 static fixed_t paldiv = 0;
+static RGBA_t *wipe_rgb_frames;
+static size_t wipe_rgb_pixels;
+static boolean wipe_rgb_active;
+#endif
+
+boolean F_UseSoftwareRGBWipe(void)
+{
+#if !defined(NOWIPE) && defined(HAVE_SDL)
+	return rendermode == render_soft && cv_swsmoothfades.value && pLocalPalette
+		&& vid.bpp == 1 && vid.rowbytes == (size_t)vid.width;
+#else
+	return false;
+#endif
+}
+
+#ifndef NOWIPE
 
 /** Create fademask_t from lump
   *
@@ -127,7 +145,6 @@ static fademask_t *F_GetFadeMask(UINT8 masknum, UINT8 scrnnum) {
 	if (lumpnum == LUMPERROR)
 		goto freemask;
 
-	lump = W_CacheLumpNum(lumpnum, PU_CACHE);
 	lsize = W_LumpLength(lumpnum);
 	switch (lsize)
 	{
@@ -153,6 +170,13 @@ static fademask_t *F_GetFadeMask(UINT8 masknum, UINT8 scrnnum) {
 		case 0: // end marker (not bad!, but still need clearing)
 			goto freemask;
 	}
+#ifdef HWRENDER
+	// The hardware backend prepares its own texture from this lump.
+	if (VID_IsHardwareRenderer(rendermode))
+		return &fm;
+#endif
+
+	lump = W_CacheLumpNum(lumpnum, PU_CACHE);
 	if (lsize != fm.size)
 		fm.mask = Z_Realloc(fm.mask, lsize, PU_STATIC, NULL);
 	fm.size = lsize;
@@ -163,7 +187,9 @@ static fademask_t *F_GetFadeMask(UINT8 masknum, UINT8 scrnnum) {
 	{
 		// Determine pixel to use from fademask
 		pcolor = &pMasterPalette[*lump++];
-		if (wipestyle == WIPESTYLE_COLORMAP)
+		if (wipe_rgb_active)
+			*mask++ = pcolor->s.red;
+		else if (wipestyle == WIPESTYLE_COLORMAP)
 			*mask++ = pcolor->s.red / FADECOLORMAPDIV;
 		else
 			*mask++ = FixedDiv((pcolor->s.red+1)<<FRACBITS, paldiv)>>FRACBITS;
@@ -426,6 +452,54 @@ static void F_DoColormapWipe(fademask_t *fademask, UINT8 *colormap)
 		free(scrypos);
 	}
 }
+
+static void F_DoSoftwareRGBWipe(const fademask_t *fade)
+{
+	RGBA_t *colors = wipe_rgb_frames + 2 * wipe_rgb_pixels;
+	UINT16 xedges[641]; // Largest supported mask is 640x400.
+	UINT32 xpos = 0, ypos = 0;
+	for (UINT16 x = 0; x < fade->width; x++, xpos += fade->xscale)
+		xedges[x] = xpos >> FRACBITS;
+	xedges[fade->width] = (UINT16)vid.width;
+
+	const UINT8 *mask = fade->mask;
+	for (UINT16 my = 0; my < fade->height; my++)
+	{
+		const INT32 top = ypos >> FRACBITS;
+		ypos += fade->yscale;
+		const INT32 bottom = my + 1 == fade->height ? vid.height : (INT32)(ypos >> FRACBITS);
+		for (INT32 y = top; y < bottom; y++)
+		{
+			const size_t row = (size_t)y * vid.width;
+			const RGBA_t *start = wipe_rgb_frames + row;
+			const RGBA_t *end = start + wipe_rgb_pixels;
+			for (UINT16 mx = 0; mx < fade->width; mx++)
+			{
+				const UINT16 first = xedges[mx], last = xedges[mx + 1];
+				const UINT32 alpha = mask[mx];
+				const UINT8 *indices = alpha < 128 ? wipe_scr_start : wipe_scr_end;
+				memcpy(wipe_scr + row + first, indices + row + first, last - first);
+				if (alpha == 0 || alpha == 255)
+				{
+					const RGBA_t *source = alpha == 0 ? start : end;
+					memcpy(colors + row + first, source + first, (last - first) * sizeof *source);
+					continue;
+				}
+
+				for (UINT16 x = first; x < last; x++)
+				{
+					const RGBA_t a = start[x], b = end[x];
+					colors[row + x] = (RGBA_t){.s = {
+						(a.s.red * (255 - alpha) + b.s.red * alpha + 127) / 255,
+						(a.s.green * (255 - alpha) + b.s.green * alpha + 127) / 255,
+						(a.s.blue * (255 - alpha) + b.s.blue * alpha + 127) / 255, 255}};
+				}
+			}
+		}
+		mask += fade->width;
+	}
+	V_ExchangeSoftwareColors(colors);
+}
 #endif
 
 /** Save the "before" screen of a wipe.
@@ -433,6 +507,18 @@ static void F_DoColormapWipe(fademask_t *fademask, UINT8 *colormap)
 void F_WipeStartScreen(void)
 {
 #ifndef NOWIPE
+	wipe_rgb_pixels = 0;
+	if (F_UseSoftwareRGBWipe())
+	{
+		const size_t pixels = (size_t)vid.width * vid.height;
+		RGBA_t *frames = realloc(wipe_rgb_frames, 3 * pixels * sizeof *frames);
+		if (frames)
+		{
+			wipe_rgb_frames = frames;
+			wipe_rgb_pixels = pixels;
+			V_CopySoftwareFrameColors(frames);
+		}
+	}
 	V_BeginSoftwareFrame(false);
 #ifdef HWRENDER
 	if(rendermode != render_soft)
@@ -460,6 +546,10 @@ void F_WipeEndScreen(void)
 #endif
 	wipe_scr_end = screens[4];
 	I_ReadScreen(wipe_scr_end);
+	if (wipe_rgb_pixels == (size_t)vid.width * vid.height && wipe_rgb_pixels)
+		V_CopySoftwareFrameColors(wipe_rgb_frames + wipe_rgb_pixels);
+	else
+		wipe_rgb_pixels = 0;
 	V_DrawBlock(0, 0, 0, vid.width, vid.height, wipe_scr_start);
 #endif
 }
@@ -512,10 +602,8 @@ boolean F_TryColormapFade(UINT8 wipecolor)
 #ifndef NOWIPE
 	if (F_ShouldColormapFade())
 	{
-#ifdef HWRENDER
-		if (rendermode == render_opengl)
+		if (VID_IsHardwareRenderer(rendermode) || wipe_rgb_pixels)
 			F_WipeColorFill(wipecolor);
-#endif
 		return true;
 	}
 	else
@@ -545,6 +633,8 @@ static void F_RunWipeInternal(UINT8 wipetype, boolean drawMenu, boolean precache
 
 	// Init the wipe
 	F_DecideWipeStyle();
+	wipe_rgb_active = rendermode == render_soft && wipe_rgb_pixels
+		&& wipe_rgb_pixels == (size_t)vid.width * vid.height;
 	WipeInAction = true;
 	wipe_scr = screens[0];
 
@@ -557,6 +647,10 @@ static void F_RunWipeInternal(UINT8 wipetype, boolean drawMenu, boolean precache
 		fmask = F_GetFadeMask(wipetype, wipeframe++);
 		if (!fmask)
 			break;
+
+#ifdef HAVE_ARCHIVE_RENDER_PRECACHE
+		W_RunRenderPrecache();
+#endif
 
 		// wait loop
 		while (!((nowtime = I_GetTime()) - lastwipetic))
@@ -578,10 +672,15 @@ static void F_RunWipeInternal(UINT8 wipetype, boolean drawMenu, boolean precache
 		lastwipetic = nowtime;
 
 		// Wipe styles
-		if (wipestyle == WIPESTYLE_COLORMAP)
+		if (wipe_rgb_active)
+		{
+			F_DoSoftwareRGBWipe(fmask);
+			F_WipeStageTitle();
+		}
+		else if (wipestyle == WIPESTYLE_COLORMAP)
 		{
 #ifdef HWRENDER
-			if (rendermode == render_opengl)
+			if (VID_IsHardwareRenderer(rendermode))
 			{
 				// send in the wipe type and wipe frame because we need to cache the graphic
 				HWR_DoWipe(wipetype, wipeframe-1);
@@ -601,7 +700,7 @@ static void F_RunWipeInternal(UINT8 wipetype, boolean drawMenu, boolean precache
 		else
 		{
 #ifdef HWRENDER
-			if (rendermode == render_opengl)
+			if (VID_IsHardwareRenderer(rendermode))
 			{
 				// send in the wipe type and wipe frame because we need to cache the graphic
 				HWR_DoWipe(wipetype, wipeframe-1);
@@ -612,6 +711,8 @@ static void F_RunWipeInternal(UINT8 wipetype, boolean drawMenu, boolean precache
 		}
 
 		I_OsPolling();
+		// The main loop does not update music fades during a blocking wipe.
+		I_UpdateSound();
 		I_UpdateNoBlit();
 
 		if (drawMenu)
@@ -633,6 +734,12 @@ static void F_RunWipeInternal(UINT8 wipetype, boolean drawMenu, boolean precache
 		NetKeepAlive(); // Update the network so we don't cause timeouts
 	}
 
+	if (wipe_rgb_active)
+		V_ExchangeSoftwareColors(NULL);
+	free(wipe_rgb_frames);
+	wipe_rgb_frames = NULL;
+	wipe_rgb_pixels = 0;
+	wipe_rgb_active = false;
 	WipeInAction = false;
 	WipeStageTitle = false;
 #endif

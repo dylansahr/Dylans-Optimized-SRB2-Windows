@@ -136,6 +136,9 @@ typedef struct wadfile_s
 	aatree_t *startfolders;
 	aatree_t *endfolders;
 	aatree_t *fullnamelumps;
+	UINT16 *shortname_buckets;
+	UINT16 *shortname_next;
+	UINT32 shortname_mask;
 	UINT16 numlumps; // this wad's number of resources
 	UINT16 foldercount; // folder count
 	FILE *handle;
@@ -144,6 +147,11 @@ typedef struct wadfile_s
 
 	boolean important; // also network - !W_VerifyNMUSlumps
 } wadfile_t;
+
+// Inspect a ZIP without registering it as a loaded game add-on.
+boolean W_OpenLocalZip(const char *filename, wadfile_t *archive);
+void W_CloseLocalZip(wadfile_t *archive);
+size_t W_ReadLocalZipLump(wadfile_t *archive, UINT16 lump, void *dest);
 
 #define WADFILENUM(lumpnum) (UINT16)((lumpnum)>>16) // wad file number in upper word
 #define LUMPNUM(lumpnum) (UINT16)((lumpnum)&0xFFFF) // lump number for this pwad
@@ -243,6 +251,23 @@ boolean W_IsPatchCachedPwad(UINT16 wad, UINT16 lump, void *ptr);
 void *W_CacheLumpName(const char *name, INT32 tag);
 void *W_CachePatchName(const char *name, INT32 tag);
 void *W_CachePatchLongName(const char *name, INT32 tag);
+void *W_CacheHUDPatchLongName(const char *name);
+void *W_CacheHardwareSprite(lumpnum_t lump);
+boolean W_PatchReady(void *patch);
+
+#if defined(_WIN32) && defined(HAVE_SDL) && defined(HWRENDER) && defined(HAVE_THREADS) && defined(HAVE_ZLIB) && defined(HAVE_PNG) && !defined(NO_PNG_LUMPS)
+#define HAVE_ARCHIVE_RENDER_PRECACHE
+typedef enum
+{
+	RENDER_ASSET_UNAVAILABLE, RENDER_ASSET_PENDING, RENDER_ASSET_READY
+} render_precache_state_t;
+render_precache_state_t W_PrecacheRenderAsset(lumpnum_t lump, boolean png);
+void W_BeginRenderPrecacheFrame(void);
+struct decoded_png_s;
+boolean W_TakePrecachedPNG(lumpnum_t lump, struct decoded_png_s *image);
+UINT8 *W_TakePrecachedModel(lumpnum_t lump, size_t *size);
+void W_RunRenderPrecache(void);
+#endif
 
 void *W_CachePatchNumPwad(UINT16 wad, UINT16 lump, INT32 tag);
 void *W_CachePatchNum(lumpnum_t lumpnum, INT32 tag);

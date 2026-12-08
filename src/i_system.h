@@ -63,11 +63,14 @@ void I_ReportFrameHitch(precise_t started, precise_t finished);
 
 void I_ReportRemoteExit(const char *playername, INT32 node, boolean timedout,
 	UINT32 ping_tics);
+#else
+#define I_SetCrashContext(context) ((void)0)
 #endif
 
 #ifdef HAVE_SDL
 
 boolean I_RestartForServer(const char *address);
+boolean I_RestartForPreset(const char *path);
 void I_WaitForRestart(void);
 #endif
 
@@ -351,6 +354,10 @@ const CPUInfoFlags *I_CPUInfo(void);
 		\return path to main WAD
 */
 const char *I_LocateWad(void);
+
+#if defined(_WIN32) && defined(HAVE_SDL)
+const char *I_OptimizedInstallDirectory(void);
+#endif
 
 /**	\brief First Joystick's events
 */
