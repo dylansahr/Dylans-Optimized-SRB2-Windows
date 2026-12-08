@@ -1,5 +1,6 @@
 // Textured CPU models share the Software renderer's world clipping and sprite ordering.
 #include "hardware/hw_modelinterp.h"
+#include "hardware/hw_md3load.h"
 
 typedef struct
 {
@@ -15,7 +16,8 @@ typedef struct
 {
 	sw_model_vertex_t view;
 	sw_model_screenvertex_t screen;
-	boolean valid, in_front;
+	boolean valid;
+	UINT8 outside;
 } sw_model_meshvertex_t;
 
 typedef struct
@@ -31,7 +33,7 @@ typedef struct
 	const UINT8 *translation;
 	const lighttable_t *colormap;
 	const vissprite_t *sprite;
-	boolean opaque, reverse_winding, rgb_lighting;
+	boolean opaque, reverse_winding, rgb_lighting, deferred_color;
 	RGBA_t light;
 	RGBA_t *colors;
 	sw_model_pixel_t *pixels;
@@ -57,11 +59,13 @@ typedef struct
 	size_t count;
 } sw_model_batch_t;
 
-enum { MODEL_ROWS_PER_JOB = 32 };
+enum { MODEL_ROWS_PER_JOB = 32, MODEL_CLIP_VERTICES = 6 };
+enum { MODEL_CLIP_NEAR = 1, MODEL_CLIP_BELOW = 2, MODEL_CLIP_ABOVE = 4 };
 
-static boolean R_CacheModelBounds(md2_t *definition)
+static boolean R_CacheModelBounds(md2_t *definition, INT32 first, INT32 next)
 {
-	if (definition->software_bounds.ready)
+	if (definition->software_bounds.ready && definition->software_bounds.frame == first
+		&& definition->software_bounds.next == next)
 		return definition->software_bounds.valid;
 
 	for (INT32 axis = 0; axis < 3; axis++)
@@ -75,14 +79,18 @@ static boolean R_CacheModelBounds(md2_t *definition)
 	{
 		const mesh_t *mesh = &model->meshes[i];
 		const boolean tiny = mesh->tinyframes != NULL;
-		if ((!tiny && !mesh->frames) || mesh->numTriangles <= 0
+		if ((!tiny && !mesh->frames) || mesh->numTriangles <= 0 || mesh->numFrames <= 0
 			|| mesh->numTriangles > INT32_MAX / 3 || mesh->numVertices <= 0)
 			continue;
 
 		const INT32 count = tiny ? mesh->numVertices : mesh->numTriangles * 3;
 		const float unit = tiny ? 1.0f / 64.0f : 1.0f;
-		for (INT32 frame = 0; frame < mesh->numFrames; frame++)
+		const INT32 start = first % mesh->numFrames;
+		const INT32 end = next >= 0 ? next % mesh->numFrames : start;
+		const INT32 frames[2] = {start, end};
+		for (INT32 i_frame = 0; i_frame < (start == end ? 1 : 2); i_frame++)
 		{
+			const INT32 frame = frames[i_frame];
 			const short *small = tiny ? mesh->tinyframes[frame].vertices : NULL;
 			const float *large = tiny ? NULL : mesh->frames[frame].vertices;
 			if (!small && !large)
@@ -101,6 +109,8 @@ static boolean R_CacheModelBounds(md2_t *definition)
 			}
 		}
 	}
+	definition->software_bounds.frame = first;
+	definition->software_bounds.next = next;
 	definition->software_bounds.ready = true;
 	definition->software_bounds.valid =
 		definition->software_bounds.min[0] <= definition->software_bounds.max[0]
@@ -127,7 +137,7 @@ static boolean R_ProjectSoftwareModel(sw_model_pose_t *pose, md2_t *definition, 
 	if (R_SoftwareModelAssetsPending(definition))
 		return false;
 #endif
-	if (!R_LoadModelGeometry(definition) || !R_CacheModelBounds(definition))
+	if (!R_LoadModelGeometry(definition))
 		return false;
 
 	modelanimation_t anim;
@@ -135,7 +145,8 @@ static boolean R_ProjectSoftwareModel(sw_model_pose_t *pose, md2_t *definition, 
 	const float scale = definition->scale * 0.5f * FIXED_TO_FLOAT(interp->scale);
 	const float xs = FIXED_TO_FLOAT(interp->spritexscale);
 	const float ys = FIXED_TO_FLOAT(interp->spriteyscale);
-	if (!isfinite(scale) || scale <= 0 || xs <= 0 || ys <= 0 || anim.frame < 0)
+	if (!isfinite(scale) || scale <= 0 || xs <= 0 || ys <= 0 || anim.frame < 0
+		|| !R_CacheModelBounds(definition, anim.frame, anim.next))
 		return false;
 
 	pose->definition = definition;
@@ -196,7 +207,7 @@ static boolean R_ProjectSoftwareModel(sw_model_pose_t *pose, md2_t *definition, 
 
 	float xmin = FLT_MAX, xmax = -FLT_MAX, ymin = FLT_MAX, ymax = -FLT_MAX;
 	float zmin = FLT_MAX, zmax = -FLT_MAX;
-	boolean in_front = false, intersects_near_plane = false;
+	float min_depth = FLT_MAX, max_depth = 0.0f;
 	for (INT32 i = 0; i < 8; i++)
 	{
 		const float x = i & 1 ? definition->software_bounds.max[0] : definition->software_bounds.min[0];
@@ -205,8 +216,8 @@ static boolean R_ProjectSoftwareModel(sw_model_pose_t *pose, md2_t *definition, 
 		const sw_model_vertex_t p = R_ModelViewVertex(pose, x, y, z, 0, 0);
 		if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z))
 			return false;
-		in_front |= p.z >= pose->near_plane;
-		intersects_near_plane |= p.z < pose->near_plane;
+		min_depth = min(min_depth, p.z);
+		max_depth = max(max_depth, p.z);
 		const float invz = 1.0f / max(pose->near_plane, p.z);
 		const float sx = pose->cx + p.x * (pose->fx * invz);
 		const float sy = pose->cy - p.y * (pose->fy * invz);
@@ -217,41 +228,50 @@ static boolean R_ProjectSoftwareModel(sw_model_pose_t *pose, md2_t *definition, 
 		zmin = min(zmin, p.y);
 		zmax = max(zmax, p.y);
 	}
-	if (in_front && intersects_near_plane)
+	if (max_depth >= pose->near_plane && min_depth < pose->near_plane)
 	{
 		xmin = portalclipstart;
 		xmax = portalclipend - 1;
 		ymin = 0;
 		ymax = viewheight - 1;
 	}
-	if (!in_front || xmax < portalclipstart || xmin >= portalclipend || ymax < 0 || ymin >= viewheight)
+	if (max_depth < pose->near_plane || xmax < portalclipstart || xmin >= portalclipend || ymax < 0 || ymin >= viewheight)
 		return false;
 
 	pose->left = (INT32)max(portalclipstart, floorf(xmin));
 	pose->right = (INT32)min(portalclipend - 1, ceilf(xmax));
 	pose->top = (INT32)max(0, floorf(ymin));
 	pose->bottom = (INT32)min(viewheight - 1, ceilf(ymax));
+	pose->min_depth = max(min_depth, pose->near_plane);
+	pose->max_depth = max_depth;
 	pose->world_bottom = (fixed_t)max(INT32_MIN, min(INT32_MAX, (double)zmin * FRACUNIT + viewz));
 	pose->world_top = (fixed_t)max(INT32_MIN, min(INT32_MAX, (double)zmax * FRACUNIT + viewz));
 	return true;
 }
 
-static INT32 R_ClipModelTriangle(sw_model_vertex_t clipped[4], const sw_model_vertex_t points[3], float near_plane)
+// Clip in view space so a waterline or light boundary stays on its own plane
+// at every depth of the model.
+static INT32 R_ClipModelPolygon(sw_model_vertex_t *out, const sw_model_vertex_t *in,
+	INT32 vertices, float plane, UINT8 side)
 {
 	INT32 count = 0;
-	for (INT32 i = 0; i < 3; i++)
+	for (INT32 i = 0; i < vertices; i++)
 	{
-		const sw_model_vertex_t a = points[i];
-		const sw_model_vertex_t b = points[(i + 1) % 3];
-
-		if (a.z >= near_plane)
-			clipped[count++] = a;
-
-		if ((a.z >= near_plane) != (b.z >= near_plane))
+		const sw_model_vertex_t a = in[i];
+		const sw_model_vertex_t b = in[(i + 1) % vertices];
+		const float from = side == MODEL_CLIP_NEAR ? a.z : a.y;
+		const float to = side == MODEL_CLIP_NEAR ? b.z : b.y;
+		const boolean a_inside = side == MODEL_CLIP_ABOVE ? from <= plane : from >= plane;
+		const boolean b_inside = side == MODEL_CLIP_ABOVE ? to <= plane : to >= plane;
+		if (a_inside)
+			out[count++] = a;
+		if (a_inside != b_inside)
 		{
-			const float t = (near_plane - a.z) / (b.z - a.z);
-			clipped[count++] = (sw_model_vertex_t){
-				a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), near_plane,
+			const float t = (plane - from) / (to - from);
+			out[count++] = (sw_model_vertex_t){
+				a.x + t * (b.x - a.x),
+				side == MODEL_CLIP_NEAR ? a.y + t * (b.y - a.y) : plane,
+				side == MODEL_CLIP_NEAR ? plane : a.z + t * (b.z - a.z),
 				a.u + t * (b.u - a.u), a.v + t * (b.v - a.v)
 			};
 		}
@@ -373,8 +393,13 @@ static void R_RasterModelTriangleRows(const sw_model_draw_t *draw, const sw_mode
 			if (!(texel & 0xff00))
 				continue;
 
-			const UINT8 index = (UINT8)texel;
 			pixel->depth = depth;
+			if (draw->rgba && (!draw->opaque || draw->deferred_color))
+			{
+				pixel->pending = (UINT32)sample;
+				continue;
+			}
+			const UINT8 index = (UINT8)texel;
 			const UINT8 raw = draw->translation ? draw->translation[index] : index;
 			const UINT8 color = draw->colormap[raw];
 			if (draw->opaque)
@@ -393,7 +418,7 @@ static void R_RasterModelTriangleRows(const sw_model_draw_t *draw, const sw_mode
 			}
 			else
 			{
-				pixel->pending = draw->rgba ? (UINT32)sample : color;
+				pixel->pending = color;
 			}
 		}
 	}
@@ -444,6 +469,9 @@ static void R_DrawSoftwareModelMesh(const sw_model_pose_t *pose, mesh_t *mesh, s
 		return;
 
 	const float unit = tiny ? 1.0f / 64.0f : 1.0f;
+	const vissprite_t *sprite = batch->draw->sprite;
+	const float lower = (sprite->cut & SC_BOTTOM) ? (float)((INT64)sprite->gz - viewz) / FRACUNIT : -FLT_MAX;
+	const float upper = (sprite->cut & SC_TOP) ? (float)((INT64)sprite->gzt - viewz) / FRACUNIT : FLT_MAX;
 	for (size_t i = 0; i < count; i++)
 	{
 		float xyz[3];
@@ -460,8 +488,9 @@ static void R_DrawSoftwareModelMesh(const sw_model_pose_t *pose, mesh_t *mesh, s
 		const sw_model_vertex_t p = vertex->view;
 		vertex->valid = isfinite(p.x) && isfinite(p.y) && isfinite(p.z)
 			&& isfinite(p.u) && isfinite(p.v);
-		vertex->in_front = p.z >= pose->near_plane;
-		if (vertex->valid && vertex->in_front)
+		vertex->outside = (p.z < pose->near_plane ? MODEL_CLIP_NEAR : 0)
+			| (p.y < lower ? MODEL_CLIP_BELOW : 0) | (p.y > upper ? MODEL_CLIP_ABOVE : 0);
+		if (vertex->valid && !vertex->outside)
 			vertex->screen = R_ModelScreenVertex(pose, p);
 	}
 
@@ -477,29 +506,70 @@ static void R_DrawSoftwareModelMesh(const sw_model_pose_t *pose, mesh_t *mesh, s
 		if (!a->valid || !b->valid || !c->valid)
 			continue;
 
-		if (a->in_front && b->in_front && c->in_front)
+		const UINT8 outside = a->outside | b->outside | c->outside;
+		if (!outside)
 		{
 			R_SubmitModelTriangle(batch, a->screen, b->screen, c->screen);
 			continue;
 		}
-		if (!a->in_front && !b->in_front && !c->in_front)
+		if (a->outside & b->outside & c->outside)
 			continue;
 
-		const sw_model_vertex_t input[3] = {a->view, b->view, c->view};
-		sw_model_vertex_t clipped[4];
-		sw_model_screenvertex_t screen[4];
-		const INT32 points = R_ClipModelTriangle(clipped, input, pose->near_plane);
-		for (INT32 j = 0; j < points; j++)
-			screen[j] = R_ModelScreenVertex(pose, clipped[j]);
-		for (INT32 j = 1; j + 1 < points; j++)
-			R_SubmitModelTriangle(batch, screen[0], screen[j], screen[j + 1]);
+		sw_model_vertex_t vertices_a[MODEL_CLIP_VERTICES] = {a->view, b->view, c->view};
+		sw_model_vertex_t vertices_b[MODEL_CLIP_VERTICES];
+		sw_model_vertex_t *input = vertices_a, *output = vertices_b;
+		const float planes[] = {pose->near_plane, lower, upper};
+		INT32 points = 3;
+		for (UINT8 plane = 0; plane < 3 && points >= 3; ++plane)
+		{
+			const UINT8 side = 1u << plane;
+			if (!(outside & side))
+				continue;
+			points = R_ClipModelPolygon(output, input, points, planes[plane], side);
+			sw_model_vertex_t *swap = input;
+			input = output;
+			output = swap;
+		}
+		if (points < 3)
+			continue;
+		const sw_model_screenvertex_t first = R_ModelScreenVertex(pose, input[0]);
+		sw_model_screenvertex_t previous = R_ModelScreenVertex(pose, input[1]);
+		for (INT32 j = 2; j < points; j++)
+		{
+			const sw_model_screenvertex_t current = R_ModelScreenVertex(pose, input[j]);
+			R_SubmitModelTriangle(batch, first, previous, current);
+			previous = current;
+		}
 	}
 }
 
 static void R_CompositeModelRows(const sw_model_draw_t *draw, INT32 top, INT32 bottom)
 {
 	if (draw->opaque)
+	{
+		if (!draw->deferred_color)
+			return;
+		// Shade the closest texel once after resolving opaque mesh overdraw.
+		for (INT32 y = top; y <= bottom; y++)
+		{
+			const size_t offset = (size_t)y * draw->pitch + draw->left;
+			UINT8 *dest = draw->indices + offset;
+			RGBA_t *output = draw->colors + offset;
+			const sw_model_pixel_t *row = draw->pixels + (size_t)(y - draw->top) * draw->stride;
+			for (INT32 x = 0; x < draw->stride; x++)
+			{
+				if (row[x].depth <= 0)
+					continue;
+				const UINT32 sample = row[x].pending;
+				const UINT8 raw = (UINT8)draw->texture[sample];
+				const UINT8 lit = draw->colormap[raw];
+				output[x] = R_ModelTextureColor(draw, sample, raw, lit);
+				output[x].s.alpha = 255;
+				dest[x] = lit;
+			}
+		}
 		return;
+	}
 	const UINT8 *blend = draw->sprite->transmap;
 	const softwareblend_t effect = R_GetSoftwareBlend(blend);
 	for (INT32 y = top; y <= bottom; y++)
@@ -535,7 +605,7 @@ static void R_CompositeModelRows(const sw_model_draw_t *draw, INT32 top, INT32 b
 }
 
 #if defined(HAVE_THREADS) && defined(HAVE_SDL)
-static sw_model_triangle_t *R_GetModelTriangleBuffer(const model_t *model, size_t pixels, INT32 rows)
+static sw_model_triangle_t *R_GetModelTriangleBuffer(const model_t *model, size_t pixels, INT32 rows, UINT16 cut)
 {
 	// Small models are cheaper to draw on the render thread, without a job queue.
 	if (pixels < 65536 || rows < 2 * MODEL_ROWS_PER_JOB || I_render_thread_count() <= 1)
@@ -557,8 +627,8 @@ static sw_model_triangle_t *R_GetModelTriangleBuffer(const model_t *model, size_
 	if (count < 512)
 		return NULL;
 
-	// A triangle clipped against the near plane can become two triangles.
-	count *= 2;
+	// Each clipping plane can add one vertex to a triangle.
+	count *= 2 + !!(cut & SC_TOP) + !!(cut & SC_BOTTOM);
 	if (count > capacity)
 	{
 		sw_model_triangle_t *expanded = realloc(triangles, count * sizeof *triangles);
@@ -603,6 +673,40 @@ static boolean R_DrawSoftwareModel(vissprite_t *spr)
 	static size_t capacity;
 	const sw_model_pose_t *pose = &spr->model;
 	sw_model_draw_t draw = {0};
+	draw.left = max(spr->x1, pose->left);
+	draw.right = min(spr->x2, pose->right);
+	draw.top = pose->top;
+	draw.bottom = pose->bottom;
+
+	// Bound the projected slice conservatively using the whole mesh's depth
+	// range. Wall columns still determine its exact visible pixels.
+	if (spr->cut & SC_TOP)
+	{
+		const float height = (float)((INT64)spr->gzt - viewz) / FRACUNIT;
+		const float depth = height >= 0 ? pose->min_depth : pose->max_depth;
+		const float top = pose->cy - height * (pose->fy / depth);
+		draw.top = (INT32)min(viewheight, max(draw.top, floorf(top) - 1));
+	}
+	if (spr->cut & SC_BOTTOM)
+	{
+		const float height = (float)((INT64)spr->gz - viewz) / FRACUNIT;
+		const float depth = height >= 0 ? pose->max_depth : pose->min_depth;
+		const float bottom = pose->cy - height * (pose->fy / depth);
+		draw.bottom = (INT32)max(-1, min(draw.bottom, ceilf(bottom) + 1));
+	}
+	if (draw.left > draw.right || draw.top > draw.bottom)
+		return true;
+	INT32 first_row = draw.bottom + 1, last_row = draw.top - 1;
+	for (INT32 x = draw.left; x <= draw.right; ++x)
+	{
+		first_row = min(first_row, spr->cliptop[x] + 1);
+		last_row = max(last_row, spr->clipbot[x] - 1);
+	}
+	draw.top = max(draw.top, first_row);
+	draw.bottom = min(draw.bottom, last_row);
+	if (draw.top > draw.bottom)
+		return true;
+
 	draw.texture = R_GetSoftwareModelTexture(pose->definition, spr->mobj, spr->color,
 		&draw.width, &draw.height, &draw.rgba);
 	if (!V_SoftwareWorldTrueColor())
@@ -629,17 +733,17 @@ static boolean R_DrawSoftwareModel(vissprite_t *spr)
 	draw.palette = draw.colors ? V_SoftwarePalette() : NULL;
 	draw.rgb_lighting = draw.colors && draw.rgba && cv_swlook.value;
 	if (draw.rgb_lighting)
-		draw.light = R_SoftwareModelLighting(spr->mobj, !(spr->renderflags & RF_NOCOLORMAPS));
+	{
+		// A mesh above the waterline uses the upper layer's light even when
+		// the object's hitbox and the other part of the mesh are underwater.
+		const fixed_t height = spr->cut & (SC_TOP | SC_BOTTOM)
+			? (fixed_t)(((INT64)spr->gz + spr->gzt) / 2)
+			: spr->mobj->z + spr->mobj->height;
+		draw.light = R_SoftwareModelLighting(spr->mobj, height, !(spr->renderflags & RF_NOCOLORMAPS));
+	}
 	draw.colormap = spr->colormap ? spr->colormap : colormaps;
 	if (spr->extra_colormap && !(spr->renderflags & RF_NOCOLORMAPS))
 		draw.colormap = spr->extra_colormap->colormap + (draw.colormap - colormaps);
-
-	draw.left = max(spr->x1, pose->left);
-	draw.right = min(spr->x2, pose->right);
-	draw.top = pose->top;
-	draw.bottom = pose->bottom;
-	if (draw.left > draw.right || draw.top > draw.bottom)
-		return true;
 
 	draw.stride = draw.right - draw.left + 1;
 	const size_t count = (size_t)draw.stride * (draw.bottom - draw.top + 1);
@@ -654,10 +758,12 @@ static boolean R_DrawSoftwareModel(vissprite_t *spr)
 
 	draw.pixels = pixels;
 	const model_t *model = pose->definition->model;
+	MD3_PrepareModelFrames(model, pose->frame, pose->nextframe);
 	sw_model_batch_t batch = {.draw = &draw};
 #if defined(HAVE_THREADS) && defined(HAVE_SDL)
 	const INT32 rows = draw.bottom - draw.top + 1;
-	batch.triangles = R_GetModelTriangleBuffer(model, count, rows);
+	batch.triangles = R_GetModelTriangleBuffer(model, count, rows, spr->cut);
+	draw.deferred_color = batch.triangles && draw.opaque && draw.rgba && draw.colors;
 #endif
 	if (!batch.triangles)
 		memset(pixels, 0, count * sizeof *pixels);

@@ -15,5 +15,6 @@
 
 // Load the Model
 model_t *MD3_LoadModel(const void *data, size_t size, int ztag, boolean useFloat);
+void MD3_PrepareModelFrames(const model_t *model, INT32 first, INT32 next);
 
 #endif

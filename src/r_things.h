@@ -175,6 +175,7 @@ typedef struct
 	struct md2_s *definition;
 	float origin[3], axes[3][3];
 	float cx, cy, fx, fy, near_plane;
+	float min_depth, max_depth;
 	float fraction;
 	INT32 frame, nextframe;
 	INT32 left, right, top, bottom;

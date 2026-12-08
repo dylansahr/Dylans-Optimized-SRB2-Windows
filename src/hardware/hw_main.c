@@ -3122,6 +3122,7 @@ static void HWR_RenderFFloorPlanes(subsector_t *sub, extrasubsector_t *xsub,
 
 			if (centerHeight <= locCeilingHeight &&
 			    centerHeight >= locFloorHeight &&
+			    !R_WaterBottomCovered(rover, gl_frontsector) &&
 			    ((viewz < bottomCullHeight && (rover->fofflags & FOF_BOTHPLANES || !(rover->fofflags & FOF_INVERTPLANES))) ||
 			     (viewz > bottomCullHeight && (rover->fofflags & FOF_BOTHPLANES || rover->fofflags & FOF_INVERTPLANES))))
 			{

@@ -84,6 +84,7 @@ void R_PlaneBounds(visplane_t *plane);
 void R_DrawSinglePlane(visplane_t *pl);
 boolean R_IsStockTitleMap(void);
 boolean R_IsTitleWaterPlane(INT32 flatnum);
+boolean R_WaterBottomCovered(const ffloor_t *water, sector_t *sector);
 
 // Calculates the slope vectors needed for tilted span drawing.
 void R_SetSlopePlane(pslope_t *slope, fixed_t xpos, fixed_t ypos, fixed_t zpos, fixed_t xoff, fixed_t yoff, angle_t angle, angle_t plangle);

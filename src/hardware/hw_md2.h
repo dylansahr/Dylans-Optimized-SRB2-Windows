@@ -42,6 +42,7 @@ typedef struct md2_s
 	struct
 	{
 		float min[3], max[3];
+		INT32 frame, next;
 		boolean ready, valid;
 	} software_bounds;
 } md2_t;
@@ -71,7 +72,7 @@ boolean R_AllowModel(mobj_t *mobj);
 void R_GetModelAnimation(md2_t *definition, mobj_t *mobj, modelanimation_t *animation);
 const UINT16 *R_GetSoftwareModelTexture(md2_t *definition, const mobj_t *mobj,
 	skincolornum_t color, INT32 *width, INT32 *height, const RGBA_t **rgba);
-RGBA_t R_SoftwareModelLighting(mobj_t *mobj, boolean use_colormap);
+RGBA_t R_SoftwareModelLighting(mobj_t *mobj, fixed_t height, boolean use_colormap);
 boolean HWR_DrawModel(gl_vissprite_t *spr);
 
 #define PLAYERMODELPREFIX "PLAYER"

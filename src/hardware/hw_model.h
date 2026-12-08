@@ -77,6 +77,7 @@ typedef struct mesh_s
 	int numFrames;
 	mdlframe_t *frames;
 	tinyframe_t *tinyframes;
+	struct md3frame_source_s *md3frames;
 	unsigned short *indices;
 
 

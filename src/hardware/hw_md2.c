@@ -22,6 +22,7 @@
 #include "../d_main.h"
 #include "../doomdef.h"
 #include "../doomstat.h"
+#include "../i_system.h"
 #include "../fastcmp.h"
 
 #ifdef HWRENDER
@@ -34,7 +35,6 @@
 #include "../r_fps.h"
 #include "../r_main.h"
 #include "../m_misc.h"
-#include "../md5.h"
 #include "../w_wad.h"
 #include "../z_zone.h"
 #include "../r_state.h"
@@ -43,6 +43,7 @@
 #include "../r_picformats.h"
 #include "../p_tick.h"
 #include "hw_model.h"
+#include "hw_md3load.h"
 
 #include "hw_main.h"
 #include "../v_video.h"
@@ -484,95 +485,117 @@ typedef struct shared_model_texture_s
 {
 	struct shared_model_texture_s *next;
 	patch_t *patch;
+	struct software_model_image_s *software_image;
 	UINT8 *png;
 	size_t size;
 	UINT16 wad;
 	UINT32 references;
-	UINT8 digest[16];
 } shared_model_texture_t;
 
 static shared_model_texture_t *shared_model_textures;
+static void R_FreeSoftwareModelImage(struct software_model_image_s *image);
 
 static void md2_releaseTexture(md2_t *model)
 {
 	shared_model_texture_t *shared = model->shared_texture;
-	if (shared)
+	if (model->grpatch && (!shared || model->grpatch != shared->patch))
+		Patch_Free(model->grpatch);
+	if (shared && --shared->references == 0)
 	{
-		if (--shared->references)
-			return;
 		shared_model_texture_t **link = &shared_model_textures;
 		while (*link != shared)
 			link = &(*link)->next;
 		*link = shared->next;
+		if (shared->patch)
+			Patch_Free(shared->patch);
+		R_FreeSoftwareModelImage(shared->software_image);
 		free(shared->png);
 		free(shared);
 	}
-	if (model->grpatch)
-		Patch_Free(model->grpatch);
 }
 
 #if defined(HAVE_PNG) && !defined(NO_PNG_LUMPS)
-static UINT8 *md2_findShareablePNG(md2_t *model, size_t *size, UINT8 digest[16])
+static void R_ShareModelPNG(md2_t *model, boolean create)
 {
-	if (model->grpatch || model->wad == UINT16_MAX)
-		return NULL;
+	if (model->shared_texture)
+	{
+		if (!model->grpatch)
+			model->grpatch = model->shared_texture->patch;
+		if (!model->software_image)
+			model->software_image = model->shared_texture->software_image;
+		return;
+	}
+	if (model->wad == UINT16_MAX || (!create && !shared_model_textures))
+		return;
 
-	// A base patch's color variants depend on its blend mask. Only share
-	// unblended textures, and confirm that their archived bytes match.
+	const UINT16 lump = R_FindModelImageLump(model->wad, model->filename, ".png");
+	if (lump == INT16_MAX)
+		return;
+	const size_t size = W_LumpLengthPwad(model->wad, lump);
+	shared_model_texture_t *match = shared_model_textures;
+	while (match && (match->wad != model->wad || match->size != size))
+		match = match->next;
+	if (!match && !create)
+		return;
+
+	// The base patch and Software palette cache depend on the blend mask.
 	char mask[MODEL_PATH_SIZE + 16];
 	strlcpy(mask, model->filename, sizeof mask);
 	FIL_ForceExtension(mask, "_blend.png");
 	if (R_FindModelLump(model->wad, mask) != INT16_MAX)
-		return NULL;
+		return;
 	FIL_ForceExtension(mask, ".pcx");
 	if (R_FindModelLump(model->wad, mask) != INT16_MAX)
-		return NULL;
+		return;
 
-	UINT8 *png = R_ReadArchiveModelImage(model->wad, model->filename, ".png", size);
+	size_t bytes;
+	UINT8 *png = R_ReadArchiveModelImage(model->wad, model->filename, ".png", &bytes);
 	if (!png)
-		return NULL;
-	md5_buffer((const char *)png, *size, digest);
-	for (shared_model_texture_t *shared = shared_model_textures; shared; shared = shared->next)
+		return;
+	while (match)
 	{
-		if (shared->wad == model->wad && shared->size == *size
-			&& !memcmp(shared->digest, digest, sizeof shared->digest)
-			&& !memcmp(shared->png, png, *size))
+		if (match->wad == model->wad && match->size == bytes && !memcmp(match->png, png, bytes))
 		{
-			shared->references++;
-			model->shared_texture = shared;
-			model->grpatch = shared->patch;
+			++match->references;
+			model->shared_texture = match;
+			if (!model->grpatch)
+				model->grpatch = match->patch;
+			if (!model->software_image)
+				model->software_image = match->software_image;
 			model->noblendfile = true;
 			free(png);
-			return NULL;
+			return;
+		}
+		match = match->next;
+	}
+	if (create)
+	{
+		shared_model_texture_t *shared = malloc(sizeof *shared);
+		if (shared)
+		{
+			*shared = (shared_model_texture_t){.next = shared_model_textures, .png = png,
+				.size = bytes, .wad = model->wad, .references = 1};
+			shared_model_textures = model->shared_texture = shared;
+			model->noblendfile = true;
+			return;
 		}
 	}
-	return png;
+	free(png);
 }
 #endif
 
 static void md2_loadTexture(md2_t *model)
 {
-	patch_t *patch;
-	GLPatch_t *grPatch;
 	const char *filename = model->filename;
 #if defined(HAVE_PNG) && !defined(NO_PNG_LUMPS)
-	UINT8 digest[16];
-	size_t png_size = 0;
-	UINT8 *png = md2_findShareablePNG(model, &png_size, digest);
+	R_ShareModelPNG(model, true);
 #endif
-
-	if (model->grpatch)
-		patch = model->grpatch;
-	else
+	patch_t *patch = model->grpatch;
+	if (!patch)
 		model->grpatch = patch = Patch_Create(0, 0);
-
-	grPatch = (GLPatch_t *)Patch_AllocateHardwarePatch(patch);
+	GLPatch_t *grPatch = Patch_AllocateHardwarePatch(patch);
 	if (grPatch->mipmap->data && !model->shared_texture)
 		Z_Free(grPatch->mipmap->data);
-
-
-
-	grPatch = (GLPatch_t *)Patch_AllocateHardwarePatch(patch);
 
 	if (!HWR_TextureHandle(grPatch->mipmap) && !grPatch->mipmap->data)
 	{
@@ -586,23 +609,8 @@ static void md2_loadTexture(md2_t *model)
 			grPatch->mipmap->format = R_DecodeArchiveModelPNG(model->wad, filename,
 				shared->png, shared->size, &w, &h,
 				&grPatch->mipmap->data, PU_HWRMODELTEXTURE);
-		}
-		else if (png)
-		{
-			grPatch->mipmap->format = R_DecodeArchiveModelPNG(model->wad, filename,
-				png, png_size, &w, &h,
-				&grPatch->mipmap->data, PU_HWRMODELTEXTURE);
-			shared_model_texture_t *shared = grPatch->mipmap->format ? malloc(sizeof *shared) : NULL;
-			if (shared)
-			{
-				*shared = (shared_model_texture_t){.next = shared_model_textures, .patch = patch,
-					.png = png, .size = png_size, .wad = model->wad, .references = 1};
-				memcpy(shared->digest, digest, sizeof shared->digest);
-				shared_model_textures = model->shared_texture = shared;
-				model->noblendfile = true;
-			}
-			else
-				free(png);
+			if (grPatch->mipmap->format)
+				shared->patch = patch;
 		}
 		else
 #endif
@@ -1184,7 +1192,9 @@ model_t *R_LoadModelGeometry(md2_t *definition)
 			}
 			if (data)
 			{
+				const precise_t started = I_GetPreciseTime();
 				definition->model = LoadModelFromBuffer(definition->filename, data, size, PU_STATIC);
+				I_ReportHitch("add-on model geometry preparation", started, 25);
 				free(data);
 			}
 		}
@@ -1516,6 +1526,7 @@ void R_GetModelAnimation(md2_t *md2, mobj_t *mobj, modelanimation_t *animation)
 #undef INTERPOLERATION_LIMIT
 #endif
 
+	MD3_PrepareModelFrames(model, frame, nextFrame);
 	*animation = (modelanimation_t){frame, nextFrame, durs, tics};
 }
 
@@ -1569,9 +1580,8 @@ static struct {
 	RGBA_t *blended_rgba;
 } software_model_variants[8];
 
-static void R_ReleaseSoftwareModelImage(md2_t *model)
+static void R_FreeSoftwareModelImage(struct software_model_image_s *image)
 {
-	struct software_model_image_s *image = model->software_image;
 	if (!image)
 		return;
 	for (size_t i = 0; i < sizeof software_model_variants / sizeof software_model_variants[0]; i++)
@@ -1588,6 +1598,12 @@ static void R_ReleaseSoftwareModelImage(md2_t *model)
 	if (image->blend)
 		Z_Free(image->blend);
 	Z_Free(image);
+}
+
+static void R_ReleaseSoftwareModelImage(md2_t *model)
+{
+	if (!model->shared_texture || model->software_image != model->shared_texture->software_image)
+		R_FreeSoftwareModelImage(model->software_image);
 	model->software_image = NULL;
 }
 
@@ -1607,11 +1623,22 @@ const UINT16 *R_GetSoftwareModelTexture(md2_t *definition, const mobj_t *mobj,
 
 	static size_t next_variant;
 
+#if defined(HAVE_PNG) && !defined(NO_PNG_LUMPS)
+	if (!definition->software_image)
+		R_ShareModelPNG(definition, true);
+#endif
 	struct software_model_image_s *image = definition->software_image;
 	if (!image)
 	{
 		image = Z_Calloc(sizeof *image, PU_STATIC, NULL);
 		definition->software_image = image;
+#if defined(HAVE_PNG) && !defined(NO_PNG_LUMPS)
+		shared_model_texture_t *shared = definition->shared_texture;
+		if (shared && R_DecodeArchiveModelPNG(definition->wad, definition->filename, shared->png,
+			shared->size, &image->width, &image->height, &image->pixels, PU_STATIC))
+			shared->software_image = image;
+		else
+#endif
 		if (R_ReadSoftwareModelImage(definition->wad, definition->filename, &image->pixels, &image->width, &image->height))
 		{
 			char mask[MODEL_PATH_SIZE + 16];
@@ -1666,11 +1693,21 @@ const UINT16 *R_GetSoftwareModelTexture(md2_t *definition, const mobj_t *mobj,
 			pixels = blended;
 		}
 	}
+	const precise_t started = I_GetPreciseTime();
 	for (UINT32 i = 0; i < size; i++)
 	{
 		const byteColor_t pixel = pixels[i].s;
-		target[i] = pixel.alpha >= 128 ? 0xff00 | GetColorLUT(&lookup, pixel.red, pixel.green, pixel.blue) : 0;
+		if (pixel.alpha < 128)
+		{
+			target[i] = 0;
+			continue;
+		}
+		const UINT16 cached = lookup.table[CLUTINDEX(pixel.red, pixel.green, pixel.blue)];
+		const UINT8 index = cached < 256 ? (UINT8)cached
+			: GetColorLUT(&lookup, pixel.red, pixel.green, pixel.blue);
+		target[i] = 0xff00 | index;
 	}
+	I_ReportHitch("Software model texture color conversion", started, 25);
 	free(software_model_variants[slot].blended_rgba);
 	software_model_variants[slot].blended_rgba = blended;
 	software_model_variants[slot].rgba = pixels;
@@ -1694,14 +1731,14 @@ boolean R_SoftwareModelAssetsPending(md2_t *model)
 }
 #endif
 
-static void R_GetModelLighting(mobj_t *mobj, UINT8 *light_level, extracolormap_t **colormap)
+static void R_GetModelLighting(mobj_t *mobj, fixed_t height, UINT8 *light_level, extracolormap_t **colormap)
 {
 	sector_t *sector = mobj->subsector->sector;
 	INT32 light = sector->lightlevel;
 	*colormap = sector->extra_colormap;
 	if (sector->numlights)
 	{
-		const INT32 layer = R_GetPlaneLight(sector, mobj->z + mobj->height, false);
+		const INT32 layer = R_GetPlaneLight(sector, height, false);
 		light = *sector->lightlist[layer].lightlevel;
 		*colormap = *sector->lightlist[layer].extra_colormap;
 	}
@@ -1716,13 +1753,13 @@ static void R_GetModelLighting(mobj_t *mobj, UINT8 *light_level, extracolormap_t
 		*light_level = (UINT8)max(min(255, light), 0);
 }
 
-RGBA_t R_SoftwareModelLighting(mobj_t *mobj, boolean use_colormap)
+RGBA_t R_SoftwareModelLighting(mobj_t *mobj, fixed_t height, boolean use_colormap)
 {
 	if (!mobj->subsector)
 		return (RGBA_t){.rgba = 0xFFFFFFFF};
 	UINT8 light_level;
 	extracolormap_t *colormap;
-	R_GetModelLighting(mobj, &light_level, &colormap);
+	R_GetModelLighting(mobj, height, &light_level, &colormap);
 	return HWR_ModulatedLight(light_level, use_colormap ? colormap : NULL);
 }
 
@@ -1770,7 +1807,7 @@ boolean HWR_DrawModel(gl_vissprite_t *spr)
 	{
 		UINT8 light_level;
 		extracolormap_t *colormap;
-		R_GetModelLighting(spr->mobj, &light_level, &colormap);
+		R_GetModelLighting(spr->mobj, spr->mobj->z + spr->mobj->height, &light_level, &colormap);
 		HWR_Lighting(&Surf, light_level, colormap);
 	}
 	else

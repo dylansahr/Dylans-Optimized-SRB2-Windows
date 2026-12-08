@@ -109,6 +109,8 @@ void UnloadModel(model_t *model)
 				Z_Free(mesh->indices);
 
 			Z_Free(mesh->tinyframes);
+			if (mesh->md3frames)
+				Z_Free(mesh->md3frames);
 		}
 
 		if (mesh->lerpVertices)

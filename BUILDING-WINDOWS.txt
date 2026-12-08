@@ -1,9 +1,9 @@
-Dylan's Optimized SRB2 Build V1.7.0 for Windows
+Dylan's Optimized SRB2 Build V1.7.1 for Windows
 
-Build the x64 client with PowerShell and w64devkit 2.11.0. The Windows V1.7.0
+Build the x64 client with PowerShell and w64devkit 2.11.0. The Windows V1.7.1
 release supplies the matching SDL3 and audio runtime DLLs.
 
-    & '.\Build Windows Client.ps1' -RuntimeDirectory 'C:\path\to\Windows V1.7.0' -ToolchainBin 'C:\path\to\w64devkit\bin'
+    & '.\Build Windows Client.ps1' -RuntimeDirectory 'C:\path\to\Windows V1.7.1' -ToolchainBin 'C:\path\to\w64devkit\bin'
 
 Omit -ToolchainBin if w64devkit is on PATH or extracted to Dependencies/w64devkit.
 Use -Rebuild to rebuild every object.

@@ -32,6 +32,7 @@
 #include "w_wad.h"
 #include "z_zone.h"
 #include "p_tick.h"
+#include "p_spec.h"
 
 //
 // opening
@@ -104,6 +105,18 @@ boolean R_IsTitleWaterPlane(INT32 flatnum)
 {
 	return R_IsStockTitleMap() && flatnum >= 0 && (size_t)flatnum < numlevelflats
 		&& !strnicmp(levelflats[flatnum].name, "GFS_CLD4", 8);
+}
+
+boolean R_WaterBottomCovered(const ffloor_t *water, sector_t *sector)
+{
+	// A liquid bottom exactly on a solid floor would redraw the same surface.
+	// This comparison must describe the whole plane, not just one point on it.
+	return (water->fofflags & FOF_SWIMMABLE)
+		&& *water->b_slope == sector->f_slope
+		&& (sector->f_slope || *water->bottomheight == sector->floorheight)
+		&& sector->floorpic != skyflatnum
+		&& !P_SectorHasFloorPortal(sector)
+		&& viewz > R_SlopeViewHeight(sector->f_slope, sector->floorheight);
 }
 
 static void CalcSlopePlaneVectors(visplane_t *pl, fixed_t xoff, fixed_t yoff);

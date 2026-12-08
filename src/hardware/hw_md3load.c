@@ -144,6 +144,78 @@ static void LatLngInit(void)
 
 static boolean latlnginit = false;
 
+enum { MD3_DECODED_FRAMES = 32 };
+
+typedef struct md3frame_source_s
+{
+	int tag;
+	UINT32 next;
+	INT32 frames[MD3_DECODED_FRAMES];
+	md3Vertex poses[];
+} md3frame_source_t;
+
+static void MD3_DecodeTinyFrame(tinyframe_t *frame, const md3Vertex *vertices, INT32 count, int tag)
+{
+	if (!frame->vertices)
+	{
+		frame->vertices = Z_Malloc((size_t)count * 3 * sizeof *frame->vertices, tag, NULL);
+		frame->normals = Z_Malloc((size_t)count * 3 * sizeof *frame->normals, tag, NULL);
+	}
+	for (INT32 i = 0; i < count; i++)
+	{
+		const md3Vertex *vertex = &vertices[i];
+		float normal[3];
+		GetNormalFromLatLong(vertex->n, normal);
+		frame->vertices[i * 3] = vertex->x;
+		frame->vertices[i * 3 + 1] = vertex->z;
+		frame->vertices[i * 3 + 2] = (short)(1 - vertex->y);
+		frame->normals[i * 3] = (char)(normal[0] * 127);
+		frame->normals[i * 3 + 1] = (char)(normal[2] * 127);
+		frame->normals[i * 3 + 2] = (char)(normal[1] * 127);
+	}
+}
+
+static void MD3_PrepareFrame(mesh_t *mesh, INT32 frame, INT32 keep)
+{
+	tinyframe_t *pose = &mesh->tinyframes[frame];
+	if (pose->vertices)
+		return;
+	md3frame_source_t *source = mesh->md3frames;
+	UINT32 slot = source->next;
+	if (source->frames[slot] == keep)
+		slot = (slot + 1) % MD3_DECODED_FRAMES;
+	const INT32 evicted = source->frames[slot];
+	if (evicted >= 0)
+	{
+		tinyframe_t *old = &mesh->tinyframes[evicted];
+		pose->vertices = old->vertices;
+		pose->normals = old->normals;
+		old->vertices = NULL;
+		old->normals = NULL;
+	}
+	source->frames[slot] = frame;
+	source->next = (slot + 1) % MD3_DECODED_FRAMES;
+	MD3_DecodeTinyFrame(pose, source->poses + (size_t)frame * mesh->numVertices,
+		mesh->numVertices, source->tag);
+}
+
+void MD3_PrepareModelFrames(const model_t *model, INT32 first, INT32 next)
+{
+	if (first < 0)
+		return;
+	for (INT32 i = 0; i < model->numMeshes; i++)
+	{
+		mesh_t *mesh = &model->meshes[i];
+		if (!mesh->md3frames)
+			continue;
+		const INT32 a = first % mesh->numFrames;
+		const INT32 b = next < 0 ? a : next % mesh->numFrames;
+		MD3_PrepareFrame(mesh, a, b);
+		if (b != a)
+			MD3_PrepareFrame(mesh, b, a);
+	}
+}
+
 model_t *MD3_LoadModel(const void *data, size_t size, int ztag, boolean useFloat)
 {
 	const float WUNITS = 1.0f;
@@ -256,53 +328,37 @@ model_t *MD3_LoadModel(const void *data, size_t size, int ztag, boolean useFloat
 
 		if (!useFloat) // 'tinyframe' mode with indices
 		{
-			float tempNormal[3];
+			mesh_t *mesh = &retModel->meshes[i];
 			float *uvptr;
 			const md3TexCoord *mdST;
 			unsigned short *indexptr;
 			const md3Triangle *mdT;
+			const md3Vertex *poses = (const md3Vertex *)((const char *)mdS + mdS->offsetXYZNormal);
+			const size_t pose_bytes = (size_t)mdS->numFrames * mdS->numVerts * sizeof *poses;
 
-			retModel->meshes[i].tinyframes = (tinyframe_t*)Z_Calloc(sizeof(tinyframe_t)*mdS->numFrames, ztag, 0);
-			retModel->meshes[i].numVertices = mdS->numVerts;
-			retModel->meshes[i].uvs = (float*)Z_Malloc(sizeof(float)*2*mdS->numVerts, ztag, 0);
-			retModel->meshes[i].indices = Z_Malloc(sizeof(unsigned short) * 3 * mdS->numTriangles, ztag, 0);
+			mesh->tinyframes = Z_Calloc(sizeof(tinyframe_t) * mdS->numFrames, ztag, NULL);
+			mesh->numVertices = mdS->numVerts;
+			mesh->uvs = Z_Malloc(sizeof(float) * 2 * mdS->numVerts, ztag, NULL);
+			mesh->indices = Z_Malloc(sizeof(unsigned short) * 3 * mdS->numTriangles, ztag, NULL);
+
+			// Keep large animations in their compact file format. Only the poses
+			// that are actually drawn need decoded vertex data.
+			if (mdS->numFrames > MD3_DECODED_FRAMES && pose_bytes >= 1024 * 1024)
+			{
+				md3frame_source_t *source = Z_Malloc(sizeof *source + pose_bytes, ztag, NULL);
+				source->tag = ztag;
+				source->next = 0;
+				for (size_t index = 0; index < MD3_DECODED_FRAMES; ++index)
+					source->frames[index] = -1;
+				memcpy(source->poses, poses, pose_bytes);
+				mesh->md3frames = source;
+			}
 			for (j = 0; j < mdS->numFrames; j++)
 			{
-				short *vertptr;
-				char *normptr;
-				// char *tanptr;
-				int k;
-				const md3Vertex *mdV = (const md3Vertex *)((const char *)mdS + mdS->offsetXYZNormal + (mdS->numVerts*j*sizeof(md3Vertex)));
-				retModel->meshes[i].tinyframes[j].vertices = (short*)Z_Malloc(sizeof(short)*3*mdS->numVerts, ztag, 0);
-				retModel->meshes[i].tinyframes[j].normals = (char*)Z_Malloc(sizeof(char)*3*mdS->numVerts, ztag, 0);
-
-//				if (retModel->materials[0].lightmap)
-//					retModel->meshes[i].tinyframes[j].tangents = (char*)malloc(sizeof(char));//(char*)Z_Malloc(sizeof(char)*3*mdS->numVerts, ztag);
-				vertptr = retModel->meshes[i].tinyframes[j].vertices;
-				normptr = retModel->meshes[i].tinyframes[j].normals;
-
-//				tanptr = retModel->meshes[i].tinyframes[j].tangents;
-				retModel->meshes[i].tinyframes[j].material = &retModel->materials[i];
-
-				for (k = 0; k < mdS->numVerts; k++)
-				{
-					// Vertex
-					*vertptr = mdV[k].x;
-					vertptr++;
-					*vertptr = mdV[k].z;
-					vertptr++;
-					*vertptr = 1.0f - mdV[k].y;
-					vertptr++;
-
-					// Normal
-					GetNormalFromLatLong(mdV[k].n, tempNormal);
-					*normptr = (char)(tempNormal[0] * 127);
-					normptr++;
-					*normptr = (char)(tempNormal[2] * 127);
-					normptr++;
-					*normptr = (char)(tempNormal[1] * 127);
-					normptr++;
-				}
+				tinyframe_t *frame = &mesh->tinyframes[j];
+				frame->material = &retModel->materials[i];
+				if (!mesh->md3frames)
+					MD3_DecodeTinyFrame(frame, poses + (size_t)j * mdS->numVerts, mdS->numVerts, ztag);
 			}
 
 			uvptr = (float*)retModel->meshes[i].uvs;

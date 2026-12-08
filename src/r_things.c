@@ -1605,11 +1605,17 @@ static void R_SplitSprite(vissprite_t *sprite)
 		if (testheight <= sprite->gz)
 			return;
 
-		cutfrac = (INT16)((centeryfrac - FixedMul(testheight - viewz, sprite->linkscale))>>FRACBITS);
-		if (cutfrac < 0)
-			continue;
-		if (cutfrac > viewheight)
-			return;
+		const boolean model = (sprite->cut & SC_MODEL) != 0;
+		cutfrac = 0;
+		if (!model)
+		{
+			const fixed_t scale = sprite->sortscale;
+			cutfrac = (INT16)((centeryfrac - FixedMul(testheight - viewz, scale)) >> FRACBITS);
+			if (cutfrac < 0)
+				continue;
+			if (cutfrac > viewheight)
+				return;
+		}
 
 		// Found a split! Make a new sprite, copy the old sprite to it, and
 		// adjust the heights.
@@ -1622,19 +1628,20 @@ static void R_SplitSprite(vissprite_t *sprite)
 
 		newsprite->gzt = sprite->gz;
 
-		sprite->sz = cutfrac;
-		newsprite->szt = (INT16)(sprite->sz - 1);
-
-		if (testheight < sprite->pzt && testheight > sprite->pz)
+		if (!model)
+		{
+			sprite->sz = cutfrac;
+			newsprite->szt = (INT16)(sprite->sz - 1);
+			if (!(sprite->cut & SC_ROLL) && sector->lightlist[i].slope)
+				newsprite->szt -= 8;
+		}
+		if (model || (testheight < sprite->pzt && testheight > sprite->pz))
 			sprite->pz = newsprite->pzt = testheight;
 		else
 		{
 			newsprite->pz = newsprite->gz;
 			newsprite->pzt = newsprite->gzt;
 		}
-
-		if (!(sprite->cut & SC_ROLL))
-			newsprite->szt -= 8;
 
 		newsprite->cut |= SC_TOP;
 		if (!(sector->lightlist[i].caster->fofflags & FOF_NOSHADE))
@@ -3482,12 +3489,12 @@ static void R_SortVisSprites(vissprite_t* vsprsortedhead, UINT32 start, UINT32 e
 			if (dsfirst->mobj != ds->mobj)
 				continue;
 
-			// don't connect if the tracer's top is cut off, but lower than the link's top
-			if ((dsfirst->cut & SC_TOP) && dsfirst->szt > ds->szt)
+			const boolean models = ((dsfirst->cut | ds->cut) & SC_MODEL) != 0;
+			if ((dsfirst->cut & SC_TOP)
+				&& (models ? dsfirst->gzt < ds->gzt : dsfirst->szt > ds->szt))
 				continue;
-
-			// don't connect if the tracer's bottom is cut off, but higher than the link's bottom
-			if ((dsfirst->cut & SC_BOTTOM) && dsfirst->sz < ds->sz)
+			if ((dsfirst->cut & SC_BOTTOM)
+				&& (models ? dsfirst->gz > ds->gz : dsfirst->sz < ds->sz))
 				continue;
 
 			// If the object isn't visible, then the bounding box isn't either
@@ -3706,21 +3713,22 @@ static void R_CreateDrawNodes(maskcount_t* mask, drawnode_t* head, boolean temps
 				planeobjectz = P_GetZAt(r2->plane->slope, rover->gx, rover->gy, r2->plane->height);
 				planecameraz = P_GetZAt(r2->plane->slope,     viewx,     viewy, r2->plane->height);
 
-				if (rover->mobjflags & MF_NOCLIPHEIGHT)
+				// Split sprites and models are sorted by their visible slice. A linked
+				// object's collision height can be unrelated to that slice.
+				fixed_t bottom = rover->pz, top = rover->pzt;
+				if (rover->cut & (SC_MODEL | SC_TOP | SC_BOTTOM))
 				{
-					//Objects with NOCLIPHEIGHT can appear halfway in.
-					if (planecameraz < viewz && rover->pz+(rover->thingheight/2) >= planeobjectz)
-						continue;
-					if (planecameraz > viewz && rover->pzt-(rover->thingheight/2) <= planeobjectz)
-						continue;
+					bottom = rover->gz;
+					top = rover->gzt;
 				}
-				else
+				else if (rover->mobjflags & MF_NOCLIPHEIGHT)
 				{
-					if (planecameraz < viewz && rover->pz >= planeobjectz)
-						continue;
-					if (planecameraz > viewz && rover->pzt <= planeobjectz)
-						continue;
+					bottom += rover->thingheight / 2;
+					top -= rover->thingheight / 2;
 				}
+				if ((planecameraz < viewz && bottom >= planeobjectz)
+					|| (planecameraz > viewz && top <= planeobjectz))
+					continue;
 
 				// SoM: NOTE: Because a visplane's shape and scale is not directly
 				// bound to any single linedef, a simple poll of it's frontscale is
@@ -3736,7 +3744,9 @@ static void R_CreateDrawNodes(maskcount_t* mask, drawnode_t* head, boolean temps
 				{
 					for (i = x1; i <= x2; i++)
 					{
-						if (r2->seg->frontscale[i] > rover->sortscale)
+						const INT32 top = r2->plane->top[i], bottom = r2->plane->bottom[i];
+						if (top <= bottom && top <= rover->sz && bottom >= rover->szt
+							&& r2->seg->frontscale[i] > rover->sortscale)
 							break;
 					}
 					if (i > x2)
@@ -3758,7 +3768,8 @@ static void R_CreateDrawNodes(maskcount_t* mask, drawnode_t* head, boolean temps
 				scale = r2->thickseg->scale1 > r2->thickseg->scale2 ? r2->thickseg->scale1 : r2->thickseg->scale2;
 				if (scale <= rover->sortscale)
 					continue;
-				scale = r2->thickseg->scale1 + (r2->thickseg->scalestep * (sintersect - r2->thickseg->x1));
+				const INT32 column = max(r2->thickseg->x1, min(r2->thickseg->x2, sintersect));
+				scale = r2->thickseg->scale1 + (r2->thickseg->scalestep * (column - r2->thickseg->x1));
 				if (scale <= rover->sortscale)
 					continue;
 
@@ -3786,7 +3797,8 @@ static void R_CreateDrawNodes(maskcount_t* mask, drawnode_t* head, boolean temps
 				scale = r2->seg->scale1 > r2->seg->scale2 ? r2->seg->scale1 : r2->seg->scale2;
 				if (scale <= rover->sortscale)
 					continue;
-				scale = r2->seg->scale1 + (r2->seg->scalestep * (sintersect - r2->seg->x1));
+				const INT32 column = max(r2->seg->x1, min(r2->seg->x2, sintersect));
+				scale = r2->seg->scale1 + (r2->seg->scalestep * (column - r2->seg->x1));
 
 				if (rover->sortscale < scale)
 				{
@@ -4280,7 +4292,9 @@ static void R_ClipVisSprite(vissprite_t *spr, INT32 x1, INT32 x2, portal_t* port
 
 	R_HeightSecClip(spr, x1, x2);
 
-	if (spr->cut & SC_TOP && spr->cut & SC_BOTTOM)
+	// Software model triangles are clipped against these bounds in view space.
+	const UINT32 cuts = (spr->cut & SC_MODEL) ? 0 : spr->cut;
+	if (cuts & SC_TOP && cuts & SC_BOTTOM)
 	{
 		for (x = x1; x <= x2; x++)
 		{
@@ -4291,7 +4305,7 @@ static void R_ClipVisSprite(vissprite_t *spr, INT32 x1, INT32 x2, portal_t* port
 				spr->clipbot[x] = spr->sz;
 		}
 	}
-	else if (spr->cut & SC_TOP)
+	else if (cuts & SC_TOP)
 	{
 		for (x = x1; x <= x2; x++)
 		{
@@ -4299,7 +4313,7 @@ static void R_ClipVisSprite(vissprite_t *spr, INT32 x1, INT32 x2, portal_t* port
 				spr->cliptop[x] = spr->szt;
 		}
 	}
-	else if (spr->cut & SC_BOTTOM)
+	else if (cuts & SC_BOTTOM)
 	{
 		for (x = x1; x <= x2; x++)
 		{

@@ -2110,12 +2110,31 @@ void R_StoreWallRange(INT32 start, INT32 stop)
 	ds_p->curline = curline;
 	rw_stopx = stop+1;
 
-	// calculate scale at both ends and step
-	ds_p->scale1 = rw_scale = R_WallScaleAtX(start);
+	// A wall's scale is linear across the screen until it reaches the near
+	// limit. Interpolating from a clamped endpoint distorts the rest of the wall.
+	const fixed_t firstscale = R_WallScaleAtX(start);
+	const fixed_t lastscale = stop > start ? R_WallScaleAtX(stop) : firstscale;
+	const fixed_t maxscale = 64 * FRACUNIT;
+	if (rw_exactprojection && ((firstscale == maxscale) != (lastscale == maxscale)))
+	{
+		INT32 first = start, last = stop;
+		while (last - first > 1)
+		{
+			const INT32 middle = first + (last - first) / 2;
+			if ((R_WallScaleAtX(middle) == maxscale) == (firstscale == maxscale))
+				first = middle;
+			else
+				last = middle;
+		}
+		R_StoreWallRange(start, first);
+		R_StoreWallRange(last, stop);
+		return;
+	}
 
+	ds_p->scale1 = rw_scale = firstscale;
 	if (stop > start)
 	{
-		ds_p->scale2 = R_WallScaleAtX(stop);
+		ds_p->scale2 = lastscale;
 		range = stop-start;
 	}
 	else
@@ -3096,7 +3115,8 @@ void R_StoreWallRange(INT32 start, INT32 stop)
 					roverright   = P_GetFFloorBottomZAt(rover, segright.x, segright.y) - viewz;
 					planevistest = R_SlopeViewHeight(*rover->b_slope, *rover->bottomheight);
 
-					if ((roverleft>>4 <= worldhigh || roverright>>4 <= worldhighslope) &&
+					if (!R_WaterBottomCovered(rover, backsector) &&
+					    (roverleft>>4 <= worldhigh || roverright>>4 <= worldhighslope) &&
 					    (roverleft>>4 >= worldlow || roverright>>4 >= worldlowslope) &&
 					    ((viewz < planevistest && (rover->fofflags & FOF_BOTHPLANES || !(rover->fofflags & FOF_INVERTPLANES))) ||
 					     (viewz > planevistest && (rover->fofflags & FOF_BOTHPLANES || rover->fofflags & FOF_INVERTPLANES))))
@@ -3153,7 +3173,8 @@ void R_StoreWallRange(INT32 start, INT32 stop)
 					roverright = P_GetFFloorBottomZAt(rover, segright.x, segright.y) - viewz;
 					planevistest = R_SlopeViewHeight(*rover->b_slope, *rover->bottomheight);
 
-					if ((roverleft>>4 <= worldhigh || roverright>>4 <= worldhighslope) &&
+					if (!R_WaterBottomCovered(rover, frontsector) &&
+					    (roverleft>>4 <= worldhigh || roverright>>4 <= worldhighslope) &&
 					    (roverleft>>4 >= worldlow || roverright>>4 >= worldlowslope) &&
 					    ((viewz < planevistest && (rover->fofflags & FOF_BOTHPLANES || !(rover->fofflags & FOF_INVERTPLANES))) ||
 					     (viewz > planevistest && (rover->fofflags & FOF_BOTHPLANES || rover->fofflags & FOF_INVERTPLANES))))

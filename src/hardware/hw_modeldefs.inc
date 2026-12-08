@@ -297,14 +297,19 @@ static void R_PrecacheModelAssets(md2_t *model,
 	if (wad == UINT16_MAX || wad < mainwads || wadfiles[wad]->type != RET_PK3)
 		return;
 	const lumpnum_t archive = (lumpnum_t)wad << 16;
+#if defined(HAVE_PNG) && !defined(NO_PNG_LUMPS)
+	if (rendermode == render_soft ? !model->software_image : !model->grpatch)
+		R_ShareModelPNG(model, false);
+#endif
+	const boolean needs_texture = rendermode == render_soft
+		? !model->software_image : !model->grpatch && !model->notexturefile;
 	if (!model->model && !model->error)
 	{
 		const UINT16 lump = R_FindModelLump(wad, model->filename);
-		if (lump != INT16_MAX)
+		// Small animation banks can use a resident texture immediately.
+		if (lump != INT16_MAX && (needs_texture || W_LumpLengthPwad(wad, lump) > 1024 * 1024))
 			*geometry = W_PrecacheRenderAsset(archive | lump, false);
 	}
-	const boolean needs_texture = rendermode == render_soft
-		? !model->software_image : !model->grpatch && !model->notexturefile;
 	if (needs_texture)
 	{
 		const UINT16 lump = R_FindModelImageLump(wad, model->filename, ".png");

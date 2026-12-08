@@ -345,6 +345,7 @@ gamestate_t wipegamestate = GS_LEVEL;
 // -1: Default; 0-n: Wipe index; INT16_MAX: do not wipe
 INT16 wipetypepre = -1;
 INT16 wipetypepost = -1;
+static boolean startup_title_fade;
 
 #if defined(_WIN32) && defined(HAVE_SDL) && defined(HWRENDER)
 #include "hardware/vulkan/vk_driver.h"
@@ -411,12 +412,14 @@ static void D_Display(void)
 		V_BeginSoftwareFrame(false);
 
 	// save the current screen if about to wipe
-	wipe = (gamestate != wipegamestate);
+	const boolean fade_from_black = startup_title_fade && gamestate == GS_TITLESCREEN;
+	startup_title_fade = false;
+	wipe = fade_from_black || gamestate != wipegamestate;
 #if defined(_WIN32) && defined(HAVE_SDL) && defined(HWRENDER)
 	if (ship_profile_output)
 		wipe = false;
 #endif
-	if (wipe && wipetypepre != INT16_MAX)
+	if (wipe && (fade_from_black || wipetypepre != INT16_MAX))
 	{
 		// set for all later
 		wipedefindex = gamestate; // wipe_xxx_toblack
@@ -433,8 +436,14 @@ static void D_Display(void)
 
 		if (rendermode != render_none)
 		{
-			// Fade to black first
-			if ((wipegamestate == (gamestate_t)FORCEWIPE ||
+			if (fade_from_black)
+			{
+				// Start the opening fade from a black frame.
+				wipestyleflags = WSF_CROSSFADE;
+				F_WipeColorFill(31);
+			}
+			// Fade to black first for other transitions.
+			else if ((wipegamestate == (gamestate_t)FORCEWIPE ||
 			        (wipegamestate != (gamestate_t)FORCEWIPEOFF
 						&& !(gamestate == GS_LEVEL || (gamestate == GS_TITLESCREEN && titlemapinaction)))
 					) // fades to black on its own timing, always
@@ -2009,9 +2018,11 @@ void D_SRB2Main(void)
 	else
 		F_StartIntro(); // Tails 03-03-2002
 
-	// The first title frame can be shown as soon as startup is complete.
 	if (gamestate == GS_TITLESCREEN)
+	{
 		wipegamestate = GS_TITLESCREEN;
+		startup_title_fade = true;
+	}
 
 	CON_ToggleOff();
 
